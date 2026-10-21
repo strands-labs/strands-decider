@@ -30,3 +30,9 @@ Serverless on GPU-accelerated Lambda (G4dn/G5/G6/G6e/G6f/Gr6/Gr6f). One CDK stac
 Lambda capacity provider, and attaches it to a GPU-accelerated Event Function (direct `Invoke`,
 SQS, SNS, S3, EventBridge — no Function URL). Preview access and an EC2 GPU vCPU quota are
 required. See [lambda-gpu/README.md](lambda-gpu/README.md).
+
+## Amazon EKS
+
+An EKS Auto Mode cluster in your AWS account, on Graviton CPU nodes, with an autoscaler that adds
+pods and nodes under load. One CDK stack creates the cluster, copies the model to S3 and builds the
+image in AWS CodeBuild; `cdk destroy` removes it. See [eks/README.md](eks/README.md).
