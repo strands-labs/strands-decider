@@ -126,6 +126,22 @@ probability difference of at most 0.02 (`tests/core_conformance.py`).
 | --- | --- | --- | --- | --- |
 | `StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611` | 64 | 33.4 ms (about 1K tokens, five questions) | 114 ms / 1.17 s | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.991, mean \|dp\| 0.009. Typed Decisions against a float32 CPU run of the transformers backend (the checkpoint publishes no predictions): 2,000 decisions, top-1 0.986, mean \|dp\| 0.012, accuracy 0.754 (CPU run 0.757). JevBench: 214 of 231 (92.6; published 92.6). |
 
+**Several copies per instance.** For throughput rather than single-request latency, run several
+servers on one instance, each on its own NeuronCores (`STRANDS_NEURON_TP` and
+`STRANDS_NEURON_CORES`) and port. Pin each one to the vCPUs of its cores' NUMA node, and set
+`STRANDS_NEURON_THREADS=1`. `tools/neuron/serve_copies.sh` starts them this way, and
+`tools/neuron/throughput.py` measures them together. The 26B-A4B was measured on a
+`trn2.48xlarge` with the 231 JevBench requests, one in flight per copy:
+
+| Copies x NeuronCores | Requests per second | p50 / p95 latency |
+| --- | --- | --- |
+| 1 x 64 | about 26 (1 / its 38 ms p50) | 38 / 96 ms |
+| 8 x 8 | 104 | 34 / 260 ms |
+| 16 x 4 | 114 | 49 / 478 ms |
+
+With 30 questions per request the experts' compute bounds the whole instance at about 17-19
+requests per second, at any of these splits.
+
 **Environment variables.**
 
 | Variable | Default | Effect |
@@ -138,6 +154,7 @@ probability difference of at most 0.02 (`tests/core_conformance.py`).
 | `STRANDS_NEURON_JOINT_MAX` | `4096` | Longest state, in tokens, packed jointly. Longer states use separate buckets and the NKI flash-attention kernel. |
 | `STRANDS_NEURON_NKI_STATE` | `1` | NKI Library `attention_cte` for the state block of long prompts. `0` uses plain PyTorch, which runs out of device memory past about 20K tokens. |
 | `STRANDS_NEURON_LAYERS_PER_GRAPH` | `6` | Decoder layers per compiled graph for joint buckets. |
+| `STRANDS_NEURON_THREADS` | `4` | PyTorch intra-op threads per worker process. Use `1` when several copies share an instance: each worker keeps a vCPU busy while it serves. |
 
 ## Flags worth knowing
 
