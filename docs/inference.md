@@ -144,8 +144,9 @@ servers on one instance, each on its own NeuronCores (`STRANDS_NEURON_TP` and
 Without routed experts, each NeuronCore runs its share of the experts on every token, and with
 30 questions per request (2,700-6,400 tokens) that compute bounds the instance at 17-19
 requests per second. With `STRANDS_NEURON_MOE_ROUTED`, each expert runs on its routed tokens
-only. The routed graphs take longer to warm up: a new server compiles them again (about 40
-minutes for the 30-question buckets of eight copies).
+only. Compiling its graphs for the 30-question buckets takes about 40 minutes the first time;
+later servers reuse them from the compile cache (keep `NKI_ENABLE_TRACE_CACHE` at its default,
+`1`).
 
 **Environment variables.**
 
