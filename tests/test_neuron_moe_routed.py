@@ -96,3 +96,29 @@ def test_ffn_moe_routes_from_routed_min(monkeypatch, routed_min: int, routed: bo
         got = ffn(routed_min)
     assert calls == ([16] if routed else [])
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.neuron
+@pytest.mark.parametrize("t", [200, 512])
+def test_kernel_matches_reference_on_a_neuroncore(t: int) -> None:
+    """The NKI kernel (routed_experts) on one NeuronCore against the reference on the host, in
+    bf16 weights: T = 200 pads to 256 tokens; local expert 3 gets no tokens."""
+    from neuron_support import NEURON
+
+    if not NEURON:
+        pytest.skip("needs a Trainium instance (torch_neuronx and /dev/neuron*)")
+    from strands_decider.backends.neuron_moe_nki import routed_experts, routed_experts_reference
+
+    d, inter = 256, 64  # the kernel wants whole 128-row tiles of D and an even half of I
+    g = torch.Generator().manual_seed(3)
+    x = (torch.randn(t, d, generator=g) * 0.5).to(torch.bfloat16)
+    e_gu = (torch.randn(d, EL, 2 * inter, generator=g) * 0.05).to(torch.bfloat16)
+    e_down = (torch.randn(EL, inter, d, generator=g) * 0.05).to(torch.bfloat16)
+    comb = _comb(g, t)
+    want = routed_experts_reference(x.float(), comb, e_gu.float(), e_down.float())
+    dev = torch.device("neuron", 0)
+    f = torch.compile(routed_experts, backend="neuron", fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        got = f(x.to(dev), comb.to(dev), e_gu.to(dev), e_down.to(dev)).cpu()
+    assert got.shape == (t, d)
+    assert float((got - want).abs().max() / want.abs().max()) < 2e-2
