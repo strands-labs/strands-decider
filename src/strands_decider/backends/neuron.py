@@ -452,6 +452,8 @@ def load_backend(
         opts["nki_state"] = v == "1"
     if v := os.environ.get("STRANDS_NEURON_LAYERS_PER_GRAPH"):
         opts["layers_per_graph"] = int(v)
+    if v := os.environ.get("STRANDS_NEURON_THREADS"):
+        opts["threads"] = int(v)
     env: dict[str, str] = {}
     if v := os.environ.get("STRANDS_NEURON_CORES"):  # such as 16-31: rank r takes the r-th
         env["NEURON_RT_VISIBLE_CORES"] = v
