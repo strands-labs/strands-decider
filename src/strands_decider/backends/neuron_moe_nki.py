@@ -61,19 +61,24 @@ def _build_kernel() -> Any:
         for e in range(EL):
             # This core's half of the expert: gate columns core*H.., up columns I + core*H..,
             # down rows core*H..
+            # One strided DMA per half for all KD row tiles (rows of wgu are EL * 2I apart), and
+            # one for the whole down-projection tiles: fewer, longer DMAs than one per tile.
             wg = nl.ndarray((P, KD, 2 * H), dtype=nl.bfloat16, buffer=nl.sbuf)
-            for k in range(KD):
-                rows = slice(k * P, (k + 1) * P)
-                nisa.dma_copy(dst=wg[0:P, k, 0:H], src=wgu[rows, e, core * H : (core + 1) * H])
+            row = EL * I2
+            for half, c0 in ((0, core * H), (1, inter + core * H)):
                 nisa.dma_copy(
-                    dst=wg[0:P, k, H : 2 * H],
-                    src=wgu[rows, e, inter + core * H : inter + (core + 1) * H],
+                    dst=wg[0:P, 0:KD, half * H : (half + 1) * H],
+                    src=wgu.ap([[row, P], [P * row, KD], [1, H]], offset=e * I2 + c0),
                 )
             wdn = nl.ndarray((P, KH, D), dtype=nl.bfloat16, buffer=nl.sbuf)
-            for k in range(KH):
-                ksz = min(P, H - k * P)
-                r0 = core * H + k * P
-                nisa.dma_copy(dst=wdn[0:ksz, k, 0:D], src=wd[e, r0 : r0 + ksz, 0:D])
+            kf, r0 = H // P, core * H
+            if kf:
+                nisa.dma_copy(
+                    dst=wdn[0:P, 0:kf, 0:D],
+                    src=wd.ap([[D, P], [P * D, kf], [1, D]], offset=(e * inter + r0) * D),
+                )
+            if H % P:
+                nisa.dma_copy(dst=wdn[0 : H % P, kf, 0:D], src=wd[e, r0 + kf * P : r0 + H, 0:D])
             cnt_d = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
             nisa.dma_copy(dst=cnt_d, src=nch[0:1, e : e + 1])
             cnt = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
