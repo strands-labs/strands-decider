@@ -133,14 +133,19 @@ servers on one instance, each on its own NeuronCores (`STRANDS_NEURON_TP` and
 `tools/neuron/throughput.py` measures them together. The 26B-A4B was measured on a
 `trn2.48xlarge` with the 231 JevBench requests, one in flight per copy:
 
-| Copies x NeuronCores | Requests per second | p50 / p95 latency |
-| --- | --- | --- |
-| 1 x 64 | about 26 (1 / its 38 ms p50) | 38 / 96 ms |
-| 8 x 8 | 104 | 34 / 260 ms |
-| 16 x 4 | 114 | 49 / 478 ms |
+| Copies x NeuronCores | Routed experts | One question: requests per second, p50 / p95 | 30 questions about one state: requests per second, p50 / p95 |
+| --- | --- | --- | --- |
+| 1 x 64 | off | about 26, 38 / 96 ms | about 8.8, 114 / 416 ms |
+| 8 x 8 | off | 104, 34 / 260 ms | 17.1, 355 / 1,160 ms |
+| 16 x 4 | off | 114, 49 / 478 ms | 18.7, 661 / 1,877 ms |
+| 8 x 8 | `STRANDS_NEURON_MOE_ROUTED=2048` | 130, 34 / 166 ms | 27.6, 209 / 798 ms |
+| 16 x 4 | `STRANDS_NEURON_MOE_ROUTED=2048` | 164, 50 / 251 ms | 35.5, 325 / 1,006 ms |
 
-With 30 questions per request the experts' compute bounds the whole instance at about 17-19
-requests per second, at any of these splits.
+Without routed experts, each NeuronCore runs its share of the experts on every token, and with
+30 questions per request (2,700-6,400 tokens) that compute bounds the instance at 17-19
+requests per second. With `STRANDS_NEURON_MOE_ROUTED`, each expert runs on its routed tokens
+only. The routed graphs take longer to warm up: a new server compiles them again (about 40
+minutes for the 30-question buckets of eight copies).
 
 **Environment variables.**
 
@@ -155,6 +160,7 @@ requests per second, at any of these splits.
 | `STRANDS_NEURON_NKI_STATE` | `1` | NKI Library `attention_cte` for the state block of long prompts. `0` uses plain PyTorch, which runs out of device memory past about 20K tokens. |
 | `STRANDS_NEURON_LAYERS_PER_GRAPH` | `6` | Decoder layers per compiled graph for joint buckets. |
 | `STRANDS_NEURON_THREADS` | `4` | PyTorch intra-op threads per worker process. Use `1` when several copies share an instance: each worker keeps a vCPU busy while it serves. |
+| `STRANDS_NEURON_MOE_ROUTED` | `0` (off) | For a mixture of experts: packed prompts of at least this many tokens run each local expert on its routed tokens only, with an NKI kernel, instead of every expert on every token. `2048` suits 30-question requests; shorter prompts keep the dense path, which is faster for them. |
 
 ## Flags worth knowing
 
