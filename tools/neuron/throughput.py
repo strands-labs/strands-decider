@@ -27,7 +27,9 @@ import urllib.request
 
 
 def post(url: str, body: bytes, timeout: float) -> float:
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+    )
     t = time.perf_counter()
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         resp.read()
@@ -42,7 +44,11 @@ def pct(xs: list[float], p: float) -> float:
 
 
 def stats(lat: list[float], wall: float | None = None) -> dict:
-    out = {"n": len(lat), "p50_ms": round(statistics.median(lat) * 1e3, 1), "p95_ms": round(pct(lat, 0.95) * 1e3, 1)}
+    out = {
+        "n": len(lat),
+        "p50_ms": round(statistics.median(lat) * 1e3, 1),
+        "p95_ms": round(pct(lat, 0.95) * 1e3, 1),
+    }
     if wall:
         out["req_per_s"] = round(len(lat) / wall, 2)
         out["wall_s"] = round(wall, 1)
@@ -65,7 +71,9 @@ def bodies(path: str, questions: int) -> list[bytes]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--requests", required=True)
-    ap.add_argument("--ports", required=True, help="comma-separated ports of the copies on 127.0.0.1")
+    ap.add_argument(
+        "--ports", required=True, help="comma-separated ports of the copies on 127.0.0.1"
+    )
     ap.add_argument("--questions", type=int, default=1)
     ap.add_argument("--clients", type=int, default=1, help="closed-loop clients per copy")
     ap.add_argument("--rounds", type=int, default=1)
@@ -76,8 +84,12 @@ def main() -> None:
     args = ap.parse_args()
     reqs = bodies(args.requests, args.questions)
     urls = [f"http://127.0.0.1:{p}/v1/systemone" for p in args.ports.split(",")]
-    res: dict = {"copies": len(urls), "questions": args.questions, "clients_per_copy": args.clients,
-                 "requests": len(reqs)}
+    res: dict = {
+        "copies": len(urls),
+        "questions": args.questions,
+        "clients_per_copy": args.clients,
+        "requests": len(reqs),
+    }
 
     def warm(u: str) -> None:
         for b in reqs:
@@ -107,13 +119,16 @@ def main() -> None:
         try:
             for j in range(n_each):
                 mine.append(post(u, reqs[(k * 7919 + j) % len(reqs)], args.timeout))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             errors.append(repr(e))
         with lock:
             lat.extend(mine)
 
-    th = [threading.Thread(target=client, args=(u, i * args.clients + c))
-          for i, u in enumerate(urls) for c in range(args.clients)]
+    th = [
+        threading.Thread(target=client, args=(u, i * args.clients + c))
+        for i, u in enumerate(urls)
+        for c in range(args.clients)
+    ]
     t = time.perf_counter()
     [x.start() for x in th]
     [x.join() for x in th]
