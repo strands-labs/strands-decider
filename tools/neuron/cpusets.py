@@ -2,13 +2,14 @@
 NeuronCores attach to, from `neuron-ls`'s CPU AFFINITY column (trn2.48xlarge: 4 logical cores per
 device at LNC=2).
 
-  python tools/neuron/cpusets.py CORES COPIES   # prints the ';'-separated sets
+  python tools/neuron/cpusets.py CORES COPIES [CORE_OFFSET]   # prints the ';'-separated sets
 """
 import re
 import subprocess
 import sys
 
 cores, copies = int(sys.argv[1]), int(sys.argv[2])
+offset = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 core_cpus = {}
 for line in subprocess.run(["neuron-ls"], capture_output=True, text=True).stdout.splitlines():
     m = re.match(r"\|\s*\d+\s*\|\s*\d+\s*\|\s*(\d+)-(\d+)\s*\|.*?\|\s*([\d,\-]+)\s*\|\s*\d+\s*\|", line)
@@ -21,7 +22,7 @@ for line in subprocess.run(["neuron-ls"], capture_output=True, text=True).stdout
             core_cpus[c] = tuple(cpus)
 groups: dict = {}
 for i in range(copies):
-    groups.setdefault(core_cpus[i * cores], []).append(i)
+    groups.setdefault(core_cpus[offset + i * cores], []).append(i)
 sets = [""] * copies
 for cpus, members in groups.items():
     share = len(cpus) // len(members)
