@@ -1,0 +1,98 @@
+"""Routed experts (backends/neuron_moe_nki): its plain-torch reference, which computes each local
+expert on the tokens routed to it only, equals the dense-masked experts; and the mixture-of-experts
+feed-forward switches to the routed path from `routed_min` tokens. Host-only, float32: the NKI
+kernel itself is checked on a NeuronCore by tests/test_neuron_device.py."""
+
+from __future__ import annotations
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+D, INTER, E, EL, K = 32, 12, 8, 4, 2  # hidden, expert intermediate, experts, local experts, top k
+
+
+def _experts(seed: int = 0):
+    g = torch.Generator().manual_seed(seed)
+    e_gu = torch.randn(D, EL, 2 * INTER, generator=g) * 0.2  # the model's layout [D, n, gate | up]
+    e_down = torch.randn(EL, INTER, D, generator=g) * 0.2
+    return g, e_gu, e_down
+
+
+def _comb(g, t: int):
+    """Each token's weights for the EL local experts out of its top K of E: 0 where the expert
+    isn't among them (local expert 3 gets no tokens; some tokens get no local expert)."""
+    ids = torch.stack([torch.randperm(E, generator=g)[:K] for _ in range(t)])
+    ids[ids == 3] = 7
+    w = torch.rand(t, K, generator=g) + 0.1
+    return ((ids[:, :, None] == torch.arange(EL)[None, None]).float() * w[:, :, None]).sum(1)
+
+
+def _dense(x, comb, e_gu, e_down):
+    t = x.shape[0]
+    h = torch.matmul(x, e_gu.reshape(D, EL * 2 * INTER)).reshape(t, EL, 2 * INTER)
+    a = torch.nn.functional.gelu(h[..., :INTER], approximate="tanh") * h[..., INTER:]
+    return torch.matmul(
+        (a * comb[:, :, None]).reshape(t, EL * INTER), e_down.reshape(EL * INTER, D)
+    )
+
+
+@pytest.mark.parametrize("t", [1, 37, 130])
+def test_reference_matches_dense_experts(t: int) -> None:
+    from strands_decider.backends.neuron_moe_nki import routed_experts_reference
+
+    g, e_gu, e_down = _experts()
+    x = torch.randn(t, D, generator=g)
+    comb = _comb(g, t)
+    assert (comb[:, 3] == 0).all()
+    got = routed_experts_reference(x, comb, e_gu, e_down)
+    assert got.dtype == torch.float32 and got.shape == (t, D)
+    torch.testing.assert_close(got, _dense(x, comb, e_gu, e_down), rtol=1e-5, atol=1e-5)
+
+
+def _moe_weights(g):
+    """One layer's mixture-of-experts weights in MOE_NAMES order (this rank: experts 0..EL-1)."""
+    _, e_gu, e_down = _experts(1)
+    r_proj = torch.randn(D, E, generator=g)
+    norms = [1.0 + 0.2 * torch.randn(D, generator=g) for _ in range(3)]
+    return (
+        r_proj,
+        1.0 + 0.2 * torch.randn(D, generator=g),
+        1.0 + 0.2 * torch.rand(E, generator=g),
+        e_gu,
+        e_down,
+        *norms,
+        torch.arange(EL, dtype=torch.float32),
+    )
+
+
+@pytest.mark.parametrize(("routed_min", "routed"), [(0, False), (16, True), (17, False)])
+def test_ffn_moe_routes_from_routed_min(monkeypatch, routed_min: int, routed: bool) -> None:
+    from strands_decider.backends import neuron_moe_nki
+    from strands_decider.backends.neuron_model import _ffn_moe
+
+    calls = []
+
+    def fake(x, comb, e_gu, e_down):
+        calls.append(x.shape[0])
+        return neuron_moe_nki.routed_experts_reference(x, comb, e_gu, e_down)
+
+    monkeypatch.setattr(neuron_moe_nki, "routed_experts", fake)
+    g = torch.Generator().manual_seed(2)
+    h = torch.randn(16, D, generator=g)
+    w_gu, w_down = torch.randn(D, 2 * 10, generator=g) * 0.2, torch.randn(10, D, generator=g) * 0.2
+    ln_pre, ln_post = (
+        1.0 + 0.1 * torch.randn(D, generator=g),
+        1.0 + 0.1 * torch.randn(D, generator=g),
+    )
+    moe_w = _moe_weights(g)
+
+    def ffn(rmin: int):
+        return _ffn_moe(h, w_gu, w_down, ln_pre, ln_post, moe_w, 1e-6, lambda x: x, None, K, rmin)
+
+    with torch.no_grad():
+        want = ffn(0)
+        assert calls == []
+        got = ffn(routed_min)
+    assert calls == ([16] if routed else [])
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
