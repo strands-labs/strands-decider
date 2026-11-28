@@ -163,6 +163,7 @@ def decoder_layer(
     gather: Any = None,
     nki_state: bool = False,
     top_k: int = 0,
+    moe_routed_min: int = 0,
 ) -> Any:
     """One Gemma4TextDecoderLayer over a packed prompt h [T, D] (T = state bucket + question
     bucket), on one rank's heads and MLP columns, the projection weights stored [in, out];
@@ -221,6 +222,7 @@ def decoder_layer(
             gather,
             moe_w,
             top_k,
+            moe_routed_min,
         )
     state_bias = torch.where(state_valid, zero, neg)[None, :]  # [1, Sb]
     # The question's queries see the state's real tokens and their own question's tokens.
@@ -278,6 +280,7 @@ def decoder_layer(
         gather,
         moe_w,
         top_k,
+        moe_routed_min,
     )
 
 
@@ -296,6 +299,7 @@ def _mlp_half(
     gather: Any = None,
     moe_w: tuple[Any, ...] = (),
     top_k: int = 0,
+    moe_routed_min: int = 0,
 ) -> Any:
     """The rest of the layer after attention: o_proj, the residual, the MLP (with the experts
     beside it when the layer has them), the layer scalar."""
@@ -303,7 +307,19 @@ def _mlp_half(
 
     h = h + _rms(reduce(torch.matmul(attn, w_o)), ln_post_attn, eps)
     if moe_w:
-        h = h + _ffn_moe(h, w_gu, w_down, ln_pre_ff, ln_post_ff, moe_w, eps, reduce, gather, top_k)
+        h = h + _ffn_moe(
+            h,
+            w_gu,
+            w_down,
+            ln_pre_ff,
+            ln_post_ff,
+            moe_w,
+            eps,
+            reduce,
+            gather,
+            top_k,
+            moe_routed_min,
+        )
         return h * scalar
     x = _rms(h, ln_pre_ff, eps)
     gu = torch.matmul(x if gather is None else gather(x), w_gu)
@@ -324,6 +340,7 @@ def _ffn_moe(
     reduce: Any,
     gather: Any,
     top_k: int,
+    routed_min: int = 0,
 ) -> Any:
     """Gemma 4's feed-forward with a mixture of experts (enable_moe_block), as
     Gemma4TextDecoderLayer runs it: the dense MLP on pre_feedforward_layernorm(h) and, beside it,
@@ -335,8 +352,10 @@ def _ffn_moe(
     runs its experts on every token, weighted by the token's weight for that expert (0 when it
     isn't among the token's top k): exact, with static shapes. The local experts run as two
     matmuls: e_gu [D, n, 2I] for all of them, then each expert's activation times its weights
-    and one down projection, e_down [n, I, D], that sums them. One reduce(-scatter) sums both
-    branches' outputs over the ranks."""
+    and one down projection, e_down [n, I, D], that sums them. From `routed_min` tokens (on a
+    NeuronCore), each local expert runs on its routed tokens only instead (neuron_moe_nki): the
+    same sum without the rows whose weight is 0. One reduce(-scatter) sums both branches' outputs
+    over the ranks."""
     import torch
 
     (r_proj, r_scale, r_pes, e_gu, e_down, ln_post_ff_1, ln_post_ff_2, ln_pre_ff_2, e_ids) = moe_w
@@ -366,10 +385,15 @@ def _ffn_moe(
         torch.nn.functional.gelu(gu[:, :inter], approximate="tanh") * gu[:, inter:], w_down
     )
     t, n, i2 = x2.shape[0], e_gu.shape[1], e_gu.shape[2]
-    g = torch.matmul(x2, e_gu.reshape(d, n * i2)).reshape(t, n, i2)
-    a = torch.nn.functional.gelu(g[..., : i2 // 2], approximate="tanh") * g[..., i2 // 2 :]
-    a = (a * comb[:, :, None]).to(h.dtype).reshape(t, n * i2 // 2)
-    y = torch.matmul(a, e_down.reshape(n * i2 // 2, d))
+    if routed_min and t >= routed_min:
+        from .neuron_moe_nki import routed_experts
+
+        y = routed_experts(x2, comb, e_gu, e_down).to(h.dtype)
+    else:
+        g = torch.matmul(x2, e_gu.reshape(d, n * i2)).reshape(t, n, i2)
+        a = torch.nn.functional.gelu(g[..., : i2 // 2], approximate="tanh") * g[..., i2 // 2 :]
+        a = (a * comb[:, :, None]).to(h.dtype).reshape(t, n * i2 // 2)
+        y = torch.matmul(a, e_down.reshape(n * i2 // 2, d))
     out = reduce(torch.cat([m1, y], dim=-1))
     m = _rms(out[:, :d], ln_post_ff_1, eps) + _rms(out[:, d:], ln_post_ff_2, eps)
     return _rms(m, ln_post_ff, eps)
@@ -549,6 +573,8 @@ class Rank:
             self.reduce, self.gather = scatter, gather
         # The split pass (long states) runs the state's attention with the NKI flash kernel.
         self.nki_state = bool(opts.get("nki_state", True)) and self.on_neuron
+        # Routed experts (neuron_moe_nki) on packed prompts of at least this many tokens; 0: off.
+        self.moe_routed_min = int(opts.get("moe_routed_min", 0)) if self.on_neuron else 0
         sh = Shards(path)
         bf16 = dtype
         inter = text.intermediate_size
@@ -678,6 +704,7 @@ class Rank:
                 gather=gat,
                 nki_state=self.nki_state and sb > 0,
                 top_k=self.top_k,
+                moe_routed_min=self.moe_routed_min,
             )
         else:
             _, lt, sb, _pb = key
@@ -691,6 +718,7 @@ class Rank:
                 gather=gat,
                 nki_state=self.nki_state and sb > 0,
                 top_k=self.top_k,
+                moe_routed_min=self.moe_routed_min,
             )
         if self.compiled and self.on_neuron:
             f = torch.compile(f, backend="neuron", fullgraph=True, dynamic=False)
