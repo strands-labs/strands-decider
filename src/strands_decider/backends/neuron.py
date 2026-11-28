@@ -503,6 +503,8 @@ def load_backend(
         opts["mlp_kernel_min"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_THREADS"):
         opts["threads"] = int(v)
+    if v := os.environ.get("STRANDS_NEURON_MOE_ROUTED"):
+        opts["moe_routed_min"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_PORT"):
         opts["port"] = int(v)
     if os.environ.get("STRANDS_NEURON_BUCKETS", "default") == "fine":
