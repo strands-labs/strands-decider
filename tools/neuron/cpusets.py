@@ -4,6 +4,7 @@ device at LNC=2).
 
   python tools/neuron/cpusets.py CORES COPIES [CORE_OFFSET]   # prints the ';'-separated sets
 """
+
 import re
 import subprocess
 import sys
@@ -12,7 +13,9 @@ cores, copies = int(sys.argv[1]), int(sys.argv[2])
 offset = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 core_cpus = {}
 for line in subprocess.run(["neuron-ls"], capture_output=True, text=True).stdout.splitlines():
-    m = re.match(r"\|\s*\d+\s*\|\s*\d+\s*\|\s*(\d+)-(\d+)\s*\|.*?\|\s*([\d,\-]+)\s*\|\s*\d+\s*\|", line)
+    m = re.match(
+        r"\|\s*\d+\s*\|\s*\d+\s*\|\s*(\d+)-(\d+)\s*\|.*?\|\s*([\d,\-]+)\s*\|\s*\d+\s*\|", line
+    )
     if m:
         cpus = []
         for part in m.group(3).split(","):
