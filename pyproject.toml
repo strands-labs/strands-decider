@@ -135,6 +135,8 @@ module = [
     "torch.*",
     "torch_neuronx.*",
     "nkilib.*",
+    "nki",
+    "nki.*",
     "transformers.*",
     "peft.*",
     "datasets.*",
