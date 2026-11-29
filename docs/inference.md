@@ -138,8 +138,8 @@ servers on one instance, each on its own NeuronCores (`STRANDS_NEURON_TP` and
 | 1 x 64 | off | about 26, 38 / 96 ms | about 8.8, 114 / 416 ms |
 | 8 x 8 | off | 104, 34 / 260 ms | 17.1, 355 / 1,160 ms |
 | 16 x 4 | off | 114, 49 / 478 ms | 18.7, 661 / 1,877 ms |
-| 8 x 8 | `STRANDS_NEURON_MOE_ROUTED=2048` | 130, 34 / 166 ms | 27.6, 209 / 798 ms |
-| 16 x 4 | `STRANDS_NEURON_MOE_ROUTED=2048` | 164, 50 / 251 ms | 35.5, 325 / 1,006 ms |
+| 8 x 8 | `STRANDS_NEURON_MOE_ROUTED=2048` | 133, 34 / 160 ms | 28.4, 202 / 780 ms |
+| 16 x 4 | `STRANDS_NEURON_MOE_ROUTED=2048` | 169, 50 / 243 ms | 36.5, 316 / 979 ms |
 
 Without routed experts, each NeuronCore runs its share of the experts on every token, and with
 30 questions per request (2,700-6,400 tokens) that compute bounds the instance at 17-19
