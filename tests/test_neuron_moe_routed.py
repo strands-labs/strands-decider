@@ -98,11 +98,29 @@ def test_ffn_moe_routes_from_routed_min(monkeypatch, routed_min: int, routed: bo
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
 
 
+def _edge_comb(case: str, t: int, g) -> torch.Tensor:
+    """Routing edge cases for the kernel: `edges` gives local expert 0 no tokens, expert 1 one,
+    expert 2 130 (a partial second chunk) and expert 3 every token; `one_expert` puts every
+    token on expert 1 only; `empty` routes nothing to this rank."""
+    comb = torch.zeros(t, EL)
+    if case == "edges":
+        comb[5, 1] = 0.7
+        comb[torch.randperm(t, generator=g)[:130], 2] = torch.rand(130, generator=g) + 0.1
+        comb[:, 3] = torch.rand(t, generator=g) + 0.1
+    elif case == "one_expert":
+        comb[:, 1] = torch.rand(t, generator=g) + 0.1
+    return comb
+
+
 @pytest.mark.neuron
-@pytest.mark.parametrize("t", [200, 512])
-def test_kernel_matches_reference_on_a_neuroncore(t: int) -> None:
+@pytest.mark.parametrize(
+    ("t", "case"),
+    [(200, "random"), (512, "random"), (384, "edges"), (256, "one_expert"), (256, "empty")],
+)
+def test_kernel_matches_reference_on_a_neuroncore(t: int, case: str) -> None:
     """The NKI kernel (routed_experts) on one NeuronCore against the reference on the host, in
-    bf16 weights: T = 200 pads to 256 tokens; local expert 3 gets no tokens."""
+    bf16: T = 200 pads to 256 tokens; T = 384 is an odd number of 128-row tiles; `random` leaves
+    local expert 3 with no tokens; see _edge_comb for the others."""
     from neuron_support import NEURON
 
     if not NEURON:
@@ -114,11 +132,14 @@ def test_kernel_matches_reference_on_a_neuroncore(t: int) -> None:
     x = (torch.randn(t, d, generator=g) * 0.5).to(torch.bfloat16)
     e_gu = (torch.randn(d, EL, 2 * inter, generator=g) * 0.05).to(torch.bfloat16)
     e_down = (torch.randn(EL, inter, d, generator=g) * 0.05).to(torch.bfloat16)
-    comb = _comb(g, t)
+    comb = _comb(g, t) if case == "random" else _edge_comb(case, t, g)
     want = routed_experts_reference(x.float(), comb, e_gu.float(), e_down.float())
     dev = torch.device("neuron", 0)
     f = torch.compile(routed_experts, backend="neuron", fullgraph=True, dynamic=False)
     with torch.no_grad():
-        got = f(x.to(dev), comb.to(dev), e_gu.to(dev), e_down.to(dev)).cpu()
+        got = f(x.to(dev), comb.to(dev), e_gu.to(dev), e_down.to(dev)).cpu().float()
     assert got.shape == (t, d)
-    assert float((got - want).abs().max() / want.abs().max()) < 2e-2
+    if case == "empty":
+        assert float(got.abs().max()) == 0.0
+    else:
+        assert float((got - want).abs().max() / want.abs().max()) < 2e-2
