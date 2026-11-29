@@ -268,7 +268,8 @@ def decoder_layer(
     else:
         chunk = q_chunk if q_chunk and q_chunk < sb else sb
         for c in range(0, sb, chunk):
-            qs = q[:, :, c : c + chunk].reshape(kvl, g * min(chunk, sb - c), hd)
+            n = min(chunk, sb - c)  # the state's rows only: the last chunk may be shorter
+            qs = q[:, :, c : c + n].reshape(kvl, g * n, hd)
             outs.append(_attend(qs, ks, vs, state_bias).reshape(kvl, g, -1, hd))
     pq = t - sb
     chunk = q_chunk if q_chunk and q_chunk < pq else pq
