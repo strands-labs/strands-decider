@@ -155,3 +155,28 @@ def test_expert_parallel_ranks_sum_to_one_rank(tmp_path) -> None:
             ffn(ranks[1], i, lambda x, o=other: o.append(x) or x)
             got = ffn(ranks[0], i, lambda x, o=other: x + o[0])
             np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=1e-5, atol=1e-5)
+
+
+def test_split_pass_state_chunks_stop_at_the_state(tmp_path) -> None:
+    """The split pass's state attention in q_chunk rows (no NKI kernel): a state bucket that
+    isn't a multiple of q_chunk gives the same rows as one unchunked pass."""
+    from strands_decider.backends.neuron import pack
+    from strands_decider.backends.neuron_model import Rank
+
+    _tiny_checkpoint(tmp_path, moe=True)
+    rng = np.random.default_rng(3)
+    state = [int(x) for x in rng.integers(1, 512, 23)]
+    questions = [[int(x) for x in rng.integers(1, 512, n)] for n in (5, 9)]
+    b = pack(state, questions, pad_id=0, state_buckets=(24,), question_buckets=(16, 32))
+    rows = []
+    with torch.no_grad():
+        for q_chunk in (0, 16):  # 24 state rows: chunks of 16 and 8
+            opts = {
+                "device": "cpu",
+                "dtype": "float32",
+                "compile": False,
+                "max_positions": 1024,
+                "q_chunk": q_chunk,
+            }
+            rows.append(Rank(str(tmp_path), 1, 0, opts).forward(b)[0])
+    np.testing.assert_allclose(rows[1], rows[0], rtol=1e-5, atol=1e-5)
