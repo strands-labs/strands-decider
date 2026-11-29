@@ -206,7 +206,7 @@ def module(x, comb, e_gu, e_down):
     """strands_decider.backends.neuron_moe_nki.routed_experts on the model's weight layout."""
     from strands_decider.backends.neuron_moe_nki import routed_experts
 
-    return routed_experts(x, comb, e_gu, e_down)
+    return routed_experts(x, comb, e_gu, e_down).float()
 
 
 def kernel_only(xk, idxk, nchk, affk, wgu, wd):
