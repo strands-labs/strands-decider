@@ -3,16 +3,17 @@
 `routed_experts(x, comb, e_gu, e_down)` returns what the dense-masked path computes,
 sum over the local experts e of comb[:, e] * expert_e(x), but each expert runs only on the tokens
 whose top k include it. The token lists come from the NKI Library's find_nonzero_indices; the
-experts run in `_kernel`, an NKI kernel:
+experts run in an NKI kernel (`_build_kernel`):
 
 For each local expert in turn, both physical cores of the LNC=2 NeuronCore load their half of the
 expert's intermediate dimension (gate/up columns and down-projection rows) into SBUF once, then
 run a dynamic loop over the expert's 128-token chunks: gather the chunk's rows of x (indirect
 DMA), transpose them on the PE, gate/up projection, GELU(tanh)(gate) * up, transpose, down
 projection over the core's half, scale each row by its routing weight, and add the rows into the
-core's own output in HBM (DMA read-modify-write). The wrapper adds the two cores' partial sums.
-Both cores run the same trip counts (with the cores on different experts, dynamic loops of 8 or
-more iterations hung the core).
+core's own bf16 partial sums in HBM (DMA read-modify-write). After a barrier the two cores add
+the partials into the bf16 result, each for every other 128-row tile. Both cores run the same
+trip counts (with the cores on different experts, dynamic loops of 8 or more iterations hung
+the core).
 
 Imports of torch-neuronx, nki and nkilib happen on first use, so this module imports anywhere.
 """
@@ -33,23 +34,24 @@ def _build_kernel() -> Any:
 
     @nki.jit  # type: ignore[untyped-decorator]
     def routed_kernel(x: Any, idx: Any, nch: Any, aff: Any, wgu: Any, wd: Any) -> Any:
-        """x [T+P, D] bf16 (then P zero rows); idx [EL, T/P, P] int32: each expert's token ids,
-        then T + slot in the unused slots of its last chunk (a zero row, unique in the chunk);
-        nch [1, EL] int32: chunks per expert; aff [(T+P)*EL, 1] float32: token t's weight for
-        expert e at t*EL + e; wgu [D, EL, 2I] (gate | up), wd [EL, I, D]: the model's layout.
-        Returns [2*(T+P), D] float32: each core's partial sums."""
-        TP, D = x.shape
+        """x [T, D] bf16; idx [EL, T/P, P] int32: each expert's token ids, then T + slot in the
+        unused slots of its last chunk (they gather row T - 1, weigh 0, and add to partial row
+        T + slot, unique in the chunk); nch [1, EL] int32: chunks per expert; aff [(T+P)*EL, 1]
+        float32: token t's weight for expert e at t*EL + e (0 for t >= T); wgu [D, EL, 2I]
+        (gate | up), wd [EL, I, D]: the model's layout. Returns [T, D] bf16."""
         _, EL, I2 = wgu.shape
         inter = I2 // 2
         H = inter // 2
         NCH = idx.shape[1]
+        T = NCH * P
+        TP, D = T + P, x.shape[1]
         KD = D // P
         KH = (H + P - 1) // P
         core = nl.program_id(axis=0)
-        out = nl.ndarray((2 * TP, D), dtype=nl.float32, buffer=nl.shared_hbm)
+        out = nl.ndarray((2 * TP, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)
         base = core * TP
 
-        zero = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf)
+        zero = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf)
         nisa.memset(dst=zero, value=0.0)
         for r in range(TP // P):
             nisa.dma_copy(dst=out[base + r * P : base + (r + 1) * P, 0:D], src=zero)
@@ -58,13 +60,13 @@ def _build_kernel() -> Any:
         idx2 = idx.reshape((EL * NCH, P))
         reg = nisa.register_alloc()
 
+        row = EL * I2  # rows of wgu are EL * 2I apart
+
         for e in range(EL):
-            # This core's half of the expert: gate columns core*H.., up columns I + core*H..,
-            # down rows core*H..
-            # One strided DMA per half for all KD row tiles (rows of wgu are EL * 2I apart), and
-            # one for the whole down-projection tiles: fewer, longer DMAs than one per tile.
+            # This core's half of the expert: gate columns core*H.., up columns I + core*H.., down
+            # rows core*H..; one strided DMA per gate/up half over the KD row tiles, and one for
+            # the whole down-projection tiles.
             wg = nl.ndarray((P, KD, 2 * H), dtype=nl.bfloat16, buffer=nl.sbuf)
-            row = EL * I2
             for half, c0 in ((0, core * H), (1, inter + core * H)):
                 nisa.dma_copy(
                     dst=wg[0:P, 0:KD, half * H : (half + 1) * H],
@@ -97,8 +99,13 @@ def _build_kernel() -> Any:
                     ),
                 )
                 xs = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf)
+                tok_x = nl.ndarray(
+                    (P, 1), dtype=nl.int32, buffer=nl.sbuf
+                )  # padding slots: row T - 1
+                nisa.tensor_scalar(dst=tok_x, data=tok, op0=nl.minimum, operand0=T - 1)
                 nisa.dma_copy(
-                    dst=xs, src=x.ap([[D, P], [1, D]], offset=0, vector_offset=tok, indirect_dim=0)
+                    dst=xs,
+                    src=x.ap([[D, P], [1, D]], offset=0, vector_offset=tok_x, indirect_dim=0),
                 )
                 addr = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
                 nisa.tensor_scalar(
@@ -174,7 +181,19 @@ def _build_kernel() -> Any:
                 nisa.dma_compute(dst=dst, srcs=[dst, y], reduce_op=nl.add)
 
             nl.fori_loop(0, reg, chunk)
-        return out
+        # Both cores' partial sums into the result: after a barrier, each core adds the two halves
+        # for every other 128-row tile.
+        res = nl.ndarray((T, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+        nisa.core_barrier(out, (0, 1))
+        for r in range(core, T // P, 2):
+            a = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf)
+            b = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.dma_copy(dst=a, src=out[r * P : (r + 1) * P, 0:D])
+            nisa.dma_copy(dst=b, src=out[TP + r * P : TP + (r + 1) * P, 0:D])
+            sm = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=sm, data1=a, data2=b, op=nl.add)
+            nisa.dma_copy(dst=res[r * P : (r + 1) * P, 0:D], src=sm)
+        return res
 
     return routed_kernel
 
@@ -192,8 +211,8 @@ def _kernels() -> tuple[Any, Any]:
 
 def routed_experts(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
     """x [T, D] (bf16), comb [T, EL] float32 routing weights (0 where the expert isn't in the
-    token's top k), e_gu [D, EL, 2I], e_down [EL, I, D]: sum_e comb[:, e] * expert_e(x) as
-    float32 [T, D], computing each expert on its routed tokens only."""
+    token's top k), e_gu [D, EL, 2I], e_down [EL, I, D]: sum_e comb[:, e] * expert_e(x) as bf16
+    [T, D], computing each expert on its routed tokens only."""
     import torch
 
     fnz, experts = _kernels()
@@ -214,10 +233,8 @@ def routed_experts(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
     pad = (tp + torch.arange(tp, device=dv, dtype=torch.int32) % P)[None, :].expand(el, tp)
     idx = torch.where(idx < 0, pad, idx).reshape(el, tp // P, P)
     nch = torch.ceil(counts.to(torch.float32) / P).to(torch.int32).reshape(1, el)
-    xp = torch.cat([x.to(torch.bfloat16), torch.zeros(P, d, dtype=torch.bfloat16, device=dv)])
     aff = torch.cat([comb.to(torch.float32), torch.zeros(P, el, device=dv)]).reshape(-1, 1)
-    out = experts[(2,)](xp, idx, nch, aff, e_gu, e_down).reshape(2, tp + P, d)
-    return (out[0] + out[1])[:t]
+    return experts[(2,)](x.to(torch.bfloat16), idx, nch, aff, e_gu, e_down)[:t]
 
 
 def routed_experts_reference(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
