@@ -26,11 +26,20 @@ P = 128
 PSUM_F = 512
 _CACHE: dict[str, Any] = {}
 
+# NKI 0.8 (Neuron SDK 2.34) moved the LNC barrier to nki.lnc and deprecated nki.isa's. Resolved here,
+# outside the traced code: torch.compile can't trace an import that fails (NKI 0.7 has no nki.lnc).
+try:
+    from nki.lnc import core_barrier as _lnc_core_barrier
+except ImportError:
+    _lnc_core_barrier = None
+
 
 def _build_kernel() -> Any:
     import nki
     import nki.isa as nisa
     import nki.language as nl
+
+    core_barrier = _lnc_core_barrier or nisa.core_barrier
 
     @nki.jit  # type: ignore[untyped-decorator]
     def routed_kernel(x: Any, idx: Any, nch: Any, aff: Any, wgu: Any, wd: Any) -> Any:
@@ -58,7 +67,6 @@ def _build_kernel() -> Any:
 
         ident = nl.shared_identity_matrix(P, dtype=nl.bfloat16)
         idx2 = idx.reshape((EL * NCH, P))
-        reg = nisa.register_alloc()
 
         row = EL * I2  # rows of wgu are EL * 2I apart
 
@@ -85,7 +93,7 @@ def _build_kernel() -> Any:
             nisa.dma_copy(dst=cnt_d, src=nch[0:1, e : e + 1])
             cnt = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
             nisa.tensor_copy(dst=cnt, src=cnt_d)
-            nisa.register_load(reg, cnt)
+            n_chunks = nisa.scalar_load(cnt)
 
             def chunk(j: Any, e: int = e, wg: Any = wg, wdn: Any = wdn) -> None:
                 tok = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -180,11 +188,11 @@ def _build_kernel() -> Any:
                 dst = out.ap([[D, P], [1, D]], offset=base * D, vector_offset=tok, indirect_dim=0)
                 nisa.dma_compute(dst=dst, srcs=[dst, y], reduce_op=nl.add)
 
-            nl.fori_loop(0, reg, chunk)
+            nl.fori_loop(0, n_chunks, chunk)
         # Both cores' partial sums into the result: after a barrier, each core adds the two halves
         # for every other 128-row tile.
         res = nl.ndarray((T, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)
-        nisa.core_barrier(out, (0, 1))
+        core_barrier(out, (0, 1))
         for r in range(core, T // P, 2):
             a = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf)
             b = nl.ndarray((P, D), dtype=nl.float32, buffer=nl.sbuf)
