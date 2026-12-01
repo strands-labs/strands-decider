@@ -217,7 +217,7 @@ def test_serve_command_options(ckpt, tmp_path, monkeypatch):
         ),
         ([str(ckpt), "--dtype", "float16"], "--dtype is one of"),
         ([str(ckpt), "--max-length", "0"], "greater than or equal to 1"),
-        ([str(ckpt), "--device-map", "auto"], "--device-map is only supported for v1"),
+        ([str(ckpt), "--device", "cpu", "--device-map", "auto"], "across CUDA GPUs"),
         ([str(ckpt), "--device", "tpu"], "model checkpoints run on cpu, cuda, mps"),
     ):
         code, out = _cli("serve", *args)
@@ -266,3 +266,9 @@ def test_ask_on_a_model_checkpoint(ckpt, text_only, tmp_path):
     ):
         code, out = _cli("ask", args[0], "--state", "x", "--noul", "y?", *args[1:])
         assert code == 2 and hint in out, out
+
+
+def test_a_model_checkpoint_splits_across_gpus_with_cuda_only(ckpt):
+    # --device-map works for model checkpoints as for v1 (tests/test_backend_transformers.py), on CUDA.
+    with pytest.raises(ValueError, match="CUDA"):
+        server.create_app(str(ckpt), device="cpu", warmup=False, device_map="auto")

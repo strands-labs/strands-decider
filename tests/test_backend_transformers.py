@@ -34,6 +34,9 @@ from strands_decider.modeling import checkpoint_dir
 CUDA = torch.cuda.is_available()
 REAL = os.environ.get("STRANDS_DECIDER_TEST_CHECKPOINT")
 needs_cuda = pytest.mark.skipif(not CUDA, reason="needs CUDA")
+needs_two_gpus = pytest.mark.skipif(
+    not CUDA or torch.cuda.device_count() < 2, reason="needs two CUDA GPUs"
+)
 needs_real = pytest.mark.skipif(not REAL, reason="set STRANDS_DECIDER_TEST_CHECKPOINT")
 # 80 x 40 resizes to 1104 x 528, which the image processor's own resize would take to 1152 x 528,
 # so that its vectors would not fill its placeholders: the processor runs with its resize off.
@@ -409,3 +412,106 @@ def test_a_real_checkpoint_reuses_its_states_as_full_passes_in_float32():
         for qs in batches:
             got = _reusing(full).forward(state, qs)
             assert _rel(full.forward(state, qs), got) < 1e-3, (state_len, len(qs[0]))
+
+
+def test_a_device_map_needs_cuda(ckpt):
+    with pytest.raises(ValueError, match="CUDA"):
+        load_backend(str(ckpt), device_map="auto")
+
+
+def test_a_device_map_goes_to_transformers_and_the_model_stays_put(ckpt, monkeypatch):
+    """CPU stand-in (`serve --device-map`): the map reaches transformers, and the backend does not
+    move the model after, which would gather a split onto one GPU. Everything stays on the CPU
+    here; where a split's inputs go is the two-GPU test's to check."""
+    from strands_decider.backends import transformers as backend_module
+
+    load = backend_module._from_pretrained
+    maps = []
+
+    def from_pretrained(architecture, path, config, dtype, device_map=None):
+        maps.append(device_map)
+        model = load(architecture, path, config, dtype)
+        model.to = lambda *args, **kwargs: pytest.fail("a model loaded with a device_map was moved")
+        return model
+
+    monkeypatch.setattr(backend_module, "_from_pretrained", from_pretrained)
+    split = load_backend(str(ckpt), device="cuda", dtype="float32", device_map="auto")
+    monkeypatch.undo()
+
+    assert maps == ["auto"]
+    one = load_backend(str(ckpt), dtype="float32")
+    assert _rel(_numbers(ckpt, request(), one), _numbers(ckpt, request(), split)) < 1e-6
+
+
+@needs_cuda
+def test_a_device_map_takes_its_gpus_from_cuda_visible_devices(ckpt):
+    with pytest.raises(ValueError, match="CUDA_VISIBLE_DEVICES"):
+        load_backend(str(ckpt), device="cuda:1", device_map="auto")
+
+
+def test_a_model_that_does_not_fit_the_gpus_is_refused(ckpt, monkeypatch):
+    """transformers offloads what doesn't fit to the CPU or disk; the backend refuses instead."""
+    from strands_decider.backends import transformers as backend_module
+
+    load = backend_module._from_pretrained
+
+    def offloaded(architecture, path, config, dtype, device_map=None):
+        model = load(architecture, path, config, dtype)
+        model.hf_device_map = {
+            "model.language_model.layers.0": 0,
+            "model.language_model.norm": "cpu",
+        }
+        return model
+
+    monkeypatch.setattr(backend_module, "_from_pretrained", offloaded)
+    with pytest.raises(ValueError, match=r"doesn't fit on the visible GPUs.*cpu"):
+        load_backend(str(ckpt), device="cuda", dtype="float32", device_map="auto")
+
+
+def _two_gpu_map(ckpt) -> dict:
+    """The decoder layers split in two, the second half and the final norm on GPU 1, the rest
+    on GPU 0: the shape of the map accelerate makes for "auto" on a model larger than one GPU."""
+    model = load_backend(str(ckpt), dtype="float32").model
+    lm = next(name for name, _ in model.named_modules() if name.endswith("language_model"))
+    n_layers = len(model.get_submodule(lm).layers)
+    assert n_layers >= 2, n_layers
+    device_map: dict = {}
+
+    def place(prefix: str, module) -> None:
+        if prefix == f"{lm}.layers":
+            pass  # the layers, one entry each, below
+        elif lm.startswith(prefix + ".") or prefix in (lm, ""):
+            # A container is split into its children: a tensor of its own would have no entry.
+            own = [*module.named_parameters(recurse=False), *module.named_buffers(recurse=False)]
+            assert not own, f"{prefix or 'the model'} holds {[n for n, _ in own]}: map it too"
+        if prefix == f"{lm}.layers":
+            for i in range(n_layers):
+                device_map[f"{prefix}.{i}"] = int(i >= n_layers // 2)
+        elif prefix == f"{lm}.norm":
+            device_map[prefix] = 1
+        elif lm.startswith(prefix + ".") or prefix == lm or prefix == "":
+            for name, child in module.named_children():
+                place(f"{prefix}.{name}" if prefix else name, child)
+        else:
+            device_map[prefix] = 0
+
+    place("", model)
+    return device_map
+
+
+@needs_two_gpus
+def test_a_model_split_across_two_gpus_answers_as_on_one(ckpt):
+    """With the state reused and as full passes, with and without an image: each layer on its GPU,
+    the inputs moved to it, the keys and values of a reused state kept on their layer's GPU."""
+    device_map = _two_gpu_map(ckpt)
+    assert set(device_map.values()) == {0, 1}, device_map
+    one = load_backend(str(ckpt), device="cuda", dtype="float32")
+    split = load_backend(str(ckpt), device="cuda", dtype="float32", device_map=device_map)
+    assert {p.device.index for p in split.model.parameters()} == {0, 1}
+    assert split.describe()["devices"] == ["cuda:0", "cuda:1"]
+    for req in (request(), request(IMAGES[:1])):
+        assert _rel(_numbers(ckpt, req, one), _numbers(ckpt, req, split)) < 1e-4
+    full = load_backend(
+        str(ckpt), device="cuda", dtype="float32", device_map=device_map, reuse_state=False
+    )
+    assert _rel(_numbers(ckpt, request(), one), _numbers(ckpt, request(), full)) < 1e-4
