@@ -29,6 +29,11 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
+try:  # NKI >= 0.8 (Neuron SDK 2.34)
+    from nki.lnc import core_barrier
+except ImportError:
+    core_barrier = nisa.core_barrier
+
 P = 128
 PSUM_F = 512
 
@@ -53,7 +58,6 @@ def routed_experts(x, idx, nch, aff, wgu, wd, barrier: int = 0, unroll: int = 1,
     ident = nl.shared_identity_matrix(P, dtype=nl.bfloat16)
     U = unroll  # chunks per loop iteration; nch counts iterations (ceil(count / (U * P)))
     idx2 = idx.reshape((EL * NCH // U, U * P))
-    reg = nisa.register_alloc()
 
     # Two SBUF slots for the experts' weights: expert e + 1's load is issued before expert e's
     # dynamic loop so the DMA overlaps that loop's compute.
@@ -78,7 +82,7 @@ def routed_experts(x, idx, nch, aff, wgu, wd, barrier: int = 0, unroll: int = 1,
         nisa.dma_copy(dst=cnt_d, src=nch[0:1, e : e + 1])
         cnt = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=cnt, src=cnt_d)
-        nisa.register_load(reg, cnt)
+        n_iter = nisa.scalar_load(cnt)
 
         def chunk(j, u, e=e, wg=wg, wdn=wdn):
             tok = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -161,11 +165,11 @@ def routed_experts(x, idx, nch, aff, wgu, wd, barrier: int = 0, unroll: int = 1,
             rows = out.ap([[D, P], [1, D]], offset=base * D, vector_offset=tok, indirect_dim=0)
             nisa.dma_compute(dst=rows, srcs=[rows, y], reduce_op=nl.add)
             if barrier:
-                nisa.core_barrier(out, (0, 1))
+                core_barrier(out, (0, 1))
 
         def body(j, chunk=chunk):
             for u in range(U):
                 chunk(j, u)
 
-        nl.fori_loop(0, reg, body)
+        nl.fori_loop(0, n_iter, body)
     return out
