@@ -256,6 +256,11 @@ transformers `device_map` of the same name; the head runs on `cuda:0`. The layer
 after the other, so the split adds memory, not speed. The 26B-A4B serves this way on four
 48 GB L40S GPUs (16 to 21 GB on each), at about 200 ms for one short question and 370 ms for
 two, with probabilities within 0.03 of the model on CPU. CUDA only, and not with `--vision`.
+A v2 model checkpoint splits the same way, images included: its inputs go to the input
+embeddings' GPU, each layer's keys and values stay on its GPU, and the readout runs on the CPU
+from the last GPU's hidden states. The v2 26B-A4B and 31B serve this way on four L40S GPUs and
+conform to their golden vectors. A model that doesn't fit on the visible GPUs is refused rather
+than offloaded to the CPU.
 
 The server warms up before it accepts requests, so no request waits for a kernel to compile:
 it asks each question kind once, then every number of questions up to `--max-batch` (larger
