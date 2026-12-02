@@ -15,12 +15,15 @@ COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 # No .git in the build context, so setuptools-scm takes the version from here.
 ARG PACKAGE_VERSION=0.0.0+eks
-# The CPU build of torch (the PyPI arm64 wheel also carries CUDA), and the transformers release
-# tested with it. torch depends on setuptools, and the CPU index's copy has known
-# vulnerabilities, so setuptools comes from PyPI.
+# The CPU builds of torch and torchvision (the PyPI arm64 wheels carry CUDA, and a PyPI
+# torchvision does not load with a CPU-index torch), and the transformers release tested with
+# them. torch depends on setuptools, and the CPU index's copy has known vulnerabilities, so
+# setuptools comes from PyPI.
 ARG TORCH_VERSION=2.14.1
+ARG TORCHVISION_VERSION=0.29.1
 ARG TRANSFORMERS_VERSION=5.20.2
 RUN pip install --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_VERSION}" \
+      "torchvision==${TORCHVISION_VERSION}" \
     && SETUPTOOLS_SCM_PRETEND_VERSION=${PACKAGE_VERSION} \
        pip install . "transformers==${TRANSFORMERS_VERSION}" "setuptools>=80"
 
