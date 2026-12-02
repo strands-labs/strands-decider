@@ -68,8 +68,8 @@ Set in `cdk.json`, or pass `-c key=value` to `cdk deploy`:
 
 The DLC is amd64 and CUDA only, so it runs on an NVIDIA node, not on the Graviton pool. Its
 entrypoint serves on port 8080 and reads the model from `DECIDER_CHECKPOINT`, in the layout the
-stack's init container writes. This adds a `g5.xlarge` (A10G) node pool and a deployment that
-reuse the stack's service account and model copy:
+stack's init container writes. This adds a GPU node pool (A10G, L4 or L40S, whichever the region
+has capacity for) and a deployment that reuse the stack's service account and model copy:
 
 ```bash
 export MODEL_S3_URI=$(kubectl -n strands-decider get deploy strands-decider \
@@ -88,7 +88,8 @@ spec:
     spec:
       nodeClassRef: {group: eks.amazonaws.com, kind: NodeClass, name: default}
       requirements:
-        - {key: node.kubernetes.io/instance-type, operator: In, values: ["g5.xlarge"]}
+        # Several types, so a region short of one still has the others. Not every region offers all.
+        - {key: node.kubernetes.io/instance-type, operator: In, values: ["g6.xlarge", "g5.xlarge", "g6e.xlarge", "g6.2xlarge", "g5.2xlarge"]}
         - {key: kubernetes.io/arch, operator: In, values: ["amd64"]}
         - {key: karpenter.sh/capacity-type, operator: In, values: ["on-demand"]}
       taints:
@@ -145,10 +146,15 @@ spec:
   ports: [{name: http, port: 8080, targetPort: http}]
 ```
 
-Save it as `gpu.yaml`, then `envsubst '${MODEL_S3_URI}' < gpu.yaml | kubectl apply -f -`.
-The first pod is ready in about 12 minutes (the node, the image pull and an 80 s warm-up), then a
-request with two questions takes about 160 ms. The DLC runs as root. Auto Mode installs the NVIDIA
-driver and device plugin itself.
+Save it as `gpu.yaml`, then `envsubst '${MODEL_S3_URI}' < gpu.yaml | kubectl apply -f -`
+(`envsubst` comes with gettext; on macOS, `brew install gettext`). Once a GPU node is up, the pod
+is ready in about 5 minutes (the image pull and an 80 s warm-up); then a request with two
+questions takes about 160 ms. The DLC runs as root. Auto Mode installs the NVIDIA driver and device
+plugin itself.
+
+If the pod stays `Pending` and `kubectl -n strands-decider get events` shows
+`InsufficientCapacityError`, the cluster's Availability Zones have no free GPU instance of those
+types. Auto Mode keeps retrying; otherwise deploy the stack in another region.
 
 ## Delete it
 
