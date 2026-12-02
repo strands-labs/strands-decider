@@ -64,6 +64,12 @@ def load_backend(
                 f"device_map spreads the model over every visible GPU, not {device}: choose them "
                 "with CUDA_VISIBLE_DEVICES and pass --device cuda"
             )
+        # Refused before the weights load: these can never put the model on a GPU.
+        if not torch.cuda.is_available():
+            raise ValueError("device_map splits the model across CUDA GPUs, and none is visible")
+        targets = device_map.values() if isinstance(device_map, dict) else [device_map]
+        if all(str(t) in ("cpu", "disk") for t in targets):
+            raise ValueError(f"device_map {device_map!r} puts the model on no GPU")
     config = transformers.AutoConfig.from_pretrained(path)
     if config.model_type not in _ARCHITECTURES:
         raise ValueError(f"{path}: not a Gemma 4 model checkpoint ({config.model_type!r})")
@@ -89,21 +95,19 @@ def load_backend(
 
 
 def _check_on_gpus(path: str, model: Any) -> None:
-    """Every module of a model loaded with a device_map on a GPU: transformers puts what doesn't
-    fit on the CPU or disk, where each request would wait on it (or fail without an offload
-    folder)."""
-    placement = getattr(model, "hf_device_map", None) or {}
-    off = sorted(
-        {
-            str(d)
-            for d in placement.values()
-            if not isinstance(d, int) and not str(d).startswith("cuda")
-        }
-    )
-    if off:
+    """Every weight of a model loaded with a device_map on a GPU, checked on the loaded tensors
+    themselves. What transformers offloads because it doesn't fit (to the CPU or disk) is left on
+    `meta`, and each request would wait on it."""
+    tensors = [*model.parameters(), *model.buffers()]
+    off = sorted({str(t.device) for t in tensors if t.device.type != "cuda"})
+    if not off:
+        return
+    if "meta" in off:
         raise ValueError(
-            f"{path}: the model doesn't fit on the visible GPUs; device_map put parts of it on {', '.join(off)}"
+            f"{path}: the model doesn't fit on the visible GPUs; device_map offloaded parts of it "
+            "to the CPU or disk (meta)"
         )
+    raise ValueError(f"{path}: device_map put parts of the model on {', '.join(off)}, not a GPU")
 
 
 def _image_processor(path: str, model_type: str) -> Any:

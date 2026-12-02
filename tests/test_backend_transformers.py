@@ -435,6 +435,9 @@ def test_a_device_map_goes_to_transformers_and_the_model_stays_put(ckpt, monkeyp
         return model
 
     monkeypatch.setattr(backend_module, "_from_pretrained", from_pretrained)
+    # Everything stays on the CPU here, which the GPU checks would refuse.
+    monkeypatch.setattr(backend_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(backend_module, "_check_on_gpus", lambda path, model: None)
     split = load_backend(str(ckpt), device="cuda", dtype="float32", device_map="auto")
     monkeypatch.undo()
 
@@ -449,23 +452,61 @@ def test_a_device_map_takes_its_gpus_from_cuda_visible_devices(ckpt):
         load_backend(str(ckpt), device="cuda:1", device_map="auto")
 
 
-def test_a_model_that_does_not_fit_the_gpus_is_refused(ckpt, monkeypatch):
-    """transformers offloads what doesn't fit to the CPU or disk; the backend refuses instead."""
+MPS = torch.backends.mps.is_available()
+
+
+@pytest.mark.parametrize("device_map", ["cpu", "disk", {"": "cpu"}])
+def test_a_device_map_that_targets_no_gpu_is_refused_before_loading(ckpt, monkeypatch, device_map):
+    from strands_decider.backends import transformers as backend_module
+
+    monkeypatch.setattr(backend_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        backend_module, "_from_pretrained", lambda *a, **k: pytest.fail("the weights were loaded")
+    )
+    with pytest.raises(ValueError, match="puts the model on no GPU"):
+        load_backend(str(ckpt), device="cuda", device_map=device_map)
+
+
+@pytest.mark.skipif(CUDA, reason="a GPU is visible here")
+def test_a_device_map_without_a_visible_gpu_is_refused(ckpt):
+    with pytest.raises(ValueError, match="none is visible"):
+        load_backend(str(ckpt), device="cuda", device_map="auto")
+
+
+@pytest.mark.skipif(CUDA or MPS, reason="auto would place the model on an accelerator")
+def test_a_map_that_loads_on_the_cpu_is_refused_after_loading(ckpt, monkeypatch):
+    """`auto` with no accelerator loads everything on the CPU, and transformers sets no
+    hf_device_map for it: the loaded weights' devices are what's checked."""
+    from strands_decider.backends import transformers as backend_module
+
+    monkeypatch.setattr(backend_module.torch.cuda, "is_available", lambda: True)
+    with pytest.raises(ValueError, match=r"put parts of the model on cpu, not a GPU"):
+        load_backend(str(ckpt), device="cuda", dtype="float32", device_map="auto")
+
+
+def test_an_offloaded_model_is_refused(ckpt, monkeypatch):
+    """What doesn't fit, transformers offloads to the CPU or disk: those weights are on `meta`."""
     from strands_decider.backends import transformers as backend_module
 
     load = backend_module._from_pretrained
 
     def offloaded(architecture, path, config, dtype, device_map=None):
-        model = load(architecture, path, config, dtype)
-        model.hf_device_map = {
-            "model.language_model.layers.0": 0,
-            "model.language_model.norm": "cpu",
-        }
-        return model
+        return load(architecture, path, config, dtype).to("meta")
 
+    monkeypatch.setattr(backend_module.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(backend_module, "_from_pretrained", offloaded)
-    with pytest.raises(ValueError, match=r"doesn't fit on the visible GPUs.*cpu"):
+    with pytest.raises(ValueError, match=r"offloaded parts of it to the CPU or disk \(meta\)$"):
         load_backend(str(ckpt), device="cuda", dtype="float32", device_map="auto")
+
+
+@needs_cuda
+def test_a_device_map_on_one_gpu_is_accepted(ckpt):
+    """The model fits one GPU: `auto` puts every weight and buffer there, and nothing is refused."""
+    backend = load_backend(str(ckpt), device="cuda", dtype="float32", device_map="auto")
+    tensors = [*backend.model.parameters(), *backend.model.buffers()]
+    assert {t.device.type for t in tensors} == {"cuda"}
+    one = load_backend(str(ckpt), device="cuda", dtype="float32")
+    assert _rel(_numbers(ckpt, request(), one), _numbers(ckpt, request(), backend)) < 1e-4
 
 
 def _two_gpu_map(ckpt) -> dict:
