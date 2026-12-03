@@ -223,7 +223,7 @@ def test_serve_command_options(ckpt, tmp_path, monkeypatch):
         ([str(ckpt), "--quantization", "2bit"], "--quantization is one of"),
         ([str(ckpt), "--device", "cpu", "--quantization", "4bit"], "needs a CUDA device"),
         ([str(ckpt), "--max-length", "0"], "greater than or equal to 1"),
-        ([str(ckpt), "--device-map", "auto"], "--device-map is only supported for v1"),
+        ([str(ckpt), "--device", "cpu", "--device-map", "auto"], "across CUDA GPUs"),
         ([str(ckpt), "--device", "tpu"], "model checkpoints run on cpu, cuda, mps"),
     ):
         code, out = _cli("serve", *args)
@@ -284,3 +284,9 @@ def test_quantization_needs_bitsandbytes(ckpt, monkeypatch):
     monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
     with pytest.raises(ValueError, match=r"strands-decider\[quantization\]"):
         load_decision_engine(str(ckpt), device="cuda", quantization="4bit")
+
+
+def test_a_model_checkpoint_splits_across_gpus_with_cuda_only(ckpt):
+    # --device-map works for model checkpoints as for v1 (tests/test_backend_transformers.py), on CUDA.
+    with pytest.raises(ValueError, match="CUDA"):
+        server.create_app(str(ckpt), device="cpu", warmup=False, device_map="auto")

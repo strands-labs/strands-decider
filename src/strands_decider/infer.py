@@ -78,6 +78,9 @@ _ROW_STATES = ("keys", "values", "conv_states", "recurrent_states")
 # Tensors a cache layer may hold that describe the layer, not a row, and so are shared
 # by every fork unchanged: a sliding-window layer's window size (Gemma 4), a 0-dim tensor.
 _SHARED_TENSORS = ("_sliding_window_tensor",)
+# 0-dim tensors that count the tokens a layer has seen: a linear-attention layer's length
+# (transformers 5.25). The layer advances its counter in place, so each fork gets a copy.
+_COUNTERS = ("cumulative_length_linear",)
 
 
 def _fork_layered_cache(cache: Any, n: int) -> Any:
@@ -106,6 +109,9 @@ def _fork_layered_cache(cache: Any, n: int) -> Any:
             if isinstance(v, torch.Tensor):
                 if name in _SHARED_TENSORS and v.dim() == 0:
                     continue  # per-layer, not per-row: every fork keeps it as it is
+                if name in _COUNTERS and v.dim() == 0:
+                    setattr(nl, name, v.clone())  # a shared one would move the prefix's count
+                    continue
                 if not is_state:
                     raise UnforkableCache(
                         f"cache layer {type(layer).__name__} holds tensor {name!r}"

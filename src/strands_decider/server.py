@@ -119,10 +119,8 @@ def create_app(
     # A model checkpoint gets its own app; anything else takes v1's path below, unchanged.
     # Tests that inject a v1 engine (`build_engine`) skip the check.
     if build_engine is None and is_model_checkpoint(checkpoint, revision=revision):
-        if device_map:
-            raise ValueError(
-                "--device-map is only supported for v1 model checkpoints; this one runs on one device"
-            )
+        if device_map is not None and not device.startswith("cuda"):
+            raise ValueError("--device-map splits the model across CUDA GPUs: use it with cuda")
         if vision:
             warnings.warn(
                 "--vision is only supported for v1 model checkpoints; this one takes images when its "
@@ -142,6 +140,7 @@ def create_app(
             max_concurrency=max_concurrency or 1,
             queue_timeout=queue_timeout,
             revision=revision,
+            device_map=device_map,
         )
         if warmup:  # before uvicorn binds the listener
             _warm_up_decision(engine)

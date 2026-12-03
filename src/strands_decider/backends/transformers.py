@@ -47,13 +47,33 @@ def load_backend(
     reuse_state: bool = True,
     max_batch: int = 32,
     max_batch_tokens: int | None = None,
+    device_map: str | dict[str, int | str] | None = None,
 ) -> TransformersBackend:
     """The model checkpoint in directory `path` on `device`, in `dtype` (the device's own by
     default). The vision encoder is built only with the image processor (`load_image_processor`),
     and the audio tower never: the core refuses audio, and it has no SDPA path.
     `quantization` ("4bit" or "8bit", CUDA only) loads the linear layers, the text decoder's and
     the image encoder's, with bitsandbytes: about a third or a half of the bfloat16 memory, for a
-    small change of the probabilities."""
+    small change of the probabilities.
+
+    `device_map` (CUDA only, such as "auto") splits the model across the visible GPUs, for a
+    model larger than one: transformers places each layer, and the model is not moved after.
+    CUDA_VISIBLE_DEVICES chooses the GPUs. A model that doesn't fit on them is refused, where
+    transformers would offload layers to the CPU or disk."""
+    if device_map is not None:
+        if torch.device(device).type != "cuda":
+            raise ValueError("device_map splits the model across CUDA GPUs: use it with cuda")
+        if torch.device(device).index is not None:
+            raise ValueError(
+                f"device_map spreads the model over every visible GPU, not {device}: choose them "
+                "with CUDA_VISIBLE_DEVICES and pass --device cuda"
+            )
+        # Refused before the weights load: these can never put the model on a GPU.
+        if not torch.cuda.is_available():
+            raise ValueError("device_map splits the model across CUDA GPUs, and none is visible")
+        targets = device_map.values() if isinstance(device_map, dict) else [device_map]
+        if all(str(t) in ("cpu", "disk") for t in targets):
+            raise ValueError(f"device_map {device_map!r} puts the model on no GPU")
     config = transformers.AutoConfig.from_pretrained(path)
     if config.model_type not in _ARCHITECTURES:
         raise ValueError(f"{path}: not a Gemma 4 model checkpoint ({config.model_type!r})")
@@ -63,17 +83,41 @@ def load_backend(
         config.vision_config = None
     torch_dtype = getattr(torch, dtype) if dtype else _DEVICE_DTYPES[torch.device(device).type]
     model = _from_pretrained(
-        _ARCHITECTURES[config.model_type], path, config, torch_dtype, device, quantization
+        _ARCHITECTURES[config.model_type],
+        path,
+        config,
+        torch_dtype,
+        device,
+        quantization,
+        device_map,
     )
+    if device_map is not None:
+        _check_on_gpus(path, model)
     use_prefix_bidir(model)
+    # Split or quantized: the loader placed the model, and a later move can gather or reject it.
     return TransformersBackend(
-        # bitsandbytes places the model itself, and an 8-bit model refuses a later move.
-        (model if quantization else model.to(device)).eval(),
+        (model if quantization or device_map is not None else model.to(device)).eval(),
         image_processor=processor,
         reuse_state=reuse_state,
         max_batch=max_batch,
         max_batch_tokens=max_batch_tokens or _MAX_BATCH_TOKENS,
     )
+
+
+def _check_on_gpus(path: str, model: Any) -> None:
+    """Every weight of a model loaded with a device_map on a GPU, checked on the loaded tensors
+    themselves. What transformers offloads because it doesn't fit (to the CPU or disk) is left on
+    `meta`, and each request would wait on it."""
+    tensors = [*model.parameters(), *model.buffers()]
+    off = sorted({str(t.device) for t in tensors if t.device.type != "cuda"})
+    if not off:
+        return
+    if "meta" in off:
+        raise ValueError(
+            f"{path}: the model doesn't fit on the visible GPUs; device_map offloaded parts of it "
+            "to the CPU or disk (meta)"
+        )
+    raise ValueError(f"{path}: device_map put parts of the model on {', '.join(off)}, not a GPU")
 
 
 def _image_processor(path: str, model_type: str) -> Any:
@@ -110,6 +154,7 @@ def _from_pretrained(
     dtype: torch.dtype,
     device: str,
     quantization: str | None,
+    device_map: str | dict[str, int | str] | None = None,
 ) -> Any:
     """The model, loaded quietly: transformers' load report lists every tensor it doesn't build,
     the audio tower's hundreds. A checkpoint missing a tensor is refused, where transformers would
@@ -117,21 +162,20 @@ def _from_pretrained(
     verbosity = hf_logging.get_verbosity()
     hf_logging.set_verbosity_error()
     try:
-        quantized = (
-            {
-                "quantization_config": _quantization_config(quantization, dtype),
-                "device_map": {"": device},
-            }
-            if quantization
-            else {}
-        )
+        load_options: dict[str, Any] = {}
+        if quantization:
+            load_options["quantization_config"] = _quantization_config(quantization, dtype)
+        if device_map is not None:
+            load_options["device_map"] = device_map
+        elif quantization:
+            load_options["device_map"] = {"": device}
         model, info = getattr(transformers, architecture).from_pretrained(
             path,
             config=config,
             dtype=dtype,
             attn_implementation="sdpa",
             output_loading_info=True,
-            **quantized,
+            **load_options,
         )
     finally:
         hf_logging.set_verbosity(verbosity)
@@ -160,7 +204,10 @@ class TransformersBackend:
         self.reuse_state = reuse_state
         self.max_batch = max_batch
         self.max_batch_tokens = max_batch_tokens
-        self.device: torch.device = model.device
+        # Where the inputs go: the input embeddings' device, the first GPU of a split model (whose
+        # hooks move each layer's inputs to its GPU). The hidden states come back on the last.
+        self.device: torch.device = model.get_input_embeddings().weight.device
+        self._devices = sorted({str(p.device) for p in model.parameters()})
         text = model.config.get_text_config()
         self._layer_types = sorted(set(text.layer_types))
         self._pad_id = int(text.pad_token_id or 0)
@@ -176,6 +223,8 @@ class TransformersBackend:
         return {
             "backend": "transformers",
             "device": str(self.device),
+            # A split model: every GPU its layers are on.
+            **({"devices": self._devices} if len(self._devices) > 1 else {}),
             "dtype": str(self.model.dtype).removeprefix("torch."),
             "reuse_state": self.reuse_state,
         }
