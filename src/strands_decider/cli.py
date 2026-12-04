@@ -93,6 +93,25 @@ def serve_cmd(
         "--max-batch-tokens",
         help="Also cap one forward's padded tokens (questions x longest state + question); for long-context torsos.",
     ),
+    batching: bool | None = typer.Option(
+        None,
+        "--batching/--no-batching",
+        help="Batch concurrent v1 requests into shared forwards, bounded by --max-batch and "
+        "--max-batch-tokens. Default: on for v1 CUDA, off elsewhere.",
+    ),
+    batch_wait_ms: float = typer.Option(
+        0.0,
+        "--batch-wait-ms",
+        min=0.0,
+        help="With batching: wait up to this many ms for requests to join a forward. "
+        "0 (default) takes only what is already queued.",
+    ),
+    batch_tune: bool | None = typer.Option(
+        None,
+        "--batch-tune/--no-batch-tune",
+        help="With batching: profile representative forwards at startup and cap shared "
+        "forwards at the fastest size. Default: on for v1 CUDA.",
+    ),
     device_map: str | None = typer.Option(
         None,
         "--device-map",
@@ -154,6 +173,9 @@ def serve_cmd(
             max_batch=max_batch,
             vision=vision,
             max_batch_tokens=max_batch_tokens,
+            batching=batching,
+            batch_wait_ms=batch_wait_ms,
+            batch_tune=batch_tune,
             device_map=device_map,
             warmup=warmup,
             dtype=dtype,

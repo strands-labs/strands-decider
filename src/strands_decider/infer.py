@@ -22,8 +22,9 @@ from __future__ import annotations
 
 import copy
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -65,6 +66,111 @@ class EngineConfig:
     # cut and scored independently, so answers only move by float rounding; long-context
     # Gemma torsos need it at a 32,768 window. None: off.
     max_batch_tokens: int | None = None
+    # Cross-request batching (server micro-batcher, `evaluate_prepared`): one forward holds
+    # at most this many padded tokens (rows x longest row) and this many rows. A row longer
+    # than the budget runs alone, as it would unbatched. With eager attention (Gemma 4 E2B)
+    # a forward is also held to rows x longest^2 <= window^2: its score matrices are then
+    # no larger than those of one window-filling request. The server sets them from
+    # --max-batch and --max-batch-tokens.
+    batch_tokens: int = 16384
+    batch_rows: int = 32
+    # Padding waste: a row joins a forward only while its padded tokens stay within
+    # (1 + batch_pad_slack) x its real tokens, unless the forward is at most
+    # batch_pad_free tokens (short forwards are launch-bound: padding there is free).
+    # Long prompts are compute-bound, and padding them only costs. None: no cap.
+    batch_pad_slack: float | None = 0.25
+    batch_pad_free: int = 4096
+    # Measured by `tune_batching`: {row width: best rows per forward}. A forward of width
+    # w then holds at most the smaller of its neighbouring widths' best token counts.
+    batch_rows_by_width: dict[int, int] | None = None
+
+
+@dataclass
+class PreparedRow:
+    """One forward row of a prepared request."""
+
+    ids: list[int]
+    opt: list[int]
+    n_slots: int
+    kind: str
+
+
+@dataclass
+class PreparedRequest:
+    """A request tokenised on the host, ready for `evaluate_prepared`.
+
+    `rows` is None when the request must run alone, through `evaluate`.
+    """
+
+    request: SystemOneRequest
+    names: list[str]
+    rendered: list[RenderedQuestion]
+    rows: list[PreparedRow] | None
+
+    @property
+    def tokens(self) -> int:
+        return sum(len(row.ids) for row in self.rows) if self.rows is not None else 0
+
+
+def is_cuda_fatal(exc: BaseException) -> bool:
+    """Return whether a CUDA error leaves the process context unusable."""
+    msg = str(exc)
+    return (
+        "device-side assert" in msg
+        or "illegal memory access" in msg
+        or "CUDA error" in msg
+        or "cudaError" in msg
+    )
+
+
+def tuned_token_cap(rows_by_width: dict[int, int] | None, width: int) -> int | None:
+    """Return the measured padded-token cap nearest to `width`."""
+    if not rows_by_width:
+        return None
+    widths = sorted(rows_by_width)
+    lower = [measured for measured in widths if measured <= width]
+    upper = [measured for measured in widths if measured >= width]
+    nearest = ([lower[-1]] if lower else []) + ([upper[0]] if upper else [])
+    return min(rows_by_width[measured] * measured for measured in nearest)
+
+
+def plan_rows(
+    lengths: Sequence[int],
+    max_tokens: int,
+    max_rows: int,
+    quadratic_cap: int | None = None,
+    pad_slack: float | None = None,
+    pad_free: int = 0,
+    rows_by_width: dict[int, int] | None = None,
+) -> list[list[int]]:
+    """Group row indices into forwards, shortest first to limit padding."""
+    order = sorted(range(len(lengths)), key=lambda index: (lengths[index], index))
+    groups: list[list[int]] = []
+    current: list[int] = []
+    real_tokens = 0
+    for index in order:
+        width = lengths[index]
+        row_count = len(current) + 1
+        padded_tokens = row_count * width
+        measured_cap = tuned_token_cap(rows_by_width, width)
+        if current and (
+            row_count > max_rows
+            or padded_tokens > max_tokens
+            or (quadratic_cap is not None and row_count * width * width > quadratic_cap)
+            or (
+                pad_slack is not None
+                and padded_tokens > pad_free
+                and padded_tokens > (1.0 + pad_slack) * (real_tokens + width)
+            )
+            or (measured_cap is not None and padded_tokens > max(width, measured_cap))
+        ):
+            groups.append(current)
+            current, real_tokens = [], 0
+        current.append(index)
+        real_tokens += width
+    if current:
+        groups.append(current)
+    return groups
 
 
 class UnforkableCache(TypeError):
@@ -188,6 +294,10 @@ class SystemOneEngine:
         # "Already borrowed", or silently uses another thread's max_length).
         # Tokenisation is cheap relative to the model forward, so holding this is fine.
         self._tok_lock = threading.Lock()
+        # Eager attention materialises [rows, heads, L, L] scores, so cross-request
+        # batching also needs a quadratic cap.
+        torso_config = getattr(getattr(self.model, "torso", None), "config", None)
+        self._quadratic_attn = getattr(torso_config, "_attn_implementation", None) == "eager"
 
     def _upcast_torso_for_cpu(self) -> None:
         """Run a half-precision torso in fp32 on CPU.
@@ -243,16 +353,23 @@ class SystemOneEngine:
         where `hidden` is the suffix) and the state's token count when it forwards the
         whole prompt. `offsets` come from `_fit`'s tokenisation of the question.
         """
-        rows = [
-            option_token_index(offs, rq.option_spans, 0)
-            for rq, offs in zip(rendered, offsets, strict=True)
-        ]
+        rows = self._host_option_positions(rendered, offsets)
         width = max(len(r) for r in rows)
         return torch.tensor(
             [[base + i for i in r] + [-1] * (width - len(r)) for r in rows],
             dtype=torch.long,
             device=self.device,
         )
+
+    @staticmethod
+    def _host_option_positions(
+        rendered: Sequence[RenderedQuestion], offsets: Sequence[Sequence[Any]]
+    ) -> list[list[int]]:
+        """Return `_option_idx` positions as question-relative host lists."""
+        return [
+            option_token_index(question_offsets, question.option_spans, 0)
+            for question, question_offsets in zip(rendered, offsets, strict=True)
+        ]
 
     def _pad(self, seqs: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
         """Right-pad to a rectangle; pool_last_token finds the last real token by mask."""
@@ -350,13 +467,15 @@ class SystemOneEngine:
 
     # ---- public ----------------------------------------------------------
 
-    def evaluate(self, request: SystemOneRequest) -> SystemOneResponse:
+    def _render(self, request: SystemOneRequest) -> tuple[list[str], list[RenderedQuestion]]:
         if request.images:
             raise ValueError("this engine has no vision tower; serve with --vision for images")
         names = list(request.questions.keys())
-        questions: list[Question] = [request.questions[n] for n in names]
+        questions: list[Question] = [request.questions[name] for name in names]
+        return names, [render_question(question) for question in questions]
 
-        rendered: list[RenderedQuestion] = [render_question(q) for q in questions]
+    def evaluate(self, request: SystemOneRequest) -> SystemOneResponse:
+        names, rendered = self._render(request)
 
         state_text = render_state(request.state)
         n_slots = [rq.n_slots for rq in rendered]
@@ -440,6 +559,227 @@ class SystemOneEngine:
 
     def ask(self, state: Content, questions: dict[str, Question]) -> SystemOneResponse:
         return self.evaluate(SystemOneRequest(state=state, questions=questions))
+
+    # ---- cross-request batching -------------------------------------------
+
+    def can_batch_rows(self) -> bool:
+        """Return whether the engine uses the base row-forward and evaluation paths."""
+        cls = type(self)
+        return (
+            cls._slot_probs_batched is SystemOneEngine._slot_probs_batched
+            and cls.evaluate is SystemOneEngine.evaluate
+        )
+
+    def prepare(self, request: SystemOneRequest) -> PreparedRequest:
+        """Do one request's host work without running the model."""
+        if not self.can_batch_rows():
+            return PreparedRequest(request, list(request.questions), [], None)
+        names, rendered = self._render(request)
+        state_text = render_state(request.state)
+        chunks = self._chunks(state_text, rendered)
+        if (
+            self.cfg.use_prefix_cache
+            and not self._prefix_cache_unforkable
+            and any(chunk.stop - chunk.start > 1 for chunk, *_ in chunks)
+        ):
+            return PreparedRequest(request, names, rendered, None)
+        pointer = self.model.config.head_type == "pointer"
+        rows: list[PreparedRow] = []
+        for chunk, state_ids, question_ids, offsets in chunks:
+            chunk_rendered = rendered[chunk]
+            positions = (
+                self._host_option_positions(chunk_rendered, offsets)
+                if pointer
+                else [[] for _ in question_ids]
+            )
+            for question, question_ids_row, position in zip(
+                chunk_rendered, question_ids, positions, strict=True
+            ):
+                rows.append(
+                    PreparedRow(
+                        ids=state_ids + question_ids_row,
+                        opt=[len(state_ids) + index for index in position],
+                        n_slots=question.n_slots,
+                        kind=question.kind,
+                    )
+                )
+        return PreparedRequest(request, names, rendered, rows)
+
+    @torch.inference_mode()
+    def _forward_rows(self, rows: Sequence[PreparedRow]) -> torch.Tensor:
+        """Run one right-padded forward over rows from any number of requests."""
+        ids, mask = self._pad([row.ids for row in rows])
+        option_indices = None
+        if self.model.config.head_type == "pointer":
+            width = max(len(row.opt) for row in rows)
+            option_indices = torch.tensor(
+                [row.opt + [-1] * (width - len(row.opt)) for row in rows],
+                dtype=torch.long,
+                device=self.device,
+            )
+        output = self.model(
+            input_ids=ids,
+            attention_mask=mask,
+            n_slots=torch.tensor([row.n_slots for row in rows], device=self.device),
+            temperature=self._temperatures([row.kind for row in rows]),
+            opt_idx=option_indices,
+        )
+        probabilities: torch.Tensor = output["log_probs"].exp().float().cpu()
+        return probabilities
+
+    def _quadratic_cap(self) -> int | None:
+        if not self._quadratic_attn:
+            return None
+        return int(self.model.config.max_length) ** 2
+
+    def tune_batching(
+        self,
+        widths: Sequence[int] = (256, 1024, 4096),
+        reps: int = 2,
+        gain: float = 1.05,
+    ) -> dict[int, int]:
+        """Measure the fastest row count at representative widths before serving."""
+        import time
+
+        sync = torch.cuda.synchronize if str(self.device).startswith("cuda") else lambda: None
+        encoded = self.tok(" the", add_special_tokens=False)["input_ids"]
+        token_id = int(encoded[-1]) if encoded else 0
+        quadratic_cap = self._quadratic_cap()
+        window = int(self.model.config.max_length)
+        best_by_width: dict[int, int] = {}
+        for width in widths:
+            if width > window or width < 4:
+                continue
+            row = PreparedRow(
+                ids=[token_id] * width,
+                opt=[width - 3, width - 2],
+                n_slots=2,
+                kind="choice",
+            )
+            best_count, best_rate, count = 1, 0.0, 1
+            while count <= self.cfg.batch_rows and (
+                count == 1
+                or (
+                    count * width <= self.cfg.batch_tokens
+                    and (quadratic_cap is None or count * width * width <= quadratic_cap)
+                )
+            ):
+                rows = [row] * count
+                try:
+                    self._forward_rows(rows)
+                    sync()
+                    started = time.perf_counter()
+                    for _ in range(reps):
+                        self._forward_rows(rows)
+                    sync()
+                except torch.OutOfMemoryError:
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    break
+                rate = count * reps / (time.perf_counter() - started)
+                if rate > best_rate * gain:
+                    best_count, best_rate = count, rate
+                elif rate < best_rate:
+                    break
+                count *= 2
+            best_by_width[width] = best_count
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        self.cfg.batch_rows_by_width = best_by_width
+        return best_by_width
+
+    def _score_rows(self, rows: Sequence[PreparedRow], group: list[int], output: list[Any]) -> None:
+        """Score one group and isolate failures to the smallest affected set."""
+        try:
+            probabilities = self._forward_rows([rows[index] for index in group])
+        except torch.OutOfMemoryError as exc:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if len(group) == 1:
+                output[group[0]] = exc
+                return
+            midpoint = len(group) // 2
+            self._score_rows(rows, group[:midpoint], output)
+            self._score_rows(rows, group[midpoint:], output)
+            return
+        except Exception as exc:
+            if len(group) == 1 or is_cuda_fatal(exc):
+                for index in group:
+                    output[index] = exc
+                return
+            for index in group:
+                self._score_rows(rows, [index], output)
+            return
+        for probability_index, row_index in enumerate(group):
+            output[row_index] = probabilities[probability_index]
+
+    def evaluate_prepared(
+        self, prepared: Sequence[PreparedRequest]
+    ) -> list[SystemOneResponse | BaseException]:
+        """Score prepared requests together and return one result per request."""
+        results: list[SystemOneResponse | BaseException | None] = [None] * len(prepared)
+        flat_rows: list[PreparedRow] = []
+        for request_index, item in enumerate(prepared):
+            if item.rows is None:
+                try:
+                    results[request_index] = self.evaluate(item.request)
+                except Exception as exc:
+                    results[request_index] = exc
+                continue
+            flat_rows.extend(item.rows)
+
+        if flat_rows:
+            scored: list[Any] = [None] * len(flat_rows)
+            groups = plan_rows(
+                [len(row.ids) for row in flat_rows],
+                self.cfg.batch_tokens,
+                self.cfg.batch_rows,
+                self._quadratic_cap(),
+                self.cfg.batch_pad_slack,
+                self.cfg.batch_pad_free,
+                self.cfg.batch_rows_by_width,
+            )
+            fatal: BaseException | None = None
+            for group in groups:
+                if fatal is not None:
+                    for index in group:
+                        scored[index] = fatal
+                    continue
+                self._score_rows(flat_rows, group, scored)
+                fatal = next(
+                    (
+                        scored[index]
+                        for index in group
+                        if isinstance(scored[index], BaseException) and is_cuda_fatal(scored[index])
+                    ),
+                    None,
+                )
+
+            start = 0
+            for request_index, item in enumerate(prepared):
+                if item.rows is None:
+                    continue
+                request_rows = scored[start : start + len(item.rows)]
+                start += len(item.rows)
+                error = next((row for row in request_rows if isinstance(row, BaseException)), None)
+                if error is not None:
+                    results[request_index] = error
+                    continue
+                answers: dict[str, Answer] = {}
+                for name, question, row in zip(
+                    item.names, item.rendered, request_rows, strict=True
+                ):
+                    answers[name] = to_answer(
+                        question,
+                        row[: question.n_slots].tolist(),
+                        ordinal_smoothing=self.model.config.ordinal_smoothing,
+                    )
+                results[request_index] = SystemOneResponse(
+                    model=self.cfg.model_name,
+                    answers=answers,
+                    usage=Usage(input_tokens=item.tokens, output_tokens=len(item.names)),
+                )
+        return cast("list[SystemOneResponse | BaseException]", results)
 
 
 @torch.inference_mode()  # type: ignore[untyped-decorator]
