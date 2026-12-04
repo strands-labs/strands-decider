@@ -605,7 +605,7 @@ class SystemOneEngine:
                 )
         return PreparedRequest(request, names, rendered, rows)
 
-    @torch.inference_mode()
+    @torch.inference_mode()  # type: ignore[untyped-decorator]
     def _forward_rows(self, rows: Sequence[PreparedRow]) -> torch.Tensor:
         """Run one right-padded forward over rows from any number of requests."""
         ids, mask = self._pad([row.ids for row in rows])

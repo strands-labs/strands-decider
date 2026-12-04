@@ -20,7 +20,9 @@ dependencies = [
     "typer>=0.12",
     "rich>=13.7",
     "pyyaml>=6.0",
-    "fastapi>=0.115",
+    # FastAPI 0.142 through 0.165.1 calls OpenTelemetry get_logger with positional
+    # arguments that the declared opentelemetry-api>=1.44 accepts only by keyword.
+    "fastapi>=0.115,<0.142",
     "uvicorn[standard]>=0.30",
     "numpy>=1.24",
     "safetensors>=0.4",
@@ -182,7 +184,8 @@ dependencies = [
     # 2.4 or later: see the dev extra.
     "mypy>=2.4,<3",
     "pydantic>=2.7",
-    "fastapi>=0.115",
+    # Keep the runtime's FastAPI upper bound in the detached lint environment.
+    "fastapi>=0.115,<0.142",
     "uvicorn[standard]>=0.30",
     "typer>=0.12",
     "rich>=13.7",
