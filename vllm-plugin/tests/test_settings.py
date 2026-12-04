@@ -1,0 +1,79 @@
+"""Text-only engine arguments, checkpoint refusals, and loopback defaults."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from strands_decider_vllm import PLUGIN_ARCHITECTURE, cli
+from strands_decider_vllm.cli import parser
+from strands_decider_vllm.settings import settings
+
+
+def test_engine_arguments_are_minimal_and_text_only(checkpoint):
+    config = settings(parser().parse_args(["serve", checkpoint]))
+    engine = config.engine_args
+    assert engine.model == checkpoint
+    assert engine.hf_overrides == {
+        "architectures": [PLUGIN_ARCHITECTURE],
+        "text_config": {"use_bidirectional_attention": None},
+    }
+    assert engine.limit_mm_per_prompt == {"image": 0, "video": 0, "audio": 0}
+    assert (engine.dtype, engine.enable_chunked_prefill, engine.enable_prefix_caching) == (
+        "bfloat16",
+        False,
+        True,
+    )
+    assert (engine.logprobs_mode, engine.max_logprobs) == ("processed_logprobs", 255)
+    assert engine.prefix_caching_hash_algo == "sha256"
+
+
+@pytest.mark.parametrize(
+    ("flags", "lengths"),
+    [
+        ([], (8192, 8193, 8193)),
+        (["--max-length", "4096"], (4096, 4097, 4097)),
+        (["--max-num-batched-tokens", "16384"], (8192, 8193, 16384)),
+    ],
+)
+def test_context_reserves_the_answer_position(checkpoint, flags, lengths):
+    config = settings(parser().parse_args(["serve", checkpoint, *flags]))
+    engine = config.engine_args
+    assert (config.max_length, engine.max_model_len, engine.max_num_batched_tokens) == lengths
+
+
+def test_too_small_batch_budget_is_refused(checkpoint):
+    args = parser().parse_args(
+        ["serve", checkpoint, "--max-length", "4096", "--max-num-batched-tokens", "4096"]
+    )
+    with pytest.raises(SystemExit, match="at least --max-length"):
+        settings(args)
+
+
+@pytest.mark.parametrize(
+    ("file", "change", "problem"),
+    [
+        ("decision_config.json", {"attention_mode": "causal"}, "attention_mode"),
+        ("config.json", {"architectures": ["LlamaForCausalLM"]}, "first release serves"),
+    ],
+)
+def test_bad_checkpoint_stops_before_engine_start(checkpoint, file, change, problem):
+    path = Path(checkpoint)
+    content = json.loads((path / file).read_text())
+    (path / file).write_text(json.dumps({**content, **change}))
+    with pytest.raises(SystemExit, match=problem):
+        settings(parser().parse_args(["serve", checkpoint]))
+
+
+def test_loopback_defaults(monkeypatch):
+    assert parser().parse_args(["serve", "/checkpoint"]).host == "127.0.0.1"
+    monkeypatch.setenv("VLLM_HOST_IP", "10.0.0.1")
+    for key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("strands_decider_vllm.server.serve", lambda args: None)
+    cli.main(["serve", "/checkpoint"])
+    assert os.environ["VLLM_HOST_IP"] == "10.0.0.1"
+    assert os.environ["GLOO_SOCKET_IFNAME"] == os.environ["NCCL_SOCKET_IFNAME"] == "lo"
