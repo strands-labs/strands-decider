@@ -8,6 +8,7 @@ Compatibility with the Jev API itself is not verified.
 from __future__ import annotations
 
 import base64
+import collections
 import contextlib
 import io
 import logging
@@ -25,7 +26,7 @@ from pydantic import ValidationError
 from . import __version__
 from .core import Request as DecisionRequest
 from .decision import DecisionEngine, is_model_checkpoint, load_decision_engine
-from .infer import EngineConfig, SystemOneEngine, load_mlx
+from .infer import EngineConfig, PreparedRequest, SystemOneEngine, load_mlx
 from .modeling import StrandsDeciderModel, refuse_token_readout
 from .refusals import EngineBusy, RequestRefused
 from .schema import (
@@ -45,6 +46,134 @@ def _needs_serialisation(device: str) -> bool:
     threads hit the same device. CUDA and CPU are thread-safe for inference, and the MLX
     engine runs every evaluation on a single worker thread."""
     return str(device).startswith("mps")
+
+
+class MicroBatcher:
+    """Queue concurrent v1 requests and score their rows in shared forwards."""
+
+    def __init__(self, engine: SystemOneEngine, wait_ms: float = 0.0):
+        self.engine = engine
+        self.wait_s = max(0.0, float(wait_ms)) / 1000.0
+        self._queue: collections.deque[_Pending] = collections.deque()
+        self._cv = threading.Condition()
+        self._closed = False
+        self.stats = {"cycles": 0, "requests": 0, "max_requests_per_cycle": 0}
+        self._thread = threading.Thread(
+            target=self._loop,
+            name="strands-decider-batcher",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def submit(self, request: SystemOneRequest) -> SystemOneResponse:
+        prepared = self.engine.prepare(request)
+        item = _Pending(prepared, time.monotonic())
+        with self._cv:
+            if self._closed:
+                raise RuntimeError("the request batcher is closed")
+            self._queue.append(item)
+            self._cv.notify()
+        item.done.wait()
+        if item.error is not None:
+            raise item.error
+        assert item.response is not None
+        return item.response
+
+    def close(self) -> None:
+        """Stop the worker after every already-queued request has completed."""
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+        self._thread.join()
+
+    @staticmethod
+    def _cost(item: _Pending) -> tuple[int, int]:
+        prepared = item.prepared
+        return (prepared.tokens, len(prepared.rows)) if prepared.rows is not None else (0, 1)
+
+    def _take(self) -> list[_Pending] | None:
+        config = self.engine.cfg
+        with self._cv:
+            while not self._queue and not self._closed:
+                self._cv.wait()
+            if not self._queue:
+                return None
+            deadline = self._queue[0].arrived_at + self.wait_s
+            while True:
+                tokens = rows = 0
+                for item in self._queue:
+                    item_tokens, item_rows = self._cost(item)
+                    tokens, rows = tokens + item_tokens, rows + item_rows
+                now = time.monotonic()
+                if (
+                    self._closed
+                    or tokens >= config.batch_tokens
+                    or rows >= config.batch_rows
+                    or now >= deadline
+                ):
+                    break
+                self._cv.wait(timeout=deadline - now)
+
+            batch: list[_Pending] = []
+            tokens = rows = 0
+            while self._queue:
+                item_tokens, item_rows = self._cost(self._queue[0])
+                if batch and (
+                    tokens + item_tokens > config.batch_tokens
+                    or rows + item_rows > config.batch_rows
+                ):
+                    break
+                batch.append(self._queue.popleft())
+                tokens, rows = tokens + item_tokens, rows + item_rows
+            return batch
+
+    def _fail_pending(self, error: BaseException, current: list[_Pending]) -> None:
+        """Fail every unsignalled request if the worker itself cannot continue."""
+        with self._cv:
+            self._closed = True
+            pending = [*current, *self._queue]
+            self._queue.clear()
+            self._cv.notify_all()
+        for item in pending:
+            if item.done.is_set():
+                continue
+            item.error = error
+            item.done.set()
+
+    def _loop(self) -> None:
+        batch: list[_Pending] = []
+        try:
+            while True:
+                batch = self._take() or []
+                if not batch:
+                    return
+                try:
+                    results = self.engine.evaluate_prepared([item.prepared for item in batch])
+                except BaseException as exc:
+                    results = [exc] * len(batch)
+                self.stats["cycles"] += 1
+                self.stats["requests"] += len(batch)
+                self.stats["max_requests_per_cycle"] = max(
+                    self.stats["max_requests_per_cycle"], len(batch)
+                )
+                for item, result in zip(batch, results, strict=True):
+                    if isinstance(result, BaseException):
+                        item.error = result
+                    else:
+                        item.response = result
+                    item.done.set()
+                batch = []
+        except BaseException as exc:
+            self._fail_pending(exc, batch)
+
+
+class _Pending:
+    def __init__(self, prepared: PreparedRequest, arrived_at: float):
+        self.prepared = prepared
+        self.arrived_at = arrived_at
+        self.done = threading.Event()
+        self.response: SystemOneResponse | None = None
+        self.error: BaseException | None = None
 
 
 def warm_up(engine: SystemOneEngine, max_batch: int, vision: bool = False) -> None:
@@ -99,6 +228,9 @@ def create_app(
     max_batch: int = 32,
     vision: bool = False,
     max_batch_tokens: int | None = None,
+    batching: bool | None = None,
+    batch_wait_ms: float = 0.0,
+    batch_tune: bool | None = None,
     device_map: str | None = None,
     warmup: bool = True,
     build_engine: Callable[[], SystemOneEngine] | None = None,
@@ -118,6 +250,12 @@ def create_app(
     # A model checkpoint gets its own app; anything else takes v1's path below, unchanged.
     # Tests that inject a v1 engine (`build_engine`) skip the check.
     if build_engine is None and is_model_checkpoint(checkpoint, revision=revision):
+        if batching:
+            raise ValueError("--batching is only supported for v1 model checkpoints")
+        if batch_tune:
+            raise ValueError("--batch-tune is only supported for v1 model checkpoints")
+        if batch_wait_ms:
+            raise ValueError("--batch-wait-ms is only supported for v1 model checkpoints")
         if device_map is not None and not device.startswith("cuda"):
             raise ValueError("--device-map splits the model across CUDA GPUs: use it with cuda")
         if vision:
@@ -157,6 +295,8 @@ def create_app(
         model_name=resolved_name,
         max_batch=max_batch,
         max_batch_tokens=max_batch_tokens,
+        batch_rows=max_batch,
+        batch_tokens=max_batch_tokens or EngineConfig.batch_tokens,
     )
 
     def _default_build_engine() -> SystemOneEngine:
@@ -179,18 +319,44 @@ def create_app(
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = build()
+        batcher: MicroBatcher | None = None
         app.state.engine = engine
+        app.state.batcher = None
         # None: requests share anyio's default worker pool (40 threads), as sync handlers do.
         app.state.limiter = anyio.CapacityLimiter(max_concurrency) if max_concurrency else None
         try:
-            # Listener binds only after lifespan startup returns, so /health (/ping)
-            # fails until this is done.
+            can_batch_rows = getattr(engine, "can_batch_rows", None)
+            batchable = bool(can_batch_rows()) if callable(can_batch_rows) else False
+            batching_enabled = (
+                batching if batching is not None else str(device).startswith("cuda") and batchable
+            )
+            if batching_enabled and not batchable:
+                raise ValueError("cross-request batching is not supported by this v1 engine")
+            tune_enabled = (
+                batch_tune
+                if batch_tune is not None
+                else batching_enabled and str(device).startswith("cuda")
+            )
+            if tune_enabled and not batching_enabled:
+                raise ValueError("--batch-tune requires batching")
+
+            # The listener binds only after lifespan startup returns.
             if warmup:
                 warm_up(engine, max_batch, vision=vision)
+            if tune_enabled:
+                tuned = engine.tune_batching()
+                print(
+                    f"[strands-decider] batching tuned: rows per forward by width {tuned}",
+                    flush=True,
+                )
+            if batching_enabled:
+                batcher = MicroBatcher(engine, batch_wait_ms)
+                app.state.batcher = batcher
             yield
         finally:
-            # The MLX engine owns a worker thread (see mlx_engine.MLXEngine); other engines
-            # have nothing to close.
+            if batcher is not None:
+                batcher.close()
+            # The MLX engine owns a worker thread; other engines have nothing to close.
             close = getattr(engine, "close", None)
             if callable(close):
                 close()
@@ -217,7 +383,8 @@ def create_app(
     # health check 2 s.
     @app.get("/health")
     @app.get("/ping")
-    async def health(eng: SystemOneEngine = Depends(get_engine)) -> dict:
+    async def health(http: Request, eng: SystemOneEngine = Depends(get_engine)) -> dict:
+        batcher: MicroBatcher | None = http.app.state.batcher
         return {
             "status": "ok",
             "model": eng.cfg.model_name,
@@ -228,9 +395,21 @@ def create_app(
             "device": eng.cfg.device,
             "prefix_cache": eng.cfg.use_prefix_cache,
             "vision": vision,
+            "batching": None
+            if batcher is None
+            else {
+                "wait_ms": batch_wait_ms,
+                "batch_tokens": eng.cfg.batch_tokens,
+                "batch_rows": eng.cfg.batch_rows,
+                "rows_by_width": eng.cfg.batch_rows_by_width,
+                **batcher.stats,
+            },
         }
 
     def evaluate(eng: SystemOneEngine, request: SystemOneRequest) -> SystemOneResponse:
+        batcher: MicroBatcher | None = app.state.batcher
+        if batcher is not None:
+            return batcher.submit(request)
         with guard:
             return eng.evaluate(request)
 
