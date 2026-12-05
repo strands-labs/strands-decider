@@ -27,7 +27,11 @@ _BODY_TIMEOUT = 30.0
 
 async def _body(request: Request) -> bytes:
     declared = request.headers.get("content-length")
-    if declared is not None and int(declared) > _MAX_BODY:
+    try:
+        size = int(declared) if declared is not None else None
+    except ValueError:
+        raise HTTPException(400, "invalid content-length") from None
+    if size is not None and size > _MAX_BODY:
         raise HTTPException(413, f"request body exceeds {_MAX_BODY} bytes")
     data = bytearray()
     try:
@@ -50,7 +54,14 @@ def build_app(config: Settings, start_engine: Callable[[], Any]) -> FastAPI:
         finally:
             decider.engine.shutdown()
 
-    app = FastAPI(title="strands-decider-vllm", version=__version__, lifespan=lifespan)
+    app = FastAPI(
+        title="strands-decider-vllm",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
 
     async def health(request: Request) -> dict[str, Any]:
         try:

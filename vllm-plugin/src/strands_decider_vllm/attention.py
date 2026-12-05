@@ -117,8 +117,7 @@ class _Call:
         ).split([len(h) for h in host])
         # FlashAttention takes these two in int32.
         self.query_start_loc, self.keys = query_start_loc.int(), keys.int()
-        contiguous = tokens[-1] - tokens[0] + 1 == len(tokens)
-        self.rows = slice(int(tokens[0]), int(tokens[-1]) + 1) if contiguous else token_rows
+        self.rows = token_rows
         self.causal = causal
         self.num_tokens, self.max_query_len = sum(lengths), max(lengths)
         self.max_keys = max(k for *_, k in segments)
