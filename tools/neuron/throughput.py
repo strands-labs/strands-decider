@@ -48,6 +48,7 @@ def stats(lat: list[float], wall: float | None = None) -> dict:
         "n": len(lat),
         "p50_ms": round(statistics.median(lat) * 1e3, 1),
         "p95_ms": round(pct(lat, 0.95) * 1e3, 1),
+        "mean_ms": round(statistics.fmean(lat) * 1e3, 1),
     }
     if wall:
         out["req_per_s"] = round(len(lat) / wall, 2)
