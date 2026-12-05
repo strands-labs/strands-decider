@@ -139,6 +139,16 @@ TOKEN_BUCKETS = (
     )
 )
 
+# STRANDS_NEURON_BUCKETS=fine: 256-token steps up to 8,192 and 1,024-token steps up to 16,384
+# (less padding for many-question prompts, at about 11 more compiled shapes for JevBench-like
+# 30-question traffic).
+TOKEN_BUCKETS_FINE = (
+    tuple(range(128, 2048, 128))
+    + tuple(range(2048, 8192, 256))
+    + tuple(range(8192, 16384, 1024))
+    + tuple(b for b in TOKEN_BUCKETS if b >= 16384)
+)
+
 
 def pack_joint(
     state: list[int],
@@ -236,6 +246,9 @@ class NeuronBackend:
             **(opts or {}),
         }
         self.joint_max = int((opts or {}).get("joint_max", 4096))
+        self.token_buckets = (
+            TOKEN_BUCKETS_FINE if (opts or {}).get("fine_buckets") else TOKEN_BUCKETS
+        )
         self._lock = threading.Lock()
         self._req = 0
         self.last_timings: dict[str, float] = {}
@@ -322,7 +335,7 @@ class NeuronBackend:
         with self._lock:
             room = self.question_buckets[-1]
             if len(state) <= self.joint_max:
-                room = min(room, TOKEN_BUCKETS[-1] - len(state))
+                room = min(room, self.token_buckets[-1] - len(state))
             for run in passes(questions, room, self.row_buckets[-1]):
                 batch = self._pack(state, [questions[i] for i in run])
                 out, t = self._run(batch)
@@ -351,7 +364,13 @@ class NeuronBackend:
         # Joint packing up to `joint_max` state tokens; past it, the split pass, whose state
         # attention runs in the NKI flash kernel and whose padding is a small share.
         if len(state) <= self.joint_max:
-            return pack_joint(state, questions, pad_id=self.pad_id, row_buckets=self.row_buckets)
+            return pack_joint(
+                state,
+                questions,
+                pad_id=self.pad_id,
+                token_buckets=self.token_buckets,
+                row_buckets=self.row_buckets,
+            )
         return pack(
             state,
             questions,
@@ -454,6 +473,8 @@ def load_backend(
         opts["layers_per_graph"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_THREADS"):
         opts["threads"] = int(v)
+    if os.environ.get("STRANDS_NEURON_BUCKETS", "default") == "fine":
+        opts["fine_buckets"] = True
     env: dict[str, str] = {}
     if v := os.environ.get("STRANDS_NEURON_CORES"):  # such as 16-31: rank r takes the r-th
         env["NEURON_RT_VISIBLE_CORES"] = v
