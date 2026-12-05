@@ -32,6 +32,7 @@ jobs:
     timeout-minutes: 20
     env:
       HF_HUB_OFFLINE: "1"
+      SETUPTOOLS_SCM_PRETEND_VERSION_FOR_STRANDS_DECIDER: "0.4.1.dev1"
       VLLM_CPU_WHEEL: "https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0%2Bcpu-cp38-abi3-manylinux_2_39_x86_64.whl#sha256=47fc0adfbbb00168d5a755b08a4b5fbde7e180c91c0a065221e7a253b8bbb5ff"
       TORCH_CPU_INDEX: https://download.pytorch.org/whl/cpu
     steps:
