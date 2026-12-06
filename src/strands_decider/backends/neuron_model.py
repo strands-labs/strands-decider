@@ -119,6 +119,17 @@ def _identity(x: Any) -> Any:
 
 
 _NKI_ATTN: list[Any] = []
+_NKI_MLP: list[Any] = []
+
+
+def _nki_mlp() -> Any:
+    """nkilib's MLP kernel (gate and up projections, GELU-tanh, down projection) wrapped for torch."""
+    if not _NKI_MLP:
+        from nkilib.core.mlp.mlp import mlp
+        from torch_neuronx.nki_hop import wrap_nki
+
+        _NKI_MLP.append(wrap_nki(mlp))
+    return _NKI_MLP[0]
 
 
 def _nki_attention() -> Any:
@@ -157,6 +168,7 @@ def decoder_layer(
     q_chunk: int = 0,
     gather: Any = None,
     nki_state: bool = False,
+    mlp_kernel: bool = False,
 ) -> Any:
     """One Gemma4TextDecoderLayer over a packed prompt h [T, D] (T = state bucket + question
     bucket), on one rank's heads and MLP columns, the projection weights stored [in, out];
@@ -213,6 +225,7 @@ def decoder_layer(
             eps,
             reduce,
             gather,
+            mlp_kernel,
         )
     state_bias = torch.where(state_valid, zero, neg)[None, :]  # [1, Sb]
     # The question's queries see the state's real tokens and their own question's tokens.
@@ -256,7 +269,19 @@ def decoder_layer(
         outs.append(_attend(qp, k, v, qb).reshape(kvl, g, n, hd))
     attn = torch.cat(outs, dim=2).reshape(ql, t, hd).permute(1, 0, 2).reshape(t, ql * hd)
     return _mlp_half(
-        h, attn, w_o, w_gu, w_down, ln_post_attn, ln_pre_ff, ln_post_ff, scalar, eps, reduce, gather
+        h,
+        attn,
+        w_o,
+        w_gu,
+        w_down,
+        ln_post_attn,
+        ln_pre_ff,
+        ln_post_ff,
+        scalar,
+        eps,
+        reduce,
+        gather,
+        mlp_kernel,
     )
 
 
@@ -273,13 +298,31 @@ def _mlp_half(
     eps: float,
     reduce: Any,
     gather: Any = None,
+    mlp_kernel: bool = False,
 ) -> Any:
-    """The rest of the layer after attention: o_proj, the residual, the MLP, the layer scalar."""
+    """The rest of the layer after attention: o_proj, the residual, the MLP, the layer scalar.
+    With `mlp_kernel`, w_gu is [2, in, out] (gate, up) and nkilib's MLP kernel runs the MLP."""
     import torch
 
     h = h + _rms(reduce(torch.matmul(attn, w_o)), ln_post_attn, eps)
     x = _rms(h, ln_pre_ff, eps)
-    gu = torch.matmul(x if gather is None else gather(x), w_gu)
+    xg = x if gather is None else gather(x)
+    if mlp_kernel:
+        from nkilib.core.utils.common_types import ActFnType, NormType
+
+        out = _nki_mlp()[(2,)](
+            xg[None],
+            w_gu[0],
+            w_gu[1],
+            w_down,
+            activation_fn=ActFnType.GELU_Tanh_Approx,
+            normalization_type=NormType.NO_NORM,
+            force_cte_mode=True,
+        )
+        m = (out[0] if isinstance(out, (list, tuple)) else out).reshape(xg.shape[0], -1)
+        h = h + _rms(reduce(m), ln_post_ff, eps)
+        return h * scalar
+    gu = torch.matmul(xg, w_gu)
     inter = gu.shape[-1] // 2
     m = torch.nn.functional.gelu(gu[:, :inter], approximate="tanh") * gu[:, inter:]
     h = h + _rms(reduce(torch.matmul(m, w_down)), ln_post_ff, eps)
@@ -448,6 +491,8 @@ class Rank:
             self.reduce, self.gather = scatter, gather
         # The split pass (long states) runs the state's attention with the NKI flash kernel.
         self.nki_state = bool(opts.get("nki_state", True)) and self.on_neuron
+        # STRANDS_NEURON_MLP_KERNEL=1: the MLP in nkilib's kernel (gate and up stored [2, in, out]).
+        self.mlp_kernel = bool(opts.get("mlp_kernel", False)) and self.on_neuron
         sh = Shards(path)
         bf16 = dtype
         inter = text.intermediate_size
@@ -485,6 +530,8 @@ class Rank:
             }
             for k in ("w_qkv", "w_o", "w_gu", "w_down"):
                 w[k] = w[k].t()  # [in, out]: `x @ W.t()` transposes every weight block per call
+            if self.mlp_kernel:
+                w["w_gu"] = torch.stack([gate.t(), up.t()])
             self.layers.append({k: v.to(bf16).contiguous().to(dev) for k, v in w.items()})
         vocab = text.vocab_size
         if vocab % world:
@@ -545,6 +592,7 @@ class Rank:
                 q_chunk=self.q_chunk,
                 gather=gat,
                 nki_state=self.nki_state and sb > 0,
+                mlp_kernel=self.mlp_kernel,
             )
         else:
             _, lt, sb, _pb = key
@@ -557,6 +605,7 @@ class Rank:
                 q_chunk=self.q_chunk,
                 gather=gat,
                 nki_state=self.nki_state and sb > 0,
+                mlp_kernel=self.mlp_kernel,
             )
         if self.compiled and self.on_neuron:
             f = torch.compile(f, backend="neuron", fullgraph=True, dynamic=False)
