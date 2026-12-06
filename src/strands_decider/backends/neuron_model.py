@@ -322,9 +322,14 @@ def _mlp_half(
         m = (out[0] if isinstance(out, (list, tuple)) else out).reshape(xg.shape[0], -1)
         h = h + _rms(reduce(m), ln_post_ff, eps)
         return h * scalar
-    gu = torch.matmul(xg, w_gu)
-    inter = gu.shape[-1] // 2
-    m = torch.nn.functional.gelu(gu[:, :inter], approximate="tanh") * gu[:, inter:]
+    if w_gu.dim() == 3:  # stored for the kernel, on a bucket below its threshold
+        m = torch.nn.functional.gelu(torch.matmul(xg, w_gu[0]), approximate="tanh") * torch.matmul(
+            xg, w_gu[1]
+        )
+    else:
+        gu = torch.matmul(xg, w_gu)
+        inter = gu.shape[-1] // 2
+        m = torch.nn.functional.gelu(gu[:, :inter], approximate="tanh") * gu[:, inter:]
     h = h + _rms(reduce(torch.matmul(m, w_down)), ln_post_ff, eps)
     return h * scalar
 
@@ -493,6 +498,9 @@ class Rank:
         self.nki_state = bool(opts.get("nki_state", True)) and self.on_neuron
         # STRANDS_NEURON_MLP_KERNEL=1: the MLP in nkilib's kernel (gate and up stored [2, in, out]).
         self.mlp_kernel = bool(opts.get("mlp_kernel", False)) and self.on_neuron
+        # ...on buckets of at least this many tokens (the kernel is slower on short ones: one 159-token
+        # request 61.7 -> 72.5 ms at TP2, while a 3,684-token one is 658.7 -> 622.3 ms).
+        self.mlp_kernel_min = int(opts.get("mlp_kernel_min", 2048))
         sh = Shards(path)
         bf16 = dtype
         inter = text.intermediate_size
@@ -592,7 +600,7 @@ class Rank:
                 q_chunk=self.q_chunk,
                 gather=gat,
                 nki_state=self.nki_state and sb > 0,
-                mlp_kernel=self.mlp_kernel,
+                mlp_kernel=self.mlp_kernel and sb + _pb >= self.mlp_kernel_min,
             )
         else:
             _, lt, sb, _pb = key
@@ -605,7 +613,7 @@ class Rank:
                 q_chunk=self.q_chunk,
                 gather=gat,
                 nki_state=self.nki_state and sb > 0,
-                mlp_kernel=self.mlp_kernel,
+                mlp_kernel=self.mlp_kernel and sb + _pb >= self.mlp_kernel_min,
             )
         if self.compiled and self.on_neuron:
             f = torch.compile(f, backend="neuron", fullgraph=True, dynamic=False)

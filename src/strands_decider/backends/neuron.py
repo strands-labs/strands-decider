@@ -473,6 +473,8 @@ def load_backend(
         opts["layers_per_graph"] = int(v)
     if os.environ.get("STRANDS_NEURON_MLP_KERNEL") == "1":
         opts["mlp_kernel"] = True
+    if v := os.environ.get("STRANDS_NEURON_MLP_KERNEL_MIN"):
+        opts["mlp_kernel_min"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_THREADS"):
         opts["threads"] = int(v)
     if os.environ.get("STRANDS_NEURON_BUCKETS", "default") == "fine":
