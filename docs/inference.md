@@ -144,6 +144,24 @@ per copy. More, smaller copies usually do more work per instance, even though
 each request takes longer. Let one server compile a layout's shapes before
 starting the others: copies compiling at once share the host's CPUs.
 
+The 26B-A4B was measured on a `trn2.48xlarge` with the 231 JevBench requests,
+one in flight per copy, with Neuron SDK 2.33.1:
+
+| Copies x NeuronCores | Routed experts | One question: requests per second, p50 / p95 | 30 questions about one state: requests per second, p50 / p95 |
+| --- | --- | --- | --- |
+| 1 x 64 | off | about 26, 38 / 96 ms | about 8.8, 114 / 416 ms |
+| 8 x 8 | off | 104, 34 / 260 ms | 17.1, 355 / 1,160 ms |
+| 16 x 4 | off | 114, 49 / 478 ms | 18.7, 661 / 1,877 ms |
+| 8 x 8 | `STRANDS_NEURON_MOE_ROUTED=2048` | 133, 34 / 160 ms | 28.4, 202 / 780 ms |
+| 16 x 4 | `STRANDS_NEURON_MOE_ROUTED=2048` | 169, 50 / 243 ms | 36.5, 316 / 979 ms |
+
+Without routed experts, each NeuronCore runs its share of the experts on every token, and with
+30 questions per request (2,700-6,400 tokens) that compute bounds the instance at 17-19
+requests per second. With `STRANDS_NEURON_MOE_ROUTED`, each expert runs on its routed tokens
+only. Compiling its graphs for the 30-question buckets takes about 40 minutes the first time;
+later servers reuse them from the compile cache (keep `NKI_ENABLE_TRACE_CACHE` at its default,
+`1`).
+
 **Environment variables.**
 
 | Variable | Default | Effect |
@@ -159,8 +177,9 @@ starting the others: copies compiling at once share the host's CPUs.
 | `STRANDS_NEURON_THREADS` | `4` | PyTorch intra-op threads per worker process. Use `1` when several copies share an instance: each worker keeps a vCPU busy while it serves. |
 | `STRANDS_NEURON_PORT` | a free port | TCP port on 127.0.0.1 for the workers' process group. Give each server on an instance its own when many start at once; otherwise two can pick the same free port. |
 | `STRANDS_NEURON_BUCKETS` | `default` | `fine`: joint-packing buckets in 256-token steps from 2,048 to 8,192 tokens and 1,024-token steps up to 16,384 (default: 256-token steps from 2,048 to 4,096, then coarser; both 128-token steps below 2,048), for less padding on many-question prompts at the cost of more compiled graphs. |
-| `STRANDS_NEURON_MLP_KERNEL` | `0` | `1` runs each layer's MLP in the NKI Library's `mlp` kernel on buckets of at least `STRANDS_NEURON_MLP_KERNEL_MIN` tokens. It is faster on long prompts and slower on short ones. |
+| `STRANDS_NEURON_MLP_KERNEL` | `0` | `1` runs each layer's MLP in the NKI Library's `mlp` kernel on buckets of at least `STRANDS_NEURON_MLP_KERNEL_MIN` tokens. It is faster on long prompts and slower on short ones. A mixture of experts ignores it. |
 | `STRANDS_NEURON_MLP_KERNEL_MIN` | `2048` | Smallest bucket, in tokens, that uses the MLP kernel when it is on. Shorter buckets keep the PyTorch MLP. |
+| `STRANDS_NEURON_MOE_ROUTED` | `0` (off) | For a mixture of experts: packed prompts of at least this many tokens run each local expert on its routed tokens only, with an NKI kernel, instead of every expert on every token. `2048` suits 30-question requests; shorter prompts keep the dense path, which is faster for them. |
 
 ## Flags worth knowing
 
