@@ -134,7 +134,7 @@ latency, run several servers on one instance, each on its own NeuronCores
 (`STRANDS_NEURON_TP` and `STRANDS_NEURON_CORES`) and port. Pin each one to the
 vCPUs of its cores' NUMA node, and set `STRANDS_NEURON_THREADS=1`.
 `tools/neuron/serve_copies.sh` starts them this way (`tools/neuron/cpusets.py`
-picks the vCPUs), each with its own collectives root port, and
+picks the vCPUs), each with its own collectives root port and process-group port, and
 `tools/neuron/throughput.py` measures them together with one closed-loop client
 per copy. More, smaller copies usually do more work per instance, even though
 each request takes longer. Let one server compile a layout's shapes before
@@ -153,6 +153,7 @@ starting the others: copies compiling at once share the host's CPUs.
 | `STRANDS_NEURON_NKI_STATE` | `1` | NKI Library `attention_cte` for the state block of long prompts. `0` uses plain PyTorch, which runs out of device memory past about 20K tokens. |
 | `STRANDS_NEURON_LAYERS_PER_GRAPH` | `6` | Decoder layers per compiled graph for joint buckets. |
 | `STRANDS_NEURON_THREADS` | `4` | PyTorch intra-op threads per worker process. Use `1` when several copies share an instance: each worker keeps a vCPU busy while it serves. |
+| `STRANDS_NEURON_PORT` | a free port | TCP port on 127.0.0.1 for the workers' process group. Give each server on an instance its own when many start at once; otherwise two can pick the same free port. |
 | `STRANDS_NEURON_BUCKETS` | `default` | `fine`: joint-packing buckets in 256-token steps from 2,048 to 8,192 tokens and 1,024-token steps up to 16,384 (default: 256-token steps from 2,048 to 4,096, then coarser; both 128-token steps below 2,048), for less padding on many-question prompts at the cost of more compiled graphs. |
 | `STRANDS_NEURON_MLP_KERNEL` | `0` | `1` runs each layer's MLP in the NKI Library's `mlp` kernel on buckets of at least `STRANDS_NEURON_MLP_KERNEL_MIN` tokens. It is faster on long prompts and slower on short ones. |
 | `STRANDS_NEURON_MLP_KERNEL_MIN` | `2048` | Smallest bucket, in tokens, that uses the MLP kernel when it is on. Shorter buckets keep the PyTorch MLP. |

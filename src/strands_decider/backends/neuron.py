@@ -265,7 +265,7 @@ class NeuronBackend:
         ctx = mp.get_context("spawn")
         self._out = ctx.Queue()
         self._inboxes = [ctx.Queue() for _ in range(tp)]
-        port = _free_port()
+        port = int((opts or {}).get("port", 0)) or _free_port()
         from .neuron_model import worker_main
 
         self._procs = [
@@ -477,6 +477,8 @@ def load_backend(
         opts["mlp_kernel_min"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_THREADS"):
         opts["threads"] = int(v)
+    if v := os.environ.get("STRANDS_NEURON_PORT"):
+        opts["port"] = int(v)
     if os.environ.get("STRANDS_NEURON_BUCKETS", "default") == "fine":
         opts["fine_buckets"] = True
     env: dict[str, str] = {}
