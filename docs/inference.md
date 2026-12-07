@@ -71,8 +71,9 @@ listed with their measurements under [Checked checkpoints](#checked-checkpoints)
 
 **Requirements.** A Trainium2 instance (tested on `trn2.48xlarge`), and the
 Neuron deep learning container with PyTorch 2.14 and TorchNeuron from Neuron
-SDK 2.33.1
-(`public.ecr.aws/neuron/torch-neuronx:2.14.0-neuronx-py314-sdk2.33.1-ubuntu26.04`).
+SDK 2.34.0
+(`public.ecr.aws/neuron/torch-neuronx:2.14.3.1-neuronx-py314-sdk2.34.0-ubuntu26.04`),
+which carries the Neuron Runtime 2.36 that its compiled graphs need.
 
 **Getting a Trainium2 instance.** The AWS Neuron documentation covers each way
 to get one ([Deploy on AWS](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/index.html)):
@@ -101,7 +102,10 @@ strands-decider serve "$CHECKPOINT" --device neuron --port 8000   # a checked ch
 `torchvision` is a dependency only for the 12B's image processor. If pip can't
 find a `torchvision` that matches the container's `torch`, install
 strands-decider with `--no-deps` and its other dependencies under the same
-constraints file. The Neuron backend doesn't need `torchvision`.
+constraints file. The Neuron backend doesn't need `torchvision`. The SDK 2.34
+container ships none; to add the CPU build that matches its `torch` without
+touching `torch`, use `pip install --no-deps --index-url
+https://download.pytorch.org/whl/cpu torchvision==0.29.0+cpu`.
 
 **Start-up.** Each worker loads only its slice of the weights, then compiles
 the graphs for the common request shapes, or loads them from the compile cache.
@@ -117,10 +121,24 @@ local disk.
 Each was measured on a `trn2.48xlarge` at LNC=2, in bfloat16, with Neuron SDK
 2.33.1, against its own references with `tools/parity.py`. Conformance means at
 least 1,000 questions, top-1 agreement of at least 0.98 and a mean absolute
-probability difference of at most 0.02 (`tests/core_conformance.py`).
+probability difference of at most 0.02 (`tests/core_conformance.py`). Each
+checkpoint's conformance was checked again on Neuron SDK 2.34.0, at the layout
+given for it under "Several copies per instance" below, and holds within the
+same bounds.
 
 | Checkpoint | NeuronCores | Typed Decisions request, p50 | One question at 4K / 32K tokens | Conformance |
 | --- | --- | --- | --- | --- |
+
+**Several copies per instance.** For throughput rather than single-request
+latency, run several servers on one instance, each on its own NeuronCores
+(`STRANDS_NEURON_TP` and `STRANDS_NEURON_CORES`) and port. Pin each one to the
+vCPUs of its cores' NUMA node, and set `STRANDS_NEURON_THREADS=1`.
+`tools/neuron/serve_copies.sh` starts them this way (`tools/neuron/cpusets.py`
+picks the vCPUs), each with its own collectives root port, and
+`tools/neuron/throughput.py` measures them together with one closed-loop client
+per copy. More, smaller copies usually do more work per instance, even though
+each request takes longer. Let one server compile a layout's shapes before
+starting the others: copies compiling at once share the host's CPUs.
 
 **Environment variables.**
 
@@ -134,6 +152,10 @@ probability difference of at most 0.02 (`tests/core_conformance.py`).
 | `STRANDS_NEURON_JOINT_MAX` | `4096` | Longest state, in tokens, packed jointly. Longer states use separate buckets and the NKI flash-attention kernel. |
 | `STRANDS_NEURON_NKI_STATE` | `1` | NKI Library `attention_cte` for the state block of long prompts. `0` uses plain PyTorch, which runs out of device memory past about 20K tokens. |
 | `STRANDS_NEURON_LAYERS_PER_GRAPH` | `6` | Decoder layers per compiled graph for joint buckets. |
+| `STRANDS_NEURON_THREADS` | `4` | PyTorch intra-op threads per worker process. Use `1` when several copies share an instance: each worker keeps a vCPU busy while it serves. |
+| `STRANDS_NEURON_BUCKETS` | `default` | `fine`: joint-packing buckets in 256-token steps from 2,048 to 8,192 tokens and 1,024-token steps up to 16,384 (default: 256-token steps from 2,048 to 4,096, then coarser; both 128-token steps below 2,048), for less padding on many-question prompts at the cost of more compiled graphs. |
+| `STRANDS_NEURON_MLP_KERNEL` | `0` | `1` runs each layer's MLP in the NKI Library's `mlp` kernel on buckets of at least `STRANDS_NEURON_MLP_KERNEL_MIN` tokens. It is faster on long prompts and slower on short ones. |
+| `STRANDS_NEURON_MLP_KERNEL_MIN` | `2048` | Smallest bucket, in tokens, that uses the MLP kernel when it is on. Shorter buckets keep the PyTorch MLP. |
 
 ## Flags worth knowing
 
