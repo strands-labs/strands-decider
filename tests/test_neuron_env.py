@@ -101,3 +101,16 @@ def test_kernel_layout_weights_below_the_threshold_match_the_default_mlp() -> No
     default = run(torch.cat([gate, up], 1))
     stacked = run(torch.stack([gate, up]))
     torch.testing.assert_close(stacked, default, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(("value", "port"), [(None, None), ("21100", 21100)])
+def test_a_fixed_process_group_port_reaches_the_backend(monkeypatch, value, port) -> None:
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
+    if value is None:
+        monkeypatch.delenv("STRANDS_NEURON_PORT", raising=False)
+    else:
+        monkeypatch.setenv("STRANDS_NEURON_PORT", value)
+    backend = neuron.load_backend("unused", compile=False)
+    assert backend.opts.get("port") == port
