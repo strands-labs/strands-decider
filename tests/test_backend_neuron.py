@@ -238,6 +238,18 @@ def test_two_ranks_agree_with_one(ckpt, cpu, neuron):
     assert _rel(one, two) < bound, (_rel(one, two), bound)
 
 
+def test_the_mlp_kernel_agrees_with_the_cpu(ckpt, cpu, neuron):
+    """STRANDS_NEURON_MLP_KERNEL: nkilib's MLP kernel on every bucket (threshold 0), and the
+    kernel's [2, in, out] gate/up weights on a bucket below the default threshold (two matmuls)."""
+    state, questions = _prompt(ckpt)
+    truth = cpu["float32"].forward(state, questions)
+    bound = _bf16_bound(cpu, state, questions)
+    kernel = neuron(mlp_kernel=True, mlp_kernel_min=0).forward(state, questions)
+    below = neuron(mlp_kernel=True).forward(state, questions)
+    assert _rel(truth, kernel) < bound, ("kernel", _rel(truth, kernel), bound)
+    assert _rel(truth, below) < bound, ("below the threshold", _rel(truth, below), bound)
+
+
 # e ------------------------------------------------------------------------------------------
 
 

@@ -53,3 +53,51 @@ def test_fine_buckets(monkeypatch) -> None:
             == want_fine
         )
         assert int(neuron.pack_joint([1] * 10, qs, pad_id=0)["question_bucket"]) == want_default
+
+
+@pytest.mark.parametrize(
+    ("kernel", "kernel_min", "want"),
+    [
+        (None, None, {}),
+        ("1", None, {"mlp_kernel": True}),
+        ("1", "0", {"mlp_kernel": True, "mlp_kernel_min": 0}),
+    ],
+)
+def test_mlp_kernel_reaches_the_workers(monkeypatch, kernel, kernel_min, want) -> None:
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
+    for name, value in (
+        ("STRANDS_NEURON_MLP_KERNEL", kernel),
+        ("STRANDS_NEURON_MLP_KERNEL_MIN", kernel_min),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    backend = neuron.load_backend("unused", compile=False)
+    got = {k: backend.opts[k] for k in ("mlp_kernel", "mlp_kernel_min") if k in backend.opts}
+    assert got == want
+
+
+def test_kernel_layout_weights_below_the_threshold_match_the_default_mlp() -> None:
+    """With the MLP kernel on, gate and up are stored [2, in, out]; on a bucket below the kernel's
+    threshold they run as two matmuls, which must equal the default [in, 2 * out] layout."""
+    import torch
+
+    from strands_decider.backends.neuron_model import _mlp_half
+
+    g = torch.Generator().manual_seed(0)
+    t, d, i = 7, 16, 24
+    h, attn = torch.randn(t, d, generator=g), torch.randn(t, d, generator=g)
+    w_o, w_down = torch.randn(d, d, generator=g), torch.randn(i, d, generator=g)
+    gate, up = torch.randn(d, i, generator=g), torch.randn(d, i, generator=g)
+    norms = [torch.rand(d, generator=g) for _ in range(3)]
+    scalar = torch.tensor(0.5)
+
+    def run(w_gu):
+        return _mlp_half(h, attn, w_o, w_gu, w_down, *norms, scalar, 1e-6, lambda x: x)
+
+    default = run(torch.cat([gate, up], 1))
+    stacked = run(torch.stack([gate, up]))
+    torch.testing.assert_close(stacked, default, rtol=1e-5, atol=1e-5)
