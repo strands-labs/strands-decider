@@ -145,7 +145,8 @@ each request takes longer. Let one server compile a layout's shapes before
 starting the others: copies compiling at once share the host's CPUs.
 
 The 26B-A4B was measured on a `trn2.48xlarge` with the 231 JevBench requests,
-one in flight per copy, with Neuron SDK 2.33.1:
+one in flight per copy (the last two rows with Neuron SDK 2.34.0, the others
+with 2.33.1):
 
 | Copies x NeuronCores | Routed experts | One question: requests per second, p50 / p95 | 30 questions about one state: requests per second, p50 / p95 |
 | --- | --- | --- | --- |
@@ -154,13 +155,17 @@ one in flight per copy, with Neuron SDK 2.33.1:
 | 16 x 4 | off | 114, 49 / 478 ms | 18.7, 661 / 1,877 ms |
 | 8 x 8 | `STRANDS_NEURON_MOE_ROUTED=2048` | 133, 34 / 160 ms | 28.4, 202 / 780 ms |
 | 16 x 4 | `STRANDS_NEURON_MOE_ROUTED=2048` | 169, 50 / 243 ms | 36.5, 316 / 979 ms |
+| 8 x 8 | `STRANDS_NEURON_MOE_ROUTED=2048`, `STRANDS_NEURON_BUCKETS=fine` | 138, 31 / 159 ms | 27.9, 203 / 749 ms |
+| 16 x 4 | `STRANDS_NEURON_MOE_ROUTED=2048`, `STRANDS_NEURON_BUCKETS=fine` | 172, 48 / 247 ms | 37.8, 321 / 945 ms |
 
 Without routed experts, each NeuronCore runs its share of the experts on every token, and with
 30 questions per request (2,700-6,400 tokens) that compute bounds the instance at 17-19
 requests per second. With `STRANDS_NEURON_MOE_ROUTED`, each expert runs on its routed tokens
 only. Compiling its graphs for the 30-question buckets takes about 40 minutes the first time;
 later servers reuse them from the compile cache (keep `NKI_ENABLE_TRACE_CACHE` at its default,
-`1`).
+`1`). For many-question traffic, 8 x 8 with routed experts and fine buckets keeps the median
+30-question request near 200 ms; 16 x 4 serves the most requests per instance, at about 320 ms.
+`STRANDS_NEURON_BUCKETS=fine` adds about 11 compiled graphs for this traffic.
 
 **Environment variables.**
 
