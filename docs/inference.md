@@ -142,6 +142,15 @@ per copy. More, smaller copies usually do more work per instance, even though
 each request takes longer. Let one server compile a layout's shapes before
 starting the others: copies compiling at once share the host's CPUs.
 
+For throughput, run the E2B and the E4B as 16 copies of 4 NeuronCores, which
+serve more requests per instance than 8 copies of 8. Measured on a `trn2.48xlarge` with the 231 JevBench requests, one
+in flight per copy, with Neuron SDK 2.34.0:
+
+| Checkpoint | Copies x NeuronCores | One question: requests per second, p50 / p95 | 30 questions about one state: requests per second, p50 / p95 |
+| --- | --- | --- | --- |
+| E2B | 16 x 4 | 939, 13 / 36 ms | 225, 46 / 208 ms |
+| E4B | 16 x 4 | 577, 18 / 69 ms | 109, 96 / 421 ms |
+
 **Environment variables.**
 
 | Variable | Default | Effect |
