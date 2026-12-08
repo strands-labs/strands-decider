@@ -1,0 +1,95 @@
+"""A tiny text checkpoint and an async-engine stand-in for unit tests."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+from strands_decider import core
+from tokenizers import AddedToken, Regex, Tokenizer, models, pre_tokenizers
+
+from strands_decider_vllm.cli import parser
+from strands_decider_vllm.server import build_app
+from strands_decider_vllm.settings import settings
+
+
+def toy_tokenizer() -> Tokenizer:
+    specials = {"<pad>": 0, "<eos>": 1, "<unk>": 3, **core.CONTROL_TOKEN_IDS}
+    vocab = {**specials, **dict(zip(core.CODES, core.CODE_TOKEN_IDS, strict=True))}
+    free = (value for value in range(10, 1000) if value not in vocab.values())
+    for word in ["\n", " ", ".", "<", ">", "/", '"', "=", "—", "answer", "model", "user"]:
+        vocab[word] = next(free)
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Split(Regex(r"\w+|\s|[^\w\s]"), behavior="isolated")
+    tokenizer.add_special_tokens([AddedToken(token, special=True) for token in specials])
+    return tokenizer
+
+
+@pytest.fixture
+def checkpoint(tmp_path):
+    toy_tokenizer().save(str(tmp_path / "tokenizer.json"))
+    decision = {
+        "interface": "strands-decider",
+        "format_version": 1,
+        "prompt": "strands-chat",
+        "inputs": ["text"],
+        "codes": list(core.CODES),
+        "token_ids": list(core.CODE_TOKEN_IDS),
+        "temperature": 1.0,
+        "final_logit_softcapping": 30.0,
+        "attention_mode": "prefix_bidir",
+        "pooling": "last",
+        "max_length_validated": 8192,
+        "provenance": {
+            "base_model": "google/gemma-4-E2B-it",
+            "base_revision": "3e22461f65e89153144f8adb70e3b8c2cc9845a7",
+        },
+    }
+    (tmp_path / "decision_config.json").write_text(json.dumps(decision))
+    (tmp_path / "config.json").write_text(
+        json.dumps({"architectures": ["Gemma4ForConditionalGeneration"], "text_config": {}})
+    )
+    return str(tmp_path)
+
+
+class FakeEngine:
+    def __init__(self, fail=None):
+        self.fail = fail
+        self.calls: list[tuple[dict, object]] = []
+        self.healthy = True
+        self.shut = False
+
+    async def generate(self, prompt, params, request_id):
+        self.calls.append((prompt, params))
+        if self.fail:
+            raise self.fail
+        logprobs = {
+            token: SimpleNamespace(logprob=-float(index))
+            for index, token in enumerate(params.allowed_token_ids)
+        }
+        choice = SimpleNamespace(logprobs=[logprobs])
+        yield SimpleNamespace(
+            prompt_token_ids=prompt["prompt_token_ids"],
+            outputs=[choice],
+            num_cached_tokens=7,
+        )
+
+    async def check_health(self):
+        if not self.healthy:
+            raise RuntimeError("EngineDeadError")
+
+    def shutdown(self):
+        self.shut = True
+
+
+@pytest.fixture
+def server(checkpoint):
+    def make(*flags, **engine_kwargs):
+        config = settings(parser().parse_args(["serve", checkpoint, *flags]))
+        engine = FakeEngine(**engine_kwargs)
+        app = build_app(config, lambda: engine)
+        return SimpleNamespace(app=app, client=TestClient(app), engine=engine, settings=config)
+
+    return make

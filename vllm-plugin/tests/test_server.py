@@ -1,0 +1,130 @@
+"""Text routes, refusals, error isolation, and question scheduling."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+
+import pytest
+from strands_decider import core
+from vllm.exceptions import VLLMValidationError
+
+QUESTIONS = {
+    "choice": {"type": "choice", "instructions": "Which?", "criteria": {"a": None, "b": None}},
+    "yes": {"type": "noul", "instructions": "Is it?"},
+    "score": {"type": "score", "instructions": "How much?", "criteria": ["low", "high"]},
+}
+TEXT = {"state": "A ticket.", "questions": QUESTIONS}
+
+
+def test_text_request_and_sagemaker_routes(server):
+    service = server()
+    with service.client as client:
+        for path in ("/health", "/ping"):
+            health = client.get(path)
+            assert health.status_code == 200
+            assert health.json()["inputs"] == ["text"]
+        response = client.post("/v1/systemone", json=TEXT)
+        assert client.post("/invocations", json=TEXT).status_code == 200
+        service.engine.healthy = False
+        assert client.get("/ping").status_code == 503
+    assert service.engine.shut
+    body = response.json()
+    assert response.status_code == 200 and body["answers"]["choice"]["choice"] == "a"
+    assert body["answers"]["yes"]["noul"] == pytest.approx(
+        math.exp(-1) / (1 + math.exp(-1)), abs=1e-4
+    )
+    rendered = core.render(core.Request.model_validate(TEXT), service.settings.tokenizer)
+    assert body["usage"] == {
+        "input_tokens": rendered.input_tokens,
+        "output_tokens": 3,
+        "cached_tokens": 21,
+    }
+    for (prompt, params), question in zip(
+        service.engine.calls[:3], rendered.questions.values(), strict=True
+    ):
+        assert prompt == {"prompt_token_ids": list(question.ids)}
+        assert params.max_tokens == 1
+        assert params.allowed_token_ids == list(question.code_token_ids)
+        assert params.extra_args == {"prefix_end": question.state_len}
+
+
+def test_first_question_seeds_cache_and_failure_cancels_rest(server):
+    service = server()
+    order: list[str] = []
+    completed: list[str] = []
+    cancelled: list[str] = []
+    generate = service.engine.generate
+
+    async def ordered(prompt, params, request_id):
+        order.append(request_id)
+        if len(order) == 1:
+            await asyncio.sleep(0.02)
+            async for output in generate(prompt, params, request_id):
+                yield output
+            completed.append(request_id)
+            return
+        assert completed
+        if len(order) == 2:
+            raise RuntimeError("boom")
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.append(request_id)
+            raise
+        yield
+
+    service.engine.generate = ordered
+    with service.client as client:
+        assert client.post("/v1/systemone", json=TEXT).status_code == 500
+    assert cancelled == [order[2]]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"images": ["aW1hZ2U="], "questions": QUESTIONS},
+        {"images": None, "questions": QUESTIONS},
+        {"questions": QUESTIONS, "audio": []},
+        {"questions": {}},
+        {"state": "word " * 9000, "questions": QUESTIONS},
+        "{",
+        "[]",
+    ],
+)
+def test_bad_request_is_422_and_server_recovers(server, body):
+    service = server()
+    content = body if isinstance(body, str) else json.dumps(body)
+    with service.client as client:
+        response = client.post(
+            "/v1/systemone", content=content, headers={"content-type": "application/json"}
+        )
+        assert response.status_code == 422
+        assert service.engine.calls == []
+        assert client.post("/v1/systemone", json=TEXT).status_code == 200
+
+
+def test_body_limit_is_enforced_before_rendering(server):
+    service = server()
+    with service.client as client:
+        response = client.post("/v1/systemone", content=b"x" * (2**20 + 1))
+    assert response.status_code == 413 and service.engine.calls == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "status"),
+    [
+        (VLLMValidationError("strands-decider: no", parameter="x"), 422),
+        (RuntimeError("/srv/private/path: boom"), 500),
+    ],
+)
+def test_engine_failure_is_isolated_and_server_recovers(server, failure, status):
+    service = server(fail=failure)
+    with service.client as client:
+        response = client.post("/v1/systemone", json=TEXT)
+        assert response.status_code == status and "private" not in response.text
+        if status == 500:
+            assert set(response.json()) == {"detail", "error_id"}
+        service.engine.fail = None
+        assert client.post("/v1/systemone", json=TEXT).status_code == 200
