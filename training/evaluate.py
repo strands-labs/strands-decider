@@ -40,6 +40,9 @@ from rich.console import Console
 from rich.table import Table
 from torch.utils.data import DataLoader
 
+from strands_decider import core
+from strands_decider.confidence import derive_confidence, derive_score_confidence
+from strands_decider.decision import is_model_checkpoint
 from strands_decider.infer import EngineConfig, SystemOneEngine
 from strands_decider.modeling import (
     MASK_VALUE,
@@ -47,7 +50,6 @@ from strands_decider.modeling import (
     config_path,
     masked_log_softmax,
 )
-from strands_decider.schema import derive_confidence, derive_score_confidence
 
 from .data.collate import CollatorConfig, SystemOneCollator
 from .data.format import Example, read_jsonl
@@ -135,11 +137,28 @@ def collect_logits(
     # Prepare the model as serving does on this device (MPS/CPU kernels, fp32 torso on CPU),
     # so `eval` and `calibrate` measure the numbers `serve` returns.
     model = SystemOneEngine(model, EngineConfig(device=device)).model
+    render = core.CHAT if getattr(model.config, "head_type", "") == "token_readout" else None
     coll = SystemOneCollator(
         model.tokenizer,
-        CollatorConfig(max_length=max_length),
+        CollatorConfig(max_length=max_length, render=render or "numbered"),
         train=False,  # no option shuffling: evaluation must be deterministic
     )
+    # A prompt over max_length would make the collator refuse its whole batch and stop the
+    # run, as training drops such rows rather than stop (train.py). Drop them here too and
+    # say how many: a held-out fold is not worth losing over one long row.
+    from .data.multistep import fits
+
+    kept = fits(examples, model.tokenizer, max_length, render)
+    if len(kept) < len(examples):
+        print(
+            f"[strands-decider] eval: dropped {len(examples) - len(kept)} of {len(examples)} rows "
+            f"over max_length {max_length}"
+        )
+    if not kept:
+        raise ValueError(
+            f"every one of the {len(examples)} rows is longer than max_length {max_length}"
+        )
+    examples = kept
     loader = DataLoader(
         ExampleDataset(examples), batch_size=batch_size, shuffle=False, collate_fn=coll
     )
@@ -152,6 +171,7 @@ def collect_logits(
             attention_mask=batch["attention_mask"],
             n_slots=batch["n_slots"],
             opt_idx=batch.get("opt_idx"),
+            **({"prefix_end": batch["prefix_end"]} if "prefix_end" in batch else {}),
             temperature=1.0,  # raw logits; calibration is applied afterwards
         )
         logits = out["logits"].float()
@@ -471,6 +491,19 @@ def calibrate_checkpoint(
 
     model.config.temperature = float(t)
     model.config.temperature_by_kind = by_kind
+    if is_model_checkpoint(checkpoint):  # its decision_config.json holds one temperature
+        decision = os.path.join(checkpoint, core.config.FILENAME)
+        with open(decision, encoding="utf-8") as fh:
+            settings = json.load(fh)
+        settings["temperature"] = float(t)
+        with open(decision + ".tmp", "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(settings, indent=2) + "\n")
+        os.replace(decision + ".tmp", decision)  # never a half-written file
+        return {
+            "temperature": float(t),
+            "before": before["overall"],
+            "after": global_after["overall"],
+        }
     # The same file `load` reads: strands_decider_config.json, or the legacy name.
     with open(config_path(checkpoint), "w", encoding="utf-8") as fh:
         fh.write(model.config.to_json())
