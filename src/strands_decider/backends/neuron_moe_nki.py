@@ -207,6 +207,10 @@ def _build_kernel() -> Any:
 
 
 def _kernels() -> tuple[Any, Any]:
+    """The wrapped kernels, built once. Call it before torch.compile traces routed_experts: on
+    Python 3.12, Dynamo can't trace wrap_nki's inspect.signature of the kernel (it reads the
+    function's module globals: "SourcelessBuilder.create does not know how to wrap
+    SourceFileLoader"); Python 3.14's inspect traces."""
     if not _CACHE:
         import nki
         from nkilib.core.subkernels.find_nonzero_indices import find_nonzero_indices

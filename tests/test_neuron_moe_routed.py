@@ -125,7 +125,13 @@ def test_kernel_matches_reference_on_a_neuroncore(t: int, case: str) -> None:
 
     if not NEURON:
         pytest.skip("needs a Trainium instance (torch_neuronx and /dev/neuron*)")
-    from strands_decider.backends.neuron_moe_nki import routed_experts, routed_experts_reference
+    from strands_decider.backends.neuron_moe_nki import (
+        _kernels,
+        routed_experts,
+        routed_experts_reference,
+    )
+
+    _kernels()  # wrapped outside the trace (neuron_moe_nki._kernels)
 
     d, inter = 256, 64  # the kernel wants whole 128-row tiles of D and an even half of I
     g = torch.Generator().manual_seed(3)

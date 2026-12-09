@@ -613,6 +613,10 @@ class Rank:
         self.nki_state = bool(opts.get("nki_state", True)) and self.on_neuron
         # Routed experts (neuron_moe_nki) on packed prompts of at least this many tokens; 0: off.
         self.moe_routed_min = int(opts.get("moe_routed_min", 0)) if self.on_neuron else 0
+        if self.moe_routed_min:
+            from .neuron_moe_nki import _kernels
+
+            _kernels()  # wrapped outside the trace (neuron_moe_nki._kernels)
         # STRANDS_NEURON_MLP_KERNEL=1: the MLP in nkilib's kernel (gate and up stored [2, in, out]).
         self.mlp_kernel = bool(opts.get("mlp_kernel", False)) and self.on_neuron
         # ...on buckets of at least this many tokens (the kernel is slower on short ones: one 159-token
