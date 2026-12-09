@@ -53,12 +53,16 @@ function intContext(scope: Construct, key: string, min: number): number {
 
 const REPO_ROOT = path.join(__dirname, "..", "..", "..");
 
-// The SageMaker guide's script, which writes the model and its base model in the layout the
-// container loads from /opt/ml/model, run with the versions this package.json pins.
-const FETCH_SCRIPTS = path.join(__dirname, "..", "..", "sagemaker", "scripts");
-const PACKAGE = JSON.parse(readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
+// ../common/scripts/fetch-model.ts, which every deploy stack shares and which writes the model and
+// its base model in the layout the container loads from /opt/ml/model, and the versions it runs
+// with in CodeBuild: the ones ../common/package.json pins, so the build and a local
+// `npm run build` there agree.
+const FETCH_SCRIPTS = path.join(__dirname, "..", "..", "common", "scripts");
+const FETCH_PACKAGE = JSON.parse(
+  readFileSync(path.join(__dirname, "..", "..", "common", "package.json"), "utf8"),
+);
 const FETCH_DEPENDENCIES = ["@huggingface/hub", "tsx"].map(
-  (name) => `${name}@${(PACKAGE.devDependencies[name] as string).replace(/^[\^~]/, "")}`,
+  (name) => `${name}@${(FETCH_PACKAGE.devDependencies[name] as string).replace(/^[\^~]/, "")}`,
 );
 
 // The build uploads this directory to S3; keep only what the image needs, as
@@ -117,8 +121,8 @@ export class DeciderEksStack extends Stack {
       );
     }
 
-    // The model, copied from the Hugging Face Hub into a private bucket during `cdk deploy`, as
-    // in ../sagemaker. Each pod copies it from there (the init container below).
+    // The model, copied from the Hugging Face Hub into a private bucket during `cdk deploy` by the
+    // script the SageMaker stack also uses. Each pod copies it from there (the init container below).
     const bucket = new s3.Bucket(this, "Models", {
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,

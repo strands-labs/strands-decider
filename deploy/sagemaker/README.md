@@ -77,7 +77,8 @@ One CloudFormation stack per model, named after it like its endpoint
 ([Deploying several models](#deploying-several-models)): `strands-decider-2b-qwen3-5-v1-2610` for the default.
 It holds:
 
-1. A private S3 bucket with the model. A CodeBuild job (`scripts/fetch-model.ts`) downloads the model
+1. A private S3 bucket with the model. A CodeBuild job
+   ([`../common/scripts/fetch-model.ts`](../common/scripts/fetch-model.ts)) downloads the model
    from the Hugging Face Hub, and the base model it loads at the revision the model records
    (`Qwen/Qwen3.5-2B-Base` for the default, about 4.5 GB), and copies both to
    `s3://<bucket>/<endpoint>/<model_revision>/`. It runs again when `model` or `model_revision`

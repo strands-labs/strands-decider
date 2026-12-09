@@ -93,7 +93,8 @@ One CloudFormation stack per model, named after it with `-eks` at the end
    general-purpose pool is x86 only). It adds nodes for pods that do not fit, and removes nodes
    2 minutes after they are empty.
 4. A private S3 bucket with the model and its base model, copied from the Hugging Face Hub by
-   [`../sagemaker/scripts/fetch-model.ts`](../sagemaker/scripts/fetch-model.ts) in AWS CodeBuild.
+   [`../common/scripts/fetch-model.ts`](../common/scripts/fetch-model.ts) in AWS CodeBuild, the
+   script the SageMaker stack also uses.
 5. The image, built from `Dockerfile` on an arm64 CodeBuild host and published to an ECR
    repository in the stack. It holds the package but no model weights.
 6. A Deployment whose pods copy the model from S3 into memory (they can read only that bucket,

@@ -159,11 +159,15 @@ export function maxConcurrencyFor(setting: unknown, device: "cuda" | "cpu"): num
 
 const REPO_ROOT = path.join(__dirname, "..", "..", "..");
 
-// The versions scripts/fetch-model.ts runs with in CodeBuild: the ones package.json pins, so the
-// build and a local `npm run build` agree.
-const PACKAGE = JSON.parse(readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
+// ../common/scripts/fetch-model.ts, which every deploy stack shares, and the versions it runs with
+// in CodeBuild: the ones ../common/package.json pins, so the build and a local `npm run build` there
+// agree.
+const FETCH_SCRIPTS = path.join(__dirname, "..", "..", "common", "scripts");
+const FETCH_PACKAGE = JSON.parse(
+  readFileSync(path.join(__dirname, "..", "..", "common", "package.json"), "utf8"),
+);
 const FETCH_DEPENDENCIES = ["@huggingface/hub", "tsx"].map(
-  (name) => `${name}@${(PACKAGE.devDependencies[name] as string).replace(/^[\^~]/, "")}`,
+  (name) => `${name}@${(FETCH_PACKAGE.devDependencies[name] as string).replace(/^[\^~]/, "")}`,
 );
 
 // The build uploads this directory to S3; keep only what the image needs, as
@@ -237,12 +241,12 @@ export class DeciderEndpointStack extends Stack {
       autoDeleteObjects: true,
     });
     // A CodeBuild job during `cdk deploy` (deploy-time-build's NodejsBuild) runs
-    // scripts/fetch-model.ts, which writes the model and its base model to model/, and
+    // ../common/scripts/fetch-model.ts, which writes the model and its base model to model/, and
     // syncs that folder to s3://<bucket>/<endpoint>/<model_revision>/. It runs again when the model
     // or its revision changes; the revision is in the path, so the SageMaker model changes with it.
     const modelPrefix = `${endpointName}/${ctx("model_revision")}/`;
     const modelData = new NodejsBuild(this, "ModelData", {
-      assets: [{ path: path.join(__dirname, "..", "scripts"), extractPath: "fetch" }],
+      assets: [{ path: FETCH_SCRIPTS, extractPath: "fetch" }],
       nodejsVersion: 22,
       computeType: codebuild.ComputeType.LARGE, // 128 GB of disk for the largest models
       buildEnvironment: { MODEL: modelId, MODEL_REVISION: ctx("model_revision") },
@@ -307,7 +311,7 @@ export class DeciderEndpointStack extends Stack {
           },
         },
         environment: {
-          // scripts/fetch-model.ts's layout: /opt/ml/model/<model name>/ and /opt/ml/model/base/.
+          // fetch-model.ts's layout: /opt/ml/model/<model name>/ and /opt/ml/model/base/.
           DECIDER_CHECKPOINT: `/opt/ml/model/${modelId.split("/").pop()}`,
           DECIDER_DEVICE: device,
           ...servingEnvironment,

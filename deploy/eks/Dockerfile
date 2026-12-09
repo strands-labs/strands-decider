@@ -28,7 +28,7 @@ RUN pip install --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH
        pip install . "transformers==${TRANSFORMERS_VERSION}" "setuptools>=80"
 
 # The model is not in the image: an init container copies it from S3 to /opt/ml/model, in the
-# layout ../sagemaker/scripts/fetch-model.ts writes, and the stack sets DECIDER_CHECKPOINT to its
+# layout ../common/scripts/fetch-model.ts writes, and the stack sets DECIDER_CHECKPOINT to its
 # folder there. DECIDER_ARGS adds `strands-decider serve` options.
 ENV DECIDER_CHECKPOINT=/opt/ml/model/checkpoint \
     DECIDER_ARGS="" \
