@@ -55,7 +55,7 @@ Set in `cdk.json`, or pass `-c key=value` to `cdk deploy`:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `model` | `StrandsAgents/strands-decider-2B-qwen3.5-v1-2610` | The 2B models only; it names the stack and the cluster. |
+| `model` | `StrandsAgents/strands-decider-2B-qwen3.5-v1-2610` | A 2B v1 model; only the default is tested. It names the stack and the cluster. |
 | `model_revision` | `main` | Pin to a release tag (`YYMMDD`) for reproducibility. |
 | `instance_types` | `m9g.4xlarge` | Graviton types, each with at least 32 GiB of memory. `m8g.4xlarge` is more widely available. |
 | `threads` | `16` | Torch threads per pod. |
@@ -126,7 +126,7 @@ spec:
           volumeMounts: [{name: model, mountPath: /opt/ml/model}]
       containers:
         - name: decider
-          image: public.ecr.aws/deep-learning-containers/strands-decider:serve-sagemaker-cuda-v1.0.1
+          image: public.ecr.aws/deep-learning-containers/strands-decider:serve-sagemaker-cuda-v1
           env:
             - {name: DECIDER_CHECKPOINT, value: /opt/ml/model/strands-decider-2B-qwen3.5-v1-2610}
           ports: [{name: http, containerPort: 8080}]
@@ -150,7 +150,8 @@ Save it as `gpu.yaml`, then `envsubst '${MODEL_S3_URI}' < gpu.yaml | kubectl app
 (`envsubst` comes with gettext; on macOS, `brew install gettext`). Once a GPU node is up, the pod
 is ready in about 5 minutes (the image pull and an 80 s warm-up); then a request with two
 questions takes about 160 ms. The DLC runs as root. Auto Mode installs the NVIDIA driver and device
-plugin itself.
+plugin itself. The `-v1` tag points at the latest compatible DLC release, rebuilt with security
+patches; pin a full version such as `serve-sagemaker-cuda-v1.1.0` to choose one image.
 
 If the pod stays `Pending` and `kubectl -n strands-decider get events` shows
 `InsufficientCapacityError`, the cluster's Availability Zones have no free GPU instance of those
