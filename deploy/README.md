@@ -36,3 +36,8 @@ required. See [lambda-gpu/README.md](lambda-gpu/README.md).
 An EKS Auto Mode cluster in your AWS account, on Graviton CPU nodes, with an autoscaler that adds
 pods and nodes under load. One CDK stack creates the cluster, copies the model to S3 and builds the
 image in AWS CodeBuild; `cdk destroy` removes it. See [eks/README.md](eks/README.md).
+
+## Shared by the stacks
+
+[common/](common/README.md) holds what more than one stack uses: `scripts/fetch-model.ts`, which
+stages a model in S3 for the SageMaker and EKS stacks, and the versions it runs with.

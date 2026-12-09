@@ -1,4 +1,3 @@
-import { readFileSync } from "fs";
 import * as path from "path";
 import { CfnOutput, Duration, IgnoreMode, RemovalPolicy, Stack, StackProps } from "aws-cdk-lib";
 import * as codebuild from "aws-cdk-lib/aws-codebuild";
@@ -10,6 +9,7 @@ import * as s3 from "aws-cdk-lib/aws-s3";
 import { KubectlV36Layer } from "@aws-cdk/lambda-layer-kubectl-v36";
 import { Construct } from "constructs";
 import { ContainerImageBuild, NodejsBuild } from "@cdklabs/deploy-time-build";
+import { fetchModelBuild } from "../../common/fetch-model-build";
 
 /**
  * The stack and cluster name for a model's Hugging Face Hub id: its name, lowercased, with every
@@ -52,18 +52,6 @@ function intContext(scope: Construct, key: string, min: number): number {
 }
 
 const REPO_ROOT = path.join(__dirname, "..", "..", "..");
-
-// ../common/scripts/fetch-model.ts, which every deploy stack shares and which writes the model and
-// its base model in the layout the container loads from /opt/ml/model, and the versions it runs
-// with in CodeBuild: the ones ../common/package.json pins, so the build and a local
-// `npm run build` there agree.
-const FETCH_SCRIPTS = path.join(__dirname, "..", "..", "common", "scripts");
-const FETCH_PACKAGE = JSON.parse(
-  readFileSync(path.join(__dirname, "..", "..", "common", "package.json"), "utf8"),
-);
-const FETCH_DEPENDENCIES = ["@huggingface/hub", "tsx"].map(
-  (name) => `${name}@${(FETCH_PACKAGE.devDependencies[name] as string).replace(/^[\^~]/, "")}`,
-);
 
 // The build uploads this directory to S3; keep only what the image needs, as
 // Dockerfile.dockerignore does for a plain docker build.
@@ -132,15 +120,8 @@ export class DeciderEksStack extends Stack {
     });
     const modelPrefix = `${props.clusterName}/${ctx("model_revision")}/`;
     const modelData = new NodejsBuild(this, "ModelData", {
-      assets: [{ path: FETCH_SCRIPTS, extractPath: "fetch" }],
-      nodejsVersion: 22,
+      ...fetchModelBuild(modelId, ctx("model_revision")),
       computeType: codebuild.ComputeType.LARGE,
-      buildEnvironment: { MODEL: modelId, MODEL_REVISION: ctx("model_revision") },
-      buildCommands: [
-        `npm install --no-save --no-audit --no-fund ${FETCH_DEPENDENCIES.join(" ")}`,
-        'npx tsx fetch-model.ts "$MODEL" "$MODEL_REVISION" model',
-      ],
-      outputSourceDirectory: "model",
       destinationBucket: bucket,
       destinationKeyPrefix: modelPrefix,
     });
