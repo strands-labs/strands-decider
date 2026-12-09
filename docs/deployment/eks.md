@@ -22,7 +22,13 @@ git clone https://github.com/strands-labs/strands-decider
 cd strands-decider/deploy/eks
 npm install
 npx cdk bootstrap aws://<account>/<region>
-npx cdk deploy -c admin_principal=<ARN of the IAM role or user you run kubectl as>
+```
+
+Set `admin_principal` in `cdk.json` to the ARN of the IAM role or user you run `kubectl` as, so
+that every later deploy keeps it: a deploy without it removes that access. Then:
+
+```bash
+npx cdk deploy
 ```
 
 This takes about 20 minutes, most of it creating the cluster. It finishes when the first pod is
@@ -60,7 +66,7 @@ Set in `cdk.json`, or pass `-c key=value` to `cdk deploy`:
 | `instance_types` | `m9g.4xlarge` | Graviton types, each with at least 32 GiB of memory. `m8g.4xlarge` is more widely available. |
 | `threads` | `16` | Torch threads per pod. |
 | `min_replicas` / `max_replicas` | `1` / `4` | The autoscaler's bounds. |
-| `admin_principal` | empty | The IAM ARN that gets `kubectl` access. |
+| `admin_principal` | empty | The IAM role or user ARN that gets `kubectl` access. Keep it in `cdk.json`. |
 | `internal_nlb` | `false` | `true` adds an internal Network Load Balancer. |
 | `serve_args` | `--max-batch 4` | More `serve` options. At the default `--max-batch` 32, the warm-up takes about 2 minutes on CPU instead of 5 s. |
 
@@ -74,6 +80,8 @@ has capacity for) and a deployment that reuse the stack's service account and mo
 ```bash
 export MODEL_S3_URI=$(kubectl -n strands-decider get deploy strands-decider \
   -o jsonpath='{.spec.template.spec.initContainers[0].env[?(@.name=="MODEL_S3_URI")].value}')
+export STACK_REGION=$(kubectl -n strands-decider get deploy strands-decider \
+  -o jsonpath='{.spec.template.spec.initContainers[0].env[?(@.name=="AWS_REGION")].value}')
 ```
 
 ```yaml
@@ -123,6 +131,7 @@ spec:
           command: ["sh", "-c", "aws s3 cp --recursive --only-show-errors \"$MODEL_S3_URI\" /opt/ml/model"]
           env:
             - {name: MODEL_S3_URI, value: "${MODEL_S3_URI}"}
+            - {name: AWS_REGION, value: "${STACK_REGION}"}
           volumeMounts: [{name: model, mountPath: /opt/ml/model}]
       containers:
         - name: decider
@@ -146,12 +155,18 @@ spec:
   ports: [{name: http, port: 8080, targetPort: http}]
 ```
 
-Save it as `gpu.yaml`, then `envsubst '${MODEL_S3_URI}' < gpu.yaml | kubectl apply -f -`
-(`envsubst` comes with gettext; on macOS, `brew install gettext`). Once a GPU node is up, the pod
-is ready in about 5 minutes (the image pull and an 80 s warm-up); then a request with two
-questions takes about 160 ms. The DLC runs as root. Auto Mode installs the NVIDIA driver and device
-plugin itself. The `-v1` tag points at the latest compatible DLC release, rebuilt with security
-patches; pin a full version such as `serve-sagemaker-cuda-v1.1.0` to choose one image.
+Save it as `gpu.yaml`, then apply it (`envsubst` comes with gettext; on macOS,
+`brew install gettext`):
+
+```bash
+envsubst '${MODEL_S3_URI} ${STACK_REGION}' < gpu.yaml | kubectl apply -f -
+```
+
+Once a GPU node is up, the pod is ready in about 5 minutes (the image pull and an 80 s warm-up);
+then a request with two questions takes about 160 ms. The DLC runs as root. Auto Mode installs the
+NVIDIA driver and device plugin itself. The `-v1` tag points at the latest compatible DLC release,
+rebuilt with security patches; pin a full version such as `serve-sagemaker-cuda-v1.1.0` to choose
+one image.
 
 If the pod stays `Pending` and `kubectl -n strands-decider get events` shows
 `InsufficientCapacityError`, the cluster's Availability Zones have no free GPU instance of those

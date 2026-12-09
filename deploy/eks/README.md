@@ -3,7 +3,7 @@
 This guide hosts a strands decider model on an Amazon EKS Auto Mode cluster in your AWS account,
 on Graviton (arm64) CPU nodes. One AWS CDK stack creates the cluster, copies the model to S3,
 builds the image and runs `strands-decider serve`
-([docs/inference.md, Serve](../../docs/inference.md#serve)), with an autoscaler that adds pods
+([designs/inference.md, Serve](../../designs/inference.md#serve)), with an autoscaler that adds pods
 and nodes under load.
 
 To follow it you need:
