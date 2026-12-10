@@ -13,7 +13,7 @@ projection over the core's half, scale each row by its routing weight, and add t
 core's own bf16 partial sums in HBM (DMA read-modify-write). After a barrier the two cores add
 the partials into the bf16 result, each for every other 128-row tile. Both cores run the same
 trip counts (with the cores on different experts, dynamic loops of 8 or more iterations hung
-the core).
+the core). Each expert's first chunk runs outside the dynamic loop.
 
 Imports of torch-neuronx, nki and nkilib happen on first use, so this module imports anywhere.
 """
@@ -36,7 +36,7 @@ except ImportError:
     _lnc_core_barrier = None
 
 
-def _build_kernel() -> Any:
+def _build_kernel(static_chunks: int = 1) -> Any:
     import nki
     import nki.isa as nisa
     import nki.language as nl
@@ -99,15 +99,20 @@ def _build_kernel() -> Any:
 
             def chunk(j: Any, e: int = e, wg: Any = wg, wdn: Any = wdn) -> None:
                 tok = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
-                nisa.dma_copy(
-                    dst=tok,
-                    src=idx2.ap(
-                        pattern=[[1, P], [1, 1]],
-                        offset=e * NCH * P,
-                        scalar_offset=j,
-                        indirect_dim=0,
-                    ),
-                )
+                if isinstance(j, int):  # a static chunk
+                    nisa.dma_copy(
+                        dst=tok, src=idx2[e * NCH + j : e * NCH + j + 1, 0:P].reshape((P, 1))
+                    )
+                else:
+                    nisa.dma_copy(
+                        dst=tok,
+                        src=idx2.ap(
+                            pattern=[[1, P], [1, 1]],
+                            offset=e * NCH * P,
+                            scalar_offset=j,
+                            indirect_dim=0,
+                        ),
+                    )
                 xs = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf)
                 tok_x = nl.ndarray(
                     (P, 1), dtype=nl.int32, buffer=nl.sbuf
@@ -190,7 +195,14 @@ def _build_kernel() -> Any:
                 dst = out.ap([[D, P], [1, D]], offset=base * D, vector_offset=tok, indirect_dim=0)
                 nisa.dma_compute(dst=dst, srcs=[dst, y], reduce_op=nl.add)
 
-            nl.fori_loop(0, n_chunks, chunk)
+            # The first `static_chunks` chunks run outside the dynamic loop, so the scheduler can
+            # overlap them with the neighbouring experts' weight loads and chunks (one rank, 32
+            # local experts at 256-2,048 tokens: -19..-23 %; 2 chunks gain less). Past an expert's
+            # count a chunk holds padding slots only (weight 0, rows T..), which add nothing.
+            ns = min(static_chunks, NCH)
+            for j in range(ns):
+                chunk(j)
+            nl.fori_loop(ns, n_chunks, chunk)
         # Both cores' partial sums into the result: after a barrier, each core adds the two halves
         # for every other 128-row tile.
         res = nl.ndarray((T, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)
