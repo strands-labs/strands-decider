@@ -149,3 +149,31 @@ def test_kernel_matches_reference_on_a_neuroncore(t: int, case: str) -> None:
         assert float(got.abs().max()) == 0.0
     else:
         assert float((got - want).abs().max() / want.abs().max()) < 2e-2
+
+
+@pytest.mark.neuron
+def test_long_prompts_on_a_neuroncore(monkeypatch) -> None:
+    """Past ROWS_MAX rows find_nonzero_indices can't hold the prompt as one chunk and takes
+    FNZ_CHUNK-token chunks. Here ROWS_MAX = FNZ_CHUNK = 256 over 640 tokens: three chunks."""
+    from neuron_support import NEURON
+
+    if not NEURON:
+        pytest.skip("needs a Trainium instance (torch_neuronx and /dev/neuron*)")
+    from strands_decider.backends import neuron_moe_nki as m
+
+    m._kernels()
+    monkeypatch.setattr(m, "ROWS_MAX", 256)
+    monkeypatch.setattr(m, "FNZ_CHUNK", 256)
+    t, d, inter = 640, 256, 64
+    g = torch.Generator().manual_seed(5)
+    x = (torch.randn(t, d, generator=g) * 0.5).to(torch.bfloat16)
+    e_gu = (torch.randn(d, EL, 2 * inter, generator=g) * 0.05).to(torch.bfloat16)
+    e_down = (torch.randn(EL, inter, d, generator=g) * 0.05).to(torch.bfloat16)
+    comb = _comb(g, t)
+    want = m.routed_experts_reference(x.float(), comb, e_gu.float(), e_down.float())
+    dev = torch.device("neuron", 0)
+    f = torch.compile(m.routed_experts, backend="neuron", fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        got = f(x.to(dev), comb.to(dev), e_gu.to(dev), e_down.to(dev)).cpu().float()
+    assert got.shape == (t, d)
+    assert float((got - want).abs().max() / want.abs().max()) < 2e-2

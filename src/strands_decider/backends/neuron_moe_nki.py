@@ -24,6 +24,8 @@ from typing import Any
 
 P = 128
 PSUM_F = 512
+ROWS_MAX = 16384  # longest prompt find_nonzero_indices takes as one chunk (routed_experts)
+FNZ_CHUNK = 4096  # its chunk past that, at LNC=2
 _CACHE: dict[str, Any] = {}
 
 # NKI 0.8 (Neuron SDK 2.34) moved the LNC barrier to nki.lnc and deprecated nki.isa's. Resolved here,
@@ -230,7 +232,11 @@ def routed_experts(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
     fnz, experts = _kernels()
     t, d = x.shape
     el = comb.shape[1]
-    tp = -(-t // P) * P  # find_nonzero_indices and the chunk tables want whole 128-token tiles
+    # find_nonzero_indices holds a whole chunk of tokens in each SBUF partition (8 bytes per token):
+    # past ~24K tokens one chunk overflows it (NCC_INKI016), so past ROWS_MAX it takes chunks of
+    # FNZ_CHUNK tokens, the prompt padded to whole chunks (pad rows weigh 0).
+    chunk = FNZ_CHUNK if t > ROWS_MAX else -(-t // P) * P
+    tp = -(-t // chunk) * chunk  # whole 128-token tiles for the chunk tables
     dv = x.device
     if tp != t:
         x = torch.cat([x, torch.zeros(tp - t, d, dtype=x.dtype, device=dv)])
@@ -240,7 +246,7 @@ def routed_experts(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
         input_tensor=mask,
         col_start_id=torch.zeros(1, dtype=torch.int32, device=dv),
         n_cols=el,
-        chunk_size=tp,
+        chunk_size=chunk,
     )
     pad = (tp + torch.arange(tp, device=dv, dtype=torch.int32) % P)[None, :].expand(el, tp)
     idx = torch.where(idx < 0, pad, idx).reshape(el, tp // P, P)
