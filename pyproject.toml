@@ -26,6 +26,8 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "numpy>=1.24",
     "safetensors>=0.4",
+    # Caps the host's BLAS threads under --device neuron (backends/neuron.py, _limit_host_blas).
+    "threadpoolctl>=3.1",
     # Imported directly by hidden_engine.py and the torch-free core (strands_decider.core),
     # not only through transformers.
     "tokenizers>=0.22",

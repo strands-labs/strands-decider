@@ -206,6 +206,20 @@ def passes(questions: list[list[int]], max_tokens: int, max_rows: int) -> list[l
     return out
 
 
+def _limit_host_blas(n: int) -> None:
+    """Caps this process's BLAS thread pool at n (0: leave it). The host's only BLAS work is the
+    readout, [rows, hidden] x [hidden, 255]: one thread does it in well under a millisecond,
+    while the default pool (one thread per vCPU, up to 64) spins on every request, and several
+    copies on one instance then take each other's vCPUs."""
+    if n <= 0:
+        return
+    try:
+        from threadpoolctl import threadpool_limits
+    except ImportError:
+        return
+    threadpool_limits(limits=n, user_api="blas")
+
+
 class NeuronBackend:
     """A `strands_decider.decision.DecisionBackend` on Trainium2: Gemma 4's text decoder split
     over `tp` NeuronCores. `forward` may be called from several threads; calls take turns."""
@@ -256,6 +270,7 @@ class NeuronBackend:
         cfg = DecisionConfig.load(path)
         self._softcap, self._temperature = cfg.final_logit_softcapping, cfg.temperature
         self._w64 = round_to_bf16(load_readout(path)).astype(np.float64).T.copy()
+        _limit_host_blas(int((opts or {}).get("host_blas_threads", 1)))
         self.applies_readout = bool((opts or {}).get("applies_readout", True))
         ctx = mp.get_context("spawn")
         # One pipe per rank: a message is pickled once and written to every rank's pipe.
@@ -503,6 +518,8 @@ def load_backend(
         opts["mlp_kernel_min"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_THREADS"):
         opts["threads"] = int(v)
+    if v := os.environ.get("STRANDS_NEURON_HOST_BLAS_THREADS"):
+        opts["host_blas_threads"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_MOE_ROUTED"):
         opts["moe_routed_min"] = int(v)
     # STRANDS_NEURON_PORT (the old process-group port) is ignored: the ranks meet through a file.

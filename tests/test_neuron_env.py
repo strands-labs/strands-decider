@@ -127,3 +127,30 @@ def test_moe_routed_reaches_the_workers(monkeypatch, value, routed_min) -> None:
         monkeypatch.setenv("STRANDS_NEURON_MOE_ROUTED", value)
     backend = neuron.load_backend("unused", compile=False)
     assert backend.opts.get("moe_routed_min") == routed_min
+
+
+@pytest.mark.parametrize(("value", "want"), [(None, None), ("0", 0), ("4", 4)])
+def test_host_blas_threads_reach_the_backend(monkeypatch, value, want) -> None:
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
+    if value is None:
+        monkeypatch.delenv("STRANDS_NEURON_HOST_BLAS_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("STRANDS_NEURON_HOST_BLAS_THREADS", value)
+    backend = neuron.load_backend("unused", compile=False)
+    assert backend.opts.get("host_blas_threads") == want
+
+
+def test_host_blas_limit_caps_the_pool() -> None:
+    """_limit_host_blas(1) leaves numpy's BLAS with one thread (when threadpoolctl is present)."""
+    threadpoolctl = pytest.importorskip("threadpoolctl")
+    before = threadpoolctl.threadpool_info()
+    try:
+        neuron._limit_host_blas(1)
+        blas = [p for p in threadpoolctl.threadpool_info() if p["user_api"] == "blas"]
+        assert blas and all(p["num_threads"] == 1 for p in blas)
+    finally:
+        for p in before:
+            if p["user_api"] == "blas":
+                threadpoolctl.threadpool_limits(limits=p["num_threads"], user_api="blas")
