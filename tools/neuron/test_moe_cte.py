@@ -202,6 +202,11 @@ def custom(x, comb, wgu, wd):
     return (out[0] + out[1])[:T]
 
 
+from strands_decider.backends.neuron_moe_nki import _kernels  # noqa: E402
+
+_kernels()  # wrapped before torch.compile traces module() (neuron_moe_nki._kernels)
+
+
 def module(x, comb, e_gu, e_down):
     """strands_decider.backends.neuron_moe_nki.routed_experts on the model's weight layout."""
     from strands_decider.backends.neuron_moe_nki import routed_experts
