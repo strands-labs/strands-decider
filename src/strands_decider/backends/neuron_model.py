@@ -574,10 +574,14 @@ class Rank:
         self.world, self.rank, self.opts = world, rank, opts
         self.compiled = bool(opts.get("compile", True))
         self.q_chunk = int(opts.get("q_chunk", 4096))  # query rows per attention chunk
-        # Layers per compiled graph in the joint buckets (6: the 31B's 5 sliding + 1 full).
-        self.per_graph = int(opts.get("layers_per_graph", 6))
         config = transformers.AutoConfig.from_pretrained(path)
         text = config.get_text_config()
+        # Layers per compiled graph in the joint buckets: 6 (the 31B's 5 sliding + 1 full), and 3
+        # for a mixture of experts: two graphs (sliding x 3; sliding x 2 + full) reused 5 times
+        # each. On the 26B-A4B 6 is 7 % slower on 30-question requests (one trn2 device at LNC=2,
+        # 5 % at LNC=1) and 1 is 5 % slower on one-question ones.
+        moe = bool(getattr(text, "enable_moe_block", False))
+        self.per_graph = int(opts.get("layers_per_graph", 3 if moe else 6))
         self.text = text
         self.eps = float(text.rms_norm_eps)
         self.layer_types = list(text.layer_types)
