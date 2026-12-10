@@ -153,8 +153,9 @@ def test_kernel_matches_reference_on_a_neuroncore(t: int, case: str) -> None:
 
 @pytest.mark.neuron
 def test_long_prompts_on_a_neuroncore(monkeypatch) -> None:
-    """Past ROWS_MAX rows find_nonzero_indices can't hold the prompt as one chunk and takes
-    FNZ_CHUNK-token chunks. Here ROWS_MAX = FNZ_CHUNK = 256 over 640 tokens: three chunks."""
+    """Past ROWS_MAX rows find_nonzero_indices can't hold the prompt as one chunk: at LNC=2 it
+    takes FNZ_CHUNK-token chunks, at LNC=1 the kernel runs on slices. Here ROWS_MAX = FNZ_CHUNK =
+    256 over 640 tokens: three chunks (LNC=2) or three slices (LNC=1)."""
     from neuron_support import NEURON
 
     if not NEURON:

@@ -123,6 +123,12 @@ def _identity(x: Any) -> Any:
     return x
 
 
+def _lnc() -> int:
+    from .neuron_moe_nki import lnc
+
+    return lnc()
+
+
 _NKI_ATTN: list[Any] = []
 _NKI_MLP: list[Any] = []
 
@@ -139,7 +145,7 @@ def _nki_mlp() -> Any:
 
 def _nki_attention() -> Any:
     """nkilib's attention_cte wrapped for torch (as torch-neuronx's own SDPA decomposition
-    wraps it), launched over the 2 physical cores of an LNC=2 NeuronCore."""
+    wraps it), launched over the physical cores of the logical NeuronCore (2 at LNC=2)."""
     if not _NKI_ATTN:
         from nkilib.core.attention.attention_cte import attention_cte
         from torch_neuronx.nki_hop import wrap_nki
@@ -253,7 +259,7 @@ def decoder_layer(
         n_q = kvl * g
         bmin = torch.zeros(n_q, sb, 1, dtype=torch.float32, device=h.device)
         bmax = state_valid.to(torch.float32).sum().reshape(1, 1, 1).expand(n_q, sb, 1).contiguous()
-        o = _nki_attention()[(2,)](
+        o = _nki_attention()[(_lnc(),)](
             q[:, :, :sb].reshape(n_q, sb, hd).contiguous(),
             ks.contiguous(),
             vs.contiguous(),
@@ -343,7 +349,7 @@ def _mlp_half(
     if mlp_kernel:
         from nkilib.core.utils.common_types import ActFnType, NormType
 
-        out = _nki_mlp()[(2,)](
+        out = _nki_mlp()[(_lnc(),)](
             xg[None],
             w_gu[0],
             w_gu[1],

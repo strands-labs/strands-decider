@@ -4,8 +4,8 @@ token, a partial last chunk, every token on one expert, and random top-k routing
 
 Needs only the `nki` package (no torch, no NeuronCore):
 
-  NEURON_LOGICAL_NC_CONFIG=2 python tools/neuron/sim_routed.py [case ...]
-  (SIM_STATIC_CHUNKS=0: every chunk in the dynamic loop)
+  NEURON_LOGICAL_NC_CONFIG=2 python tools/neuron/sim_routed.py [case ...]   (or =1: the LNC=1 kernel;
+  SIM_STATIC_CHUNKS=0: every chunk in the dynamic loop)
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ def load_kernel():
     spec = importlib.util.spec_from_file_location("neuron_moe_nki_sim", SRC)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod, mod._build_kernel(int(os.environ.get("SIM_STATIC_CHUNKS", "1")))  # noqa: SLF001
+    return mod, mod._build_kernel(mod.lnc(), int(os.environ.get("SIM_STATIC_CHUNKS", "1")))  # noqa: SLF001
 
 
 def gelu_tanh(x: np.ndarray) -> np.ndarray:
@@ -110,7 +110,7 @@ def run(case: str, t: int = 256, d: int = 256, inter: int = 64, el: int = 4) -> 
     comb = routing(case, t, el, rng)
     xs, idx, nch, aff = inputs(comb, x)
     t0 = time.time()
-    got = np.asarray(nki.simulate(kernel)(xs, idx, nch, aff, e_gu, e_down), dtype=np.float32)
+    got = np.asarray(nki.simulate(kernel)(xs, idx, nch, aff, e_gu, e_down), dtype=np.float32)[:t]
     want = reference(x, comb, e_gu, e_down)
     scale = max(float(np.abs(want).max()), 1e-6)
     err = float(np.abs(got - want).max()) / scale

@@ -13,7 +13,8 @@ projection over the core's half, scale each row by its routing weight, and add t
 core's own bf16 partial sums in HBM (DMA read-modify-write). After a barrier the two cores add
 the partials into the bf16 result, each for every other 128-row tile. Both cores run the same
 trip counts (with the cores on different experts, dynamic loops of 8 or more iterations hung
-the core). Each expert's first chunk runs outside the dynamic loop.
+the core). Each expert's first chunk runs outside the dynamic loop. At LNC=1 (`lnc()`) the one
+core takes the whole intermediate dimension and its sums are the result.
 
 Imports of torch-neuronx, nki and nkilib happen on first use, so this module imports anywhere.
 """
@@ -36,7 +37,15 @@ except ImportError:
     _lnc_core_barrier = None
 
 
-def _build_kernel(static_chunks: int = 1) -> Any:
+def lnc() -> int:
+    """Physical cores per logical NeuronCore: NEURON_LOGICAL_NC_CONFIG, which torch-neuronx sets
+    on import when unset (2 on trn2)."""
+    import os
+
+    return int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+
+
+def _build_kernel(ncores: int = 2, static_chunks: int = 1) -> Any:
     import nki
     import nki.isa as nisa
     import nki.language as nl
@@ -52,14 +61,14 @@ def _build_kernel(static_chunks: int = 1) -> Any:
         (gate | up), wd [EL, I, D]: the model's layout. Returns [T, D] bf16."""
         _, EL, I2 = wgu.shape
         inter = I2 // 2
-        H = inter // 2
+        H = inter // ncores
         NCH = idx.shape[1]
         T = NCH * P
         TP, D = T + P, x.shape[1]
         KD = D // P
         KH = (H + P - 1) // P
-        core = nl.program_id(axis=0)
-        out = nl.ndarray((2 * TP, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+        core = nl.program_id(axis=0) if ncores > 1 else 0
+        out = nl.ndarray((ncores * TP, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)
         base = core * TP
 
         zero = nl.ndarray((P, D), dtype=nl.bfloat16, buffer=nl.sbuf)
@@ -203,6 +212,8 @@ def _build_kernel(static_chunks: int = 1) -> Any:
             for j in range(ns):
                 chunk(j)
             nl.fori_loop(ns, n_chunks, chunk)
+        if ncores == 1:  # LNC=1: the one core's sums are the result (rows T.. are padding)
+            return out
         # Both cores' partial sums into the result: after a barrier, each core adds the two halves
         # for every other 128-row tile.
         res = nl.ndarray((T, D), dtype=nl.bfloat16, buffer=nl.shared_hbm)
@@ -231,7 +242,7 @@ def _kernels() -> tuple[Any, Any]:
         from torch_neuronx.nki_hop import wrap_nki
 
         _CACHE["fnz"] = wrap_nki(nki.jit()(find_nonzero_indices))
-        _CACHE["experts"] = wrap_nki(_build_kernel())
+        _CACHE["experts"] = wrap_nki(_build_kernel(lnc()))
     return _CACHE["fnz"], _CACHE["experts"]
 
 
@@ -244,9 +255,21 @@ def routed_experts(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
     fnz, experts = _kernels()
     t, d = x.shape
     el = comb.shape[1]
+    n = lnc()
     # find_nonzero_indices holds a whole chunk of tokens in each SBUF partition (8 bytes per token):
-    # past ~24K tokens one chunk overflows it (NCC_INKI016), so past ROWS_MAX it takes chunks of
-    # FNZ_CHUNK tokens, the prompt padded to whole chunks (pad rows weigh 0).
+    # past ~24K tokens one chunk overflows it (NCC_INKI016).
+    if t > ROWS_MAX and n == 1:
+        # Its multi-chunk path needs LNC=2, so at LNC=1 long prompts run in equal slices of at
+        # most ROWS_MAX rows (rows are independent; each slice reloads the experts' weights).
+        k = -(-t // ROWS_MAX)
+        step = -(-t // (k * P)) * P
+        return torch.cat(
+            [
+                routed_experts(x[r : r + step], comb[r : r + step], e_gu, e_down)
+                for r in range(0, t, step)
+            ]
+        )
+    # At LNC=2, chunks of FNZ_CHUNK tokens, the prompt padded to whole chunks (pad rows weigh 0).
     chunk = FNZ_CHUNK if t > ROWS_MAX else -(-t // P) * P
     tp = -(-t // chunk) * chunk  # whole 128-token tiles for the chunk tables
     dv = x.device
@@ -254,7 +277,7 @@ def routed_experts(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
         x = torch.cat([x, torch.zeros(tp - t, d, dtype=x.dtype, device=dv)])
         comb = torch.cat([comb, torch.zeros(tp - t, el, dtype=comb.dtype, device=dv)])
     mask = (comb != 0).to(torch.float32)
-    idx, counts = fnz[2](
+    idx, counts = fnz[n](
         input_tensor=mask,
         col_start_id=torch.zeros(1, dtype=torch.int32, device=dv),
         n_cols=el,
@@ -264,7 +287,7 @@ def routed_experts(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
     idx = torch.where(idx < 0, pad, idx).reshape(el, tp // P, P)
     nch = torch.ceil(counts.to(torch.float32) / P).to(torch.int32).reshape(1, el)
     aff = torch.cat([comb.to(torch.float32), torch.zeros(P, el, device=dv)]).reshape(-1, 1)
-    return experts[(2,)](x.to(torch.bfloat16), idx, nch, aff, e_gu, e_down)[:t]
+    return experts[(n,)](x.to(torch.bfloat16), idx, nch, aff, e_gu, e_down)[:t]
 
 
 def routed_experts_reference(x: Any, comb: Any, e_gu: Any, e_down: Any) -> Any:
