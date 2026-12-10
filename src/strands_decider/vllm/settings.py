@@ -8,9 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from vllm.engine.arg_utils import AsyncEngineArgs
+
 from strands_decider import core
 from strands_decider.modeling import checkpoint_dir
-from vllm.engine.arg_utils import AsyncEngineArgs
 
 from . import BASE_ARCHITECTURE, PLUGIN_ARCHITECTURE
 

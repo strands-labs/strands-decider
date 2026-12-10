@@ -8,10 +8,11 @@ import uuid
 from typing import Any
 
 from pydantic import ValidationError
-from strands_decider import core
-from strands_decider.refusals import RequestRefused
 from vllm import SamplingParams
 from vllm.sampling_params import RequestOutputKind
+
+from strands_decider import core
+from strands_decider.refusals import RequestRefused
 
 from . import PREFIX_END_KEY
 from .settings import Settings
@@ -31,7 +32,7 @@ class Decider:
         try:
             async with asyncio.TaskGroup() as group:
                 rest = [group.create_task(self._ask(question)) for question in questions[1:]]
-        except ExceptionGroup as failed:
+        except ExceptionGroup as failed:  # noqa: F821 -- 3.11+ builtin; ruff target is py310
             raise failed.exceptions[0] from None
         results = [first, *(task.result() for task in rest)]
         answers = core.read([row for row, _ in results], self.settings.config, rendered)

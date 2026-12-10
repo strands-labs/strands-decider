@@ -1,11 +1,15 @@
-"""Text-only Strands Decider V2 support for stock vLLM 0.34."""
+"""Text-only Strands Decider V2 support for stock vLLM 0.34.
+
+This subpackage is gated by the `vllm` extra (`pip install strands-decider[vllm]`): it is
+never imported from the base package, so a library consumer that does not install the extra
+never pays vLLM's import cost nor the engine monkey-patches that `register()` installs.
+"""
 
 from __future__ import annotations
 
 import logging
 import re
 
-__version__ = "0.1.0"
 BASE_ARCHITECTURE = "Gemma4ForConditionalGeneration"
 PLUGIN_ARCHITECTURE = "StrandsDeciderForConditionalGeneration"
 PREFIX_END_KEY = "prefix_end"
@@ -13,13 +17,16 @@ logger = logging.getLogger("vllm.strands_decider")
 
 
 def register() -> None:
-    """Register the model, attention backend, and request checks in vLLM processes."""
+    """Register the model, attention backend, and request checks in vLLM processes.
+
+    Discovered by vLLM through the ``vllm.general_plugins`` entry point declared in the main
+    ``strands-decider`` distribution.
+    """
     import vllm
 
     if not re.fullmatch(r"0\.34\.\d+(\+\w+)?", vllm.__version__):
         logger.warning(
-            "strands-decider-vllm %s needs vLLM 0.34.x, not %s; registering nothing",
-            __version__,
+            "strands-decider vllm plugin needs vLLM 0.34.x, not %s; registering nothing",
             vllm.__version__,
         )
         return
@@ -34,11 +41,11 @@ def register() -> None:
         return
     ModelRegistry.register_model(
         PLUGIN_ARCHITECTURE,
-        f"strands_decider_vllm.model:{PLUGIN_ARCHITECTURE}",
+        f"strands_decider.vllm.model:{PLUGIN_ARCHITECTURE}",
     )
     MODELS_CONFIG_MAP[PLUGIN_ARCHITECTURE] = MODELS_CONFIG_MAP[BASE_ARCHITECTURE]
     register_backend(
         AttentionBackendEnum.FLASH_ATTN,
-        "strands_decider_vllm.attention.FlashBackend",
+        "strands_decider.vllm.attention.FlashBackend",
     )
     engine.install()

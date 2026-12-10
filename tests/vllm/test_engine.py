@@ -15,7 +15,7 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.engine import EngineCoreRequest, PrefixHashConfig
 from vllm.v1.engine.core import EngineCore
 
-from strands_decider_vllm import PLUGIN_ARCHITECTURE, register
+from strands_decider.vllm import PLUGIN_ARCHITECTURE, register
 
 BLOCK = 16
 PROMPT = list(range(100, 140))

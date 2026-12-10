@@ -1,0 +1,131 @@
+# vLLM Inference Flow
+
+How a request moves through the vLLM-backed server (`src/strands_decider/vllm/`, gated by the `[vllm]` extra). Text-only; images are refused on this path.
+
+## Overview
+
+```mermaid
+flowchart LR
+    client[Client]
+
+    subgraph server[strands-decider-vllm server]
+        direction LR
+
+        subgraph core[Core]
+            direction TB
+            req([Request])
+            render[core.render<br/>→ state_ids + question_ids]
+            read[core.read<br/>codes → answers + confidence]
+            req -->|text| render
+        end
+
+        subgraph decider[Decider]
+            direction TB
+            q0[Ask question 0<br/>priming state blocks]
+            qn[Ask questions 1..N<br/>concurrently]
+            q0 -->|state cached| qn
+        end
+
+        subgraph vllm[vLLM 0.34 AsyncLLM]
+            direction TB
+
+            subgraph engine[EngineCore patch]
+                direction TB
+                validate[Validate request<br/>max_tokens=1, codes only,<br/>S = prefix_end]
+                keys[Block-hash extra keys<br/>sha256 state, sha256 question]
+                validate --> keys
+            end
+
+            sched[Continuous scheduler<br/>+ paged KV cache<br/>+ prefix caching]
+
+            subgraph model[StrandsDecider model]
+                direction TB
+                dec[[Gemma 4 decoder<br/>sliding windows off]]
+                attn[PrefixBidirModelState<br/>split rows → bidir + causal<br/>FlashAttention × 2 per layer]
+                head[Readout head<br/>readout.safetensors<br/>softcap · temperature<br/>mask to code ids]
+                dec --> attn
+                attn -->|hidden state| head
+            end
+
+            keys --> sched --> dec
+        end
+
+        render -->|RenderedRequest| decider
+        decider -->|SamplingParams<br/>per question| validate
+        head -->|logprobs on codes| decider
+        decider -->|probabilities + cached tokens| read
+    end
+
+    client -->|POST /v1/systemone| req
+    read -->|response + latency_ms + usage| client
+```
+
+## 1. Routing
+
+A request arrives at `POST /v1/systemone` (or `/invocations`). `server.py` reads the body under a 1 MiB cap and a 30 s timeout, then hands the bytes to `Decider.prepare`. Loopback is the default bind; a wider bind prints a warning because the server has no authentication of its own.
+
+## 2. Text rendering (core)
+
+`Decider._render` validates the JSON into a `core.Request` and calls `core.render` with the tokenizer and `max_length` the server loaded at startup. Output is a `RenderedRequest` holding one `RenderedQuestion` per question. Each question carries:
+
+- `ids`: the full prompt token ids (state + question).
+- `state_len` (= S): the boundary where the state ends and the question begins.
+- `code_token_ids`: the answer codes valid for this question.
+
+Images are refused at two gates: `_render` raises `RequestRefused(core.NO_VISION)` if the request carries any, and `engine._check` refuses `mm_features` inside vLLM too.
+
+## 3. Hand-off to vLLM
+
+`Decider.answer` fires one vLLM request per question through `AsyncLLM.generate`. `SamplingParams` is pinned to the only shape the plugin accepts:
+
+- `max_tokens=1`, `detokenize=False`, `output_kind=FINAL_ONLY`.
+- Neutral sampler (`temperature=1.0`, `top_p=1.0`, no penalties).
+- `logprobs=len(code_token_ids)` and `allowed_token_ids=list(code_token_ids)` so vLLM returns processed logprobs over only the valid answer codes.
+- `extra_args={PREFIX_END_KEY: state_len}` to carry S through to the engine and the attention state.
+
+Question 0 is awaited to completion before questions 1..N fire together, so the state's paged blocks are already in the prefix cache when the concurrent batch starts.
+
+## 4. EngineCore validation and cache keys
+
+`engine.install()` monkey-patches `EngineCore.preprocess_add_request` so every strands-decider request runs through `_check` before vLLM sees it. `_check` refuses anything that could change a decision: non-integer or out-of-range S, non-neutral sampling, `logit_bias` / `bad_words` / `structured_outputs`, a `top_k` that could drop a code, missing allowed tokens with too few logprobs, and `mm_features`.
+
+The same patch computes two hashes per request — `sha256(prompt[:S])` for the state and `sha256(state_digest || prompt[S:])` for the question — and stores them on `sampling_params`. A second patch on `kv_cache_utils.generate_block_hash_extra_keys` injects `("decider_state", state_digest)` into every block up to S and `("decider_question", question_digest)` into every block past S. Paged blocks are therefore keyed by the actual state and question content, not just raw token ids, so cross-request prefix sharing is still safe.
+
+## 5. Scheduling and paged KV cache (vLLM)
+
+vLLM's continuous scheduler batches these requests across clients. Each question runs as a single step because chunked prefill is refused, and the paged KV cache + prefix caching handle state reuse automatically: the first question for a given state populates the blocks; every subsequent question (same request or another client) reuses them.
+
+`model._check_config` refuses every knob that could break this: chunked prefill, non-bf16 weights or KV cache, quantization, speculative decoding, KV connectors, pipeline or context parallelism, non-sha256 prefix hashing, FULL cudagraphs, and prompt embeds.
+
+## 6. Decoder forward pass with the prefix_bidir split
+
+`StrandsDeciderForConditionalGeneration` loads the base Gemma 4 E2B layout with sliding windows stripped (`_without_sliding_windows`), then declares `PrefixBidirModelState` as its model state class.
+
+For each step, `PrefixBidirModelState.prepare_attn` looks up each batch row's S, and `planning.plan_segments` splits the step's query rows into:
+
+- `bidir` segments: state queries `[c, S)` attending to keys `[0, S)`, and question queries `[max(c, S), L)` attending to keys `[0, L)`. Both run non-causally.
+- `causal` segments: any row without an S, or a row that only computes the final token (an exact cache-hit repeat whose mask is already causal).
+
+The split is attached to every FlashAttention metadata object in the step. `_FlashImpl.forward` then runs FlashAttention twice per layer over the same paged KV cache — once non-causal with the bidir segments, once causal with the causal segments — slicing `query`/`output` by row indices and stitching results back. FlashAttention writes keys and values before attention reads them, so two reads on one cache are correct. Non-FlashAttention backends (Triton on Ampere/Ada) are refused at state init.
+
+## 7. Readout (model, not core)
+
+Unlike the transformers backend, the readout lives inside the vLLM model class. `_Decider.compute_logits` replaces the base LM head:
+
+- Loads `readout.safetensors` as a separate bf16 linear.
+- Projects the final hidden state, applies `tanh(z / c) · c` softcap, then divides by the trained `temperature`.
+- Writes the result into a `-inf` vector of size `vocab_size` at the code positions.
+
+vLLM then applies `allowed_token_ids` and returns processed logprobs for only those codes.
+
+## 8. Decoding the answer (core)
+
+`Decider._ask` reads `output.outputs[0].logprobs[0]` and exponentiates the logprob of each `code_token_ids` entry into a probability vector. `Decider.answer` gathers all per-question vectors and calls `core.read`, which runs the usual answer decoding and confidence calibration.
+
+The response carries `answers`, `usage.input_tokens`, `usage.output_tokens`, `usage.cached_tokens` (summed from `num_cached_tokens` across all questions), and the server stamps `latency_ms` before returning.
+
+## What's not here
+
+- **Images.** Refused on this path; only the v2 server handles them.
+- **Multi-GPU, non-E2B layouts, non-bf16, Triton attention, speculative decoding.** All refused by `_check_config` or the FlashAttention guard.
+- **Batching inside one request.** The decider fires one vLLM request per question; batching happens across requests in the scheduler, not inside `Decider.answer`.

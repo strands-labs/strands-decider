@@ -60,6 +60,11 @@ cpu = []
 # `--quantization 4bit` or `8bit` on `--device cuda`: a model checkpoint's linear layers in 4 or
 # 8 bits (src/strands_decider/backends/transformers.py). 0.50 is the version tested.
 quantization = ["bitsandbytes>=0.50"]
+# `strands-decider serve-vllm`: the text-only V2 E2B server on vLLM 0.34, an H100-class GPU, and
+# FlashAttention. The `strands_decider.vllm` subpackage is never imported by the base package: a
+# library consumer that does not install this extra never loads vLLM nor the engine monkey-patches
+# `register()` installs. vLLM is Linux + CUDA only, which the env marker encodes.
+vllm = ["vllm>=0.34,<0.35; sys_platform == 'linux'"]
 benchmark = ["boto3>=1.34", "matplotlib>=3.8"]
 dev = [
     # The chat-template tests (tests/test_core_prompt.py) render Gemma 4's templates.
@@ -74,6 +79,11 @@ dev = [
 
 [project.scripts]
 strands-decider = "strands_decider.cli:main"
+
+# vLLM discovers the plugin at engine startup through this entry point. Users who do not install
+# the [vllm] extra never get vLLM, and the entry point is a no-op when vLLM is not importable.
+[project.entry-points."vllm.general_plugins"]
+strands_decider = "strands_decider.vllm:register"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -107,6 +117,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["SLF001"]  # tests legitimately assert on internal invariants
+"src/strands_decider/vllm/*" = ["SLF001"]  # the vLLM plugin reaches into vLLM internals by design
 "training/tests/*" = ["SLF001"]
 "evaluation/*" = ["SLF001"]  # the probes read model internals, as the tests do
 "training/data/policy.py" = ["SLF001"]  # attaches _cell/_rule to its own examples for balancing

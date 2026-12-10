@@ -9,7 +9,7 @@ import types
 
 import pytest
 
-from strands_decider_vllm import register
+from strands_decider.vllm import register
 
 
 def fake_vllm(monkeypatch, version):
