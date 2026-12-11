@@ -159,10 +159,12 @@ def validate_environment(
             )
         endpoint_name = sagemaker.get("endpoint_name")
         endpoints = sagemaker.get("endpoints")
+        inference_components = sagemaker.get("inference_components")
         if endpoint_name:
-            if len(models) != 1:
+            if len(models) != 1 and not isinstance(inference_components, dict):
                 raise ValueError(
-                    "sagemaker.endpoint_name is valid only for a single-model environment"
+                    "sagemaker.endpoint_name with multiple models requires "
+                    "sagemaker.inference_components"
                 )
             selected_endpoints = [str(endpoint_name)]
         elif isinstance(endpoints, dict):

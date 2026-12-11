@@ -68,6 +68,7 @@ def load_environment(value: str) -> Environment:
             raise ValueError(f"{path}: sagemaker.instance_type is required")
         endpoint_name = sagemaker.get("endpoint_name")
         endpoints = sagemaker.get("endpoints")
+        inference_components = sagemaker.get("inference_components")
         if endpoint_name is not None and (not isinstance(endpoint_name, str) or not endpoint_name):
             raise ValueError(f"{path}: sagemaker.endpoint_name must be a model endpoint name")
         if endpoints is not None and (
@@ -79,6 +80,17 @@ def load_environment(value: str) -> Environment:
         ):
             raise ValueError(
                 f"{path}: sagemaker.endpoints must map model identifiers to endpoint names"
+            )
+        if inference_components is not None and (
+            not isinstance(inference_components, dict)
+            or not all(
+                isinstance(model, str) and model and isinstance(name, str) and name
+                for model, name in inference_components.items()
+            )
+        ):
+            raise ValueError(
+                f"{path}: sagemaker.inference_components must map model identifiers to "
+                "inference component names"
             )
         if endpoint_name and endpoints:
             raise ValueError(
@@ -93,20 +105,8 @@ def load_environment(value: str) -> Environment:
                     f"{path}: sagemaker.endpoints is missing configured models: "
                     + ", ".join(missing)
                 )
-        elif len(configured_models) > 1:
+        elif len(configured_models) > 1 and not inference_components:
             raise ValueError(f"{path}: multiple SageMaker models require sagemaker.endpoints")
-        inference_components = sagemaker.get("inference_components")
-        if inference_components is not None and (
-            not isinstance(inference_components, dict)
-            or not all(
-                isinstance(model, str) and model and isinstance(name, str) and name
-                for model, name in inference_components.items()
-            )
-        ):
-            raise ValueError(
-                f"{path}: sagemaker.inference_components must map model identifiers to "
-                "inference component names"
-            )
         if inference_components:
             missing = [model for model in configured_models if model not in inference_components]
             if missing:
