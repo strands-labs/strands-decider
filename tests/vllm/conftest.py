@@ -23,6 +23,11 @@ from strands_decider.vllm.server import build_app
 from strands_decider.vllm.settings import settings
 
 
+@pytest.fixture(autouse=True)
+def _opt_in_vllm_plugin(monkeypatch):
+    monkeypatch.setenv("STRANDS_DECIDER_VLLM_PLUGIN", "1")
+
+
 def toy_tokenizer() -> Tokenizer:
     specials = {"<pad>": 0, "<eos>": 1, "<unk>": 3, **core.CONTROL_TOKEN_IDS}
     vocab = {**specials, **dict(zip(core.CODES, core.CODE_TOKEN_IDS, strict=True))}
