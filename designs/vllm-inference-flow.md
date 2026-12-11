@@ -30,7 +30,7 @@ flowchart LR
             q0 -->|state cached| qn
         end
 
-        subgraph vllm[vLLM 0.34 AsyncLLM · unmodified core]
+        subgraph vllm[vLLM core]
             direction TB
             sched[Continuous scheduler<br/>+ paged KV cache<br/>+ prefix caching]
             dec[[Gemma 4 decoder forward pass]]
