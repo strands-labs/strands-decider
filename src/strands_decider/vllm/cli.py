@@ -32,6 +32,9 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     args = parser().parse_args(argv)
+    # Opt into the vLLM plugin before `.server` (and vLLM) are imported; the var is
+    # inherited by every worker subprocess vLLM spawns.
+    os.environ["STRANDS_DECIDER_VLLM_PLUGIN"] = "1"
     for key, value in _LOOPBACK.items():
         os.environ.setdefault(key, value)
     from .server import serve

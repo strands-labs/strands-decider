@@ -8,11 +8,13 @@ never pays vLLM's import cost nor the engine monkey-patches that `register()` in
 from __future__ import annotations
 
 import logging
+import os
 import re
 
 BASE_ARCHITECTURE = "Gemma4ForConditionalGeneration"
 PLUGIN_ARCHITECTURE = "StrandsDeciderForConditionalGeneration"
 PREFIX_END_KEY = "prefix_end"
+OPT_IN_ENV = "STRANDS_DECIDER_VLLM_PLUGIN"
 logger = logging.getLogger("vllm.strands_decider")
 
 
@@ -20,8 +22,14 @@ def register() -> None:
     """Register the model, attention backend, and request checks in vLLM processes.
 
     Discovered by vLLM through the ``vllm.general_plugins`` entry point declared in the main
-    ``strands-decider`` distribution.
+    ``strands-decider`` distribution. No-op unless ``STRANDS_DECIDER_VLLM_PLUGIN=1`` is set:
+    the entry point ships on the base distribution, so a user with vLLM installed for an
+    unrelated workload would otherwise have its engine monkey-patched. The ``serve-vllm``
+    CLI sets the env var before importing vLLM; it propagates to every worker subprocess.
     """
+    if os.environ.get(OPT_IN_ENV) != "1":
+        return
+
     import vllm
 
     if not re.fullmatch(r"0\.34\.\d+(\+\w+)?", vllm.__version__):

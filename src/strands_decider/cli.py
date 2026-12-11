@@ -220,6 +220,9 @@ def serve_vllm_cmd(
     import argparse
     import os
 
+    # Set the plugin opt-in before vLLM is imported anywhere; the var inherits into every
+    # worker subprocess vLLM spawns so `register()` runs in the engine and workers both.
+    os.environ["STRANDS_DECIDER_VLLM_PLUGIN"] = "1"
     for key, value in {
         "VLLM_HOST_IP": "127.0.0.1",
         "GLOO_SOCKET_IFNAME": "lo",
@@ -228,11 +231,15 @@ def serve_vllm_cmd(
         os.environ.setdefault(key, value)
     try:
         from .vllm.server import serve
-    except ImportError as error:
-        raise typer.BadParameter(
-            "the vllm extra is not installed; install it with "
-            f"`pip install 'strands-decider[vllm]'` ({error})"
-        ) from error
+    except ModuleNotFoundError as error:
+        if error.name == "vllm" or (error.name or "").startswith("vllm."):
+            typer.echo(
+                "the vllm extra is not installed; install it with "
+                f"`pip install 'strands-decider[vllm]'` ({error})",
+                err=True,
+            )
+            raise typer.Exit(code=2) from error
+        raise
     serve(
         argparse.Namespace(
             model=model,

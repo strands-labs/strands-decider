@@ -60,6 +60,10 @@ flowchart LR
     read -->|response + latency_ms + usage| client
 ```
 
+## 0. Plugin opt-in
+
+The `vllm.general_plugins` entry point that points at `strands_decider.vllm:register` ships on the base distribution, so vLLM would otherwise auto-run `register()` for any process that has vLLM installed — even one that never touches strands-decider. `register()` is therefore gated on `STRANDS_DECIDER_VLLM_PLUGIN=1` and is a no-op otherwise. The `serve-vllm` Typer command and `python -m strands_decider.vllm` both set that var before importing vLLM; env vars inherit into vLLM's worker subprocesses, so the engine and every worker install the monkey-patches together. Callers using `strands_decider.vllm` as a library have to set the var themselves before importing `vllm`.
+
 ## 1. Routing
 
 A request arrives at `POST /v1/systemone` (or `/invocations`). `server.py` reads the body under a 1 MiB cap and a 30 s timeout, then hands the bytes to `Decider.prepare`. Loopback is the default bind; a wider bind prints a warning because the server has no authentication of its own.
