@@ -1,4 +1,10 @@
-"""Gemma 4 with the V2 readout and prefix-bidirectional attention."""
+"""Gemma 4 with the V2 readout and prefix-bidirectional attention.
+
+Supports any strands-decider v2 checkpoint whose base is ``Gemma4ForConditionalGeneration``
+(E2B, E4B, 26B-A4B, 31B) or ``Gemma4UnifiedForConditionalGeneration`` (12B).
+``hidden_size``, ``vocab_size``, and layer count all come from the checkpoint's own
+``hf_text_config`` rather than being hard-coded to E2B.
+"""
 
 from __future__ import annotations
 
@@ -16,6 +22,10 @@ from vllm.model_executor.models.gemma4_mm import (
     Gemma4ForConditionalGeneration,
     Gemma4MultiModalProcessor,
     Gemma4ProcessingInfo,
+)
+from vllm.model_executor.models.gemma4_unified import (
+    Gemma4UnifiedForConditionalGeneration,
+    Gemma4UnifiedProcessingInfo,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
@@ -79,20 +89,33 @@ def _check_config(config: VllmConfig) -> None:
         )
 
 
+_SLIDING_WINDOW_MODULES = ("gemma4", "gemma4_unified")
+
+
 @contextmanager
 def _without_sliding_windows() -> Iterator[None]:
-    import vllm.model_executor.models.gemma4 as gemma4
+    import importlib
 
-    attention = gemma4.Attention
+    patched: list[tuple[object, object]] = []
+    for name in _SLIDING_WINDOW_MODULES:
+        try:
+            module = importlib.import_module(f"vllm.model_executor.models.{name}")
+        except ImportError:
+            continue
+        attention = getattr(module, "Attention", None)
+        if attention is None:
+            continue
 
-    def full_attention(*args, **kwargs):
-        return attention(*args, **{**kwargs, "per_layer_sliding_window": None})
+        def full_attention(*args, _attention=attention, **kwargs):
+            return _attention(*args, **{**kwargs, "per_layer_sliding_window": None})
 
-    gemma4.Attention = full_attention
+        module.Attention = full_attention
+        patched.append((module, attention))
     try:
         yield
     finally:
-        gemma4.Attention = attention
+        for module, attention in patched:
+            module.Attention = attention
 
 
 class _Decider:
@@ -169,8 +192,31 @@ _register = MULTIMODAL_REGISTRY.register_processor(
     dummy_inputs=Gemma4DummyInputsBuilder,
 )
 
+# The 12B's unified layout has its own ProcessingInfo in vLLM 0.34; reusing Gemma4ProcessingInfo
+# wires the wrong `hf_text_config` into the multimodal preprocessor and keeps the model from
+# serving.
+_register_unified = MULTIMODAL_REGISTRY.register_processor(
+    Gemma4MultiModalProcessor,
+    info=Gemma4UnifiedProcessingInfo,
+    dummy_inputs=Gemma4DummyInputsBuilder,
+)
+
 
 @_register
 class StrandsDeciderForConditionalGeneration(_Decider, Gemma4ForConditionalGeneration):
-    """The E2B layout with the V2 readout and prefix-bidirectional attention. Images are accepted
-    when the checkpoint's decision_config lists them as an input and `--max-images` is positive."""
+    """Any Gemma4ForConditionalGeneration layout (E2B / E4B / 26B-A4B / 31B).
+
+    Images are accepted when the checkpoint's decision_config lists them as an input and
+    ``--max-images`` is positive.
+    """
+
+
+@_register_unified
+class StrandsDeciderForUnifiedConditionalGeneration(
+    _Decider, Gemma4UnifiedForConditionalGeneration
+):
+    """The unified Gemma 4 layout used by the 12B checkpoint.
+
+    Images are accepted when the checkpoint's decision_config lists them as an input and
+    ``--max-images`` is positive.
+    """

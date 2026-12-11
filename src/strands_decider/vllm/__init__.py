@@ -12,7 +12,13 @@ import os
 import re
 
 BASE_ARCHITECTURE = "Gemma4ForConditionalGeneration"
+BASE_ARCHITECTURE_UNIFIED = "Gemma4UnifiedForConditionalGeneration"
 PLUGIN_ARCHITECTURE = "StrandsDeciderForConditionalGeneration"
+PLUGIN_ARCHITECTURE_UNIFIED = "StrandsDeciderForUnifiedConditionalGeneration"
+PLUGIN_ARCHITECTURES = {
+    BASE_ARCHITECTURE: PLUGIN_ARCHITECTURE,
+    BASE_ARCHITECTURE_UNIFIED: PLUGIN_ARCHITECTURE_UNIFIED,
+}
 PREFIX_END_KEY = "prefix_end"
 OPT_IN_ENV = "STRANDS_DECIDER_VLLM_PLUGIN"
 logger = logging.getLogger("vllm.strands_decider")
@@ -47,11 +53,14 @@ def register() -> None:
 
     if PLUGIN_ARCHITECTURE in ModelRegistry.get_supported_archs():
         return
-    ModelRegistry.register_model(
-        PLUGIN_ARCHITECTURE,
-        f"strands_decider.vllm.model:{PLUGIN_ARCHITECTURE}",
-    )
-    MODELS_CONFIG_MAP[PLUGIN_ARCHITECTURE] = MODELS_CONFIG_MAP[BASE_ARCHITECTURE]
+    for base, plugin in PLUGIN_ARCHITECTURES.items():
+        if base not in MODELS_CONFIG_MAP:
+            continue
+        ModelRegistry.register_model(
+            plugin,
+            f"strands_decider.vllm.model:{plugin}",
+        )
+        MODELS_CONFIG_MAP[plugin] = MODELS_CONFIG_MAP[base]
     register_backend(
         AttentionBackendEnum.FLASH_ATTN,
         "strands_decider.vllm.attention.FlashBackend",
