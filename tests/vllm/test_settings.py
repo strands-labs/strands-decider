@@ -8,17 +8,29 @@ from pathlib import Path
 
 import pytest
 
-from strands_decider.vllm import PLUGIN_ARCHITECTURE, cli
+from strands_decider.vllm import PLUGIN_ARCHITECTURE, PLUGIN_ARCHITECTURE_UNIFIED, cli
 from strands_decider.vllm.cli import parser
 from strands_decider.vllm.settings import settings
 
 
-def test_engine_arguments_are_minimal_and_text_only(checkpoint):
+@pytest.mark.parametrize(
+    ("base_architecture", "plugin_architecture"),
+    [
+        ("Gemma4ForConditionalGeneration", PLUGIN_ARCHITECTURE),
+        ("Gemma4UnifiedForConditionalGeneration", PLUGIN_ARCHITECTURE_UNIFIED),
+    ],
+)
+def test_engine_arguments_are_minimal_and_text_only(
+    checkpoint, base_architecture, plugin_architecture
+):
+    path = Path(checkpoint)
+    content = json.loads((path / "config.json").read_text())
+    (path / "config.json").write_text(json.dumps({**content, "architectures": [base_architecture]}))
     config = settings(parser().parse_args(["serve", checkpoint]))
     engine = config.engine_args
     assert engine.model == checkpoint
     assert engine.hf_overrides == {
-        "architectures": [PLUGIN_ARCHITECTURE],
+        "architectures": [plugin_architecture],
         "text_config": {"use_bidirectional_attention": None},
     }
     assert engine.limit_mm_per_prompt == {"image": 0, "video": 0, "audio": 0}
@@ -57,7 +69,7 @@ def test_too_small_batch_budget_is_refused(checkpoint):
     ("file", "change", "problem"),
     [
         ("decision_config.json", {"attention_mode": "causal"}, "attention_mode"),
-        ("config.json", {"architectures": ["LlamaForCausalLM"]}, "first release serves"),
+        ("config.json", {"architectures": ["LlamaForCausalLM"]}, "this release serves"),
     ],
 )
 def test_bad_checkpoint_stops_before_engine_start(checkpoint, file, change, problem):
