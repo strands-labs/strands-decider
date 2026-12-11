@@ -10,7 +10,9 @@ from vllm.exceptions import VLLMValidationError
 
 from strands_decider import core
 
-from . import PLUGIN_ARCHITECTURE, PREFIX_END_KEY
+from . import PLUGIN_ARCHITECTURES, PREFIX_END_KEY
+
+_PLUGIN_ARCHITECTURE_SET = frozenset(PLUGIN_ARCHITECTURES.values())
 
 _NEUTRAL = {
     "temperature": 1.0,
@@ -31,7 +33,7 @@ def install() -> None:
     extra_keys = kv_cache_utils.generate_block_hash_extra_keys
 
     def preprocess_add_request(self, request):
-        if PLUGIN_ARCHITECTURE in self.vllm_config.model_config.architectures:
+        if _PLUGIN_ARCHITECTURE_SET.intersection(self.vllm_config.model_config.architectures):
             boundary = _check(request)
             setattr(request.sampling_params, _KEYS, _cache_keys(request, boundary))
             request.block_hashes = None
