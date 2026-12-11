@@ -117,8 +117,56 @@ not use this v1 row batcher. Passing `--batching`, `--batch-tune`, or a nonzero
 `--batch-wait-ms` for a v2 checkpoint fails before the listener starts instead
 of silently ignoring the setting.
 
+## vLLM serving path
+
+On Linux + NVIDIA, the `[vllm]` extra installs a second entry point,
+`strands-decider serve-vllm`, that runs the same checkpoint on stock
+vLLM 0.34 instead of the default `DecisionEngine` / transformers backend.
+The HTTP API is identical — same `POST /v1/systemone`, same response
+shape — so clients do not change.
+
+```bash
+pip install "strands-decider[vllm]"
+strands-decider serve-vllm StrandsAgents/strands-decider-E2B-gemma4-v2-2611 --port 8000
+```
+
+What this path gives you over the default server:
+
+- Paged KV cache with cross-request prefix caching keyed on the state
+  digest, so the shared prefix is reused across unrelated requests, not
+  just across questions inside one request.
+- vLLM's continuous scheduler, so throughput under concurrent load is
+  bounded by the scheduler rather than a single worker.
+- Same answer and confidence as the transformers backend — the readout
+  head and prefix-bidirectional attention mask are installed in vLLM by
+  a plugin (gated by `STRANDS_DECIDER_VLLM_PLUGIN=1`, which the CLI sets
+  for you).
+
+Limits of the current release:
+
+- **Text only.** Image requests are refused. The transformers path is
+  the one that accepts images. (Follow-up: #203.)
+- **Single GPU today.** The CLI pins tensor-parallel and data-parallel
+  to 1; multi-GPU is a follow-up (#202). This caps model size to what
+  fits on one GPU with KV cache headroom.
+- **Model coverage.** Any strands-decider v2 checkpoint whose base is
+  `Gemma4ForConditionalGeneration` works — E2B, E4B, 26B-A4B, and 31B.
+  The 12B v2 checkpoint uses a different vLLM class
+  (`Gemma4UnifiedForConditionalGeneration`) and is refused at startup;
+  use `strands-decider serve` for 12B until #201 lands.
+- **31B on one 80 GB GPU.** Weights (~63 GB) leave only a few GB for KV
+  cache at the checkpoint's full 32 k context. Serve 31B on one H100
+  with `--max-length 8192` (or smaller) for now.
+
+See [designs/vllm-inference-flow](../designs/vllm-inference-flow.md) for
+how a request moves through the plugin, how the EngineCore patch makes
+prefix-bidirectional attention safe for prefix caching, and what
+`_check_config` refuses.
+
 ## Deeper reading
 
 - [designs/inference](../designs/inference.md) — full operator reference,
   calibration notes, and Mac/MLX kernel details.
+- [designs/vllm-inference-flow](../designs/vllm-inference-flow.md) —
+  vLLM path: plugin opt-in, request shaping, EngineCore patch, readout.
 - [Deployment](deployment/local.md) — local, SageMaker, Lambda, and other hosting targets.
