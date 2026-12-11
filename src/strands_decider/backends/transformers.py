@@ -43,6 +43,7 @@ def load_backend(
     *,
     device: str = "cpu",
     dtype: str | None = None,
+    quantization: str | None = None,
     reuse_state: bool = True,
     max_batch: int = 32,
     max_batch_tokens: int | None = None,
@@ -51,6 +52,9 @@ def load_backend(
     """The model checkpoint in directory `path` on `device`, in `dtype` (the device's own by
     default). The vision encoder is built only with the image processor (`load_image_processor`),
     and the audio tower never: the core refuses audio, and it has no SDPA path.
+    `quantization` ("4bit" or "8bit", CUDA only) loads the linear layers, the text decoder's and
+    the image encoder's, with bitsandbytes: about a third or a half of the bfloat16 memory, for a
+    small change of the probabilities.
 
     `device_map` (CUDA only, such as "auto") splits the model across the visible GPUs, for a
     model larger than one: transformers places each layer, and the model is not moved after.
@@ -79,14 +83,20 @@ def load_backend(
         config.vision_config = None
     torch_dtype = getattr(torch, dtype) if dtype else _DEVICE_DTYPES[torch.device(device).type]
     model = _from_pretrained(
-        _ARCHITECTURES[config.model_type], path, config, torch_dtype, device_map
+        _ARCHITECTURES[config.model_type],
+        path,
+        config,
+        torch_dtype,
+        device,
+        quantization,
+        device_map,
     )
     if device_map is not None:
         _check_on_gpus(path, model)
     use_prefix_bidir(model)
-    # Split: the layers stay where the map put them; moving the model would gather them on one GPU.
+    # Split or quantized: the loader placed the model, and a later move can gather or reject it.
     return TransformersBackend(
-        (model if device_map is not None else model.to(device)).eval(),
+        (model if quantization or device_map is not None else model.to(device)).eval(),
         image_processor=processor,
         reuse_state=reuse_state,
         max_batch=max_batch,
@@ -117,11 +127,33 @@ def _image_processor(path: str, model_type: str) -> Any:
     return transformers.Gemma4ImageProcessorPil.from_pretrained(path)
 
 
+# Kept in the model's own dtype under `quantization`: the LM head, which shares its weight with
+# the embeddings and is not used by the readout. transformers matches a name from the start of a
+# module's full name, so "vision_tower" would not keep "model.vision_tower".
+_UNQUANTIZED = ["lm_head"]
+
+
+def _quantization_config(quantization: str, dtype: torch.dtype) -> Any:
+    if quantization == "8bit":
+        return transformers.BitsAndBytesConfig(
+            load_in_8bit=True, llm_int8_skip_modules=_UNQUANTIZED
+        )
+    return transformers.BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=dtype,
+        llm_int8_skip_modules=_UNQUANTIZED,
+    )
+
+
 def _from_pretrained(
     architecture: str,
     path: str,
     config: Any,
     dtype: torch.dtype,
+    device: str,
+    quantization: str | None,
     device_map: str | dict[str, int | str] | None = None,
 ) -> Any:
     """The model, loaded quietly: transformers' load report lists every tensor it doesn't build,
@@ -130,13 +162,20 @@ def _from_pretrained(
     verbosity = hf_logging.get_verbosity()
     hf_logging.set_verbosity_error()
     try:
+        load_options: dict[str, Any] = {}
+        if quantization:
+            load_options["quantization_config"] = _quantization_config(quantization, dtype)
+        if device_map is not None:
+            load_options["device_map"] = device_map
+        elif quantization:
+            load_options["device_map"] = {"": device}
         model, info = getattr(transformers, architecture).from_pretrained(
             path,
             config=config,
             dtype=dtype,
             attn_implementation="sdpa",
             output_loading_info=True,
-            **({"device_map": device_map} if device_map is not None else {}),
+            **load_options,
         )
     finally:
         hf_logging.set_verbosity(verbosity)
