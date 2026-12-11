@@ -15,7 +15,7 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.engine import EngineCoreRequest, PrefixHashConfig
 from vllm.v1.engine.core import EngineCore
 
-from strands_decider.vllm import PLUGIN_ARCHITECTURE, register
+from strands_decider.vllm import PLUGIN_ARCHITECTURE, PLUGIN_ARCHITECTURE_UNIFIED, register
 
 BLOCK = 16
 PROMPT = list(range(100, 140))
@@ -82,8 +82,9 @@ def preprocess():
 
 
 @pytest.mark.parametrize("boundary", [1, 24, 39])
-def test_valid_decision_passes(preprocess, boundary):
-    assert preprocess(boundary=boundary)
+@pytest.mark.parametrize("architecture", [PLUGIN_ARCHITECTURE, PLUGIN_ARCHITECTURE_UNIFIED])
+def test_valid_decision_passes(preprocess, architecture, boundary):
+    assert preprocess(boundary=boundary, architecture=architecture)
 
 
 @pytest.mark.parametrize(
