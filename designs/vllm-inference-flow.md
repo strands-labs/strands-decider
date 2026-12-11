@@ -35,23 +35,23 @@ flowchart LR
             sched[Continuous scheduler<br/>+ paged KV cache<br/>+ prefix caching]
             dec[[Gemma 4 decoder forward pass]]
             sched --> dec
-        end
 
-        subgraph plugin[strands-decider plugin hooks]
-            direction TB
-            engine[EngineCore patch<br/>validate request<br/>sha256 state / question<br/>block-hash extra keys]
-            attn[PrefixBidirModelState<br/>split rows → bidir + causal<br/>FlashAttention × 2 per layer]
-            head[Readout head<br/>readout.safetensors<br/>softcap · mask to code ids]
+            subgraph plugin[strands-decider plugin hooks]
+                direction TB
+                engine[EngineCore patch<br/>validate request<br/>sha256 state / question<br/>block-hash extra keys]
+                attn[PrefixBidirModelState<br/>split rows → bidir + causal<br/>FlashAttention × 2 per layer]
+                head[Readout head<br/>readout.safetensors<br/>softcap · mask to code ids]
+            end
+
+            engine -.->|monkey-patch| sched
+            attn -.->|per-layer mask| dec
+            head -.->|replaces LM head| dec
         end
 
         render -->|RenderedRequest| shape
         qn -->|AsyncLLM.generate| sched
         dec -->|logprobs on codes| qn
         qn -->|probabilities + cached tokens| read
-
-        engine -.->|monkey-patch| sched
-        attn -.->|per-layer mask| dec
-        head -.->|replaces LM head| dec
     end
 
     client -->|POST /v1/systemone| req
