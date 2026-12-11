@@ -22,7 +22,8 @@ full run requires confirming the expected scope and cost.
 1. Place the EC2 client in the same AWS region as every endpoint in the environment.
 2. Attach an EC2 instance role scoped to the target:
    - **SageMaker**: `sagemaker:InvokeEndpoint` for the configured endpoints,
-     `sagemaker:DescribeEndpoint`, `sagemaker:DescribeEndpointConfig`.
+     `sagemaker:DescribeEndpoint`, `sagemaker:DescribeEndpointConfig`, and
+     `sagemaker:DescribeInferenceComponent` when the environment names inference components.
    - **Lambda (Function URL with `AWS_IAM`)**: `lambda:InvokeFunctionUrl` on the specific
      function (or alias) ARN. The function also needs a resource-based `lambda:AddPermission`
      statement with `FunctionUrlAuthType=AWS_IAM` granting the EC2 role; `scripts/run_on_ec2.py`
