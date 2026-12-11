@@ -13,10 +13,12 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
-from strands_decider.refusals import RequestRefused
 from vllm.exceptions import VLLMValidationError
 
-from . import __version__, logger
+from strands_decider.refusals import RequestRefused
+
+from .. import __version__
+from . import logger
 from .decider import Decider
 from .settings import Settings, settings
 

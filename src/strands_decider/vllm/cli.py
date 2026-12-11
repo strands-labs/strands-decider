@@ -1,4 +1,6 @@
-"""Command line entry point for the text-only System One server."""
+"""Argparse CLI used by the main ``strands-decider serve-vllm`` typer command and by
+``python -m strands_decider.vllm``. The typer command in ``strands_decider.cli`` is the
+primary user entry point."""
 
 from __future__ import annotations
 
@@ -13,7 +15,7 @@ _LOOPBACK = {
 
 
 def parser() -> argparse.ArgumentParser:
-    root = argparse.ArgumentParser(prog="strands-decider-vllm")
+    root = argparse.ArgumentParser(prog="strands-decider.vllm")
     serve = root.add_subparsers(dest="command", required=True).add_parser("serve")
     serve.add_argument("model", help="checkpoint directory or Hub repo id")
     serve.add_argument("--revision")
@@ -30,6 +32,9 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     args = parser().parse_args(argv)
+    # Opt into the vLLM plugin before `.server` (and vLLM) are imported; the var is
+    # inherited by every worker subprocess vLLM spawns.
+    os.environ["STRANDS_DECIDER_VLLM_PLUGIN"] = "1"
     for key, value in _LOOPBACK.items():
         os.environ.setdefault(key, value)
     from .server import serve

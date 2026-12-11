@@ -1,4 +1,12 @@
-"""Gemma 4 E2B with the V2 readout and prefix-bidirectional attention."""
+"""Gemma 4 with the V2 readout and prefix-bidirectional attention.
+
+Supports any strands-decider v2 checkpoint whose base is ``Gemma4ForConditionalGeneration``
+(E2B, E4B, 26B-A4B, 31B). ``hidden_size``, ``vocab_size``, and layer count all come from
+the checkpoint's own ``hf_text_config`` rather than being hard-coded to E2B. The 12B
+checkpoint ships ``Gemma4UnifiedForConditionalGeneration``, a separate vLLM class, and is
+refused at startup until a parallel subclass lands; use the transformers backend for 12B
+in the meantime.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +14,6 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
 import torch
-from strands_decider import core
 from torch import nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
@@ -20,6 +27,8 @@ from vllm.model_executor.models.gemma4_mm import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+
+from strands_decider import core
 
 from . import logger
 from .attention import PrefixBidirModelState
@@ -172,4 +181,8 @@ _register_text_only = MULTIMODAL_REGISTRY.register_processor(
 
 @_register_text_only
 class StrandsDeciderForConditionalGeneration(_Decider, Gemma4ForConditionalGeneration):
-    """The E2B layout. Images are disabled in settings and refused per request."""
+    """Any Gemma4ForConditionalGeneration layout the checkpoint declares (E2B / E4B / 26B-A4B / 31B).
+
+    The 12B checkpoint uses Gemma4UnifiedForConditionalGeneration and is refused at
+    startup; images are disabled in settings and refused per request.
+    """

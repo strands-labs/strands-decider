@@ -199,6 +199,63 @@ def serve_cmd(
     uvicorn.run(app_, host=host, port=port, workers=1)
 
 
+@app.command("serve-vllm")
+def serve_vllm_cmd(
+    model: str = typer.Argument(..., help="checkpoint directory or Hub repo id"),
+    revision: str | None = typer.Option(None, "--revision"),
+    host: str = typer.Option("127.0.0.1", "--host"),
+    port: int = typer.Option(8000, "--port"),
+    served_model_name: str = typer.Option("strands-decider", "--served-model-name"),
+    max_length: int | None = typer.Option(None, "--max-length"),
+    max_num_batched_tokens: int | None = typer.Option(None, "--max-num-batched-tokens"),
+    max_num_seqs: int | None = typer.Option(None, "--max-num-seqs"),
+    gpu_memory_utilization: float = typer.Option(0.90, "--gpu-memory-utilization"),
+    limit_concurrency: int = typer.Option(128, "--limit-concurrency"),
+) -> None:
+    """Serve POST /v1/systemone on vLLM (text-only, needs the [vllm] extra).
+
+    Separate from `serve` because the flag surface (vLLM engine args, text-only E2B, FlashAttention
+    only) does not overlap with the transformers/MLX backends. See docs/vllm.md.
+    """
+    import argparse
+    import os
+
+    # Set the plugin opt-in before vLLM is imported anywhere; the var inherits into every
+    # worker subprocess vLLM spawns so `register()` runs in the engine and workers both.
+    os.environ["STRANDS_DECIDER_VLLM_PLUGIN"] = "1"
+    for key, value in {
+        "VLLM_HOST_IP": "127.0.0.1",
+        "GLOO_SOCKET_IFNAME": "lo",
+        "NCCL_SOCKET_IFNAME": "lo",
+    }.items():
+        os.environ.setdefault(key, value)
+    try:
+        from .vllm.server import serve
+    except ModuleNotFoundError as error:
+        if error.name == "vllm" or (error.name or "").startswith("vllm."):
+            typer.echo(
+                "the vllm extra is not installed; install it with "
+                f"`pip install 'strands-decider[vllm]'` ({error})",
+                err=True,
+            )
+            raise typer.Exit(code=2) from error
+        raise
+    serve(
+        argparse.Namespace(
+            model=model,
+            revision=revision,
+            host=host,
+            port=port,
+            served_model_name=served_model_name,
+            max_length=max_length,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=max_num_seqs,
+            gpu_memory_utilization=gpu_memory_utilization,
+            limit_concurrency=limit_concurrency,
+        )
+    )
+
+
 @app.command("ask")
 def ask_cmd(
     checkpoint: str = typer.Argument(...),

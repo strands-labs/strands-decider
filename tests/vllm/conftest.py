@@ -1,4 +1,9 @@
-"""A tiny text checkpoint and an async-engine stand-in for unit tests."""
+"""A tiny text checkpoint and an async-engine stand-in for unit tests.
+
+Every test module here imports `strands_decider.vllm.*`, which pulls in vLLM. The whole subtree
+is skipped at collection time when vLLM is not installed — the base `pip install strands-decider`
+path must not require the extra.
+"""
 
 from __future__ import annotations
 
@@ -6,13 +11,21 @@ import json
 from types import SimpleNamespace
 
 import pytest
+
+pytest.importorskip("vllm")
+
 from fastapi.testclient import TestClient
-from strands_decider import core
 from tokenizers import AddedToken, Regex, Tokenizer, models, pre_tokenizers
 
-from strands_decider_vllm.cli import parser
-from strands_decider_vllm.server import build_app
-from strands_decider_vllm.settings import settings
+from strands_decider import core
+from strands_decider.vllm.cli import parser
+from strands_decider.vllm.server import build_app
+from strands_decider.vllm.settings import settings
+
+
+@pytest.fixture(autouse=True)
+def _opt_in_vllm_plugin(monkeypatch):
+    monkeypatch.setenv("STRANDS_DECIDER_VLLM_PLUGIN", "1")
 
 
 def toy_tokenizer() -> Tokenizer:

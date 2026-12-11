@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from strands_decider_vllm.planning import plan_segments
+from strands_decider.vllm.planning import plan_segments
 
 
 def planned_keys(s: int, computed: int, length: int) -> dict[int, range]:
