@@ -101,7 +101,7 @@ vLLM's continuous scheduler batches these requests across clients. Each question
 
 ## 6. Decoder forward pass with the prefix_bidir split
 
-`StrandsDeciderForConditionalGeneration` loads the base Gemma 4 E2B layout with sliding windows stripped (`_without_sliding_windows`), then declares `PrefixBidirModelState` as its model state class.
+`StrandsDeciderForConditionalGeneration` loads whatever Gemma 4 layout the checkpoint declares (shape is read from `hf_text_config` at load time, not hard-coded to E2B) with sliding windows stripped (`_without_sliding_windows`), then declares `PrefixBidirModelState` as its model state class.
 
 For each step, `PrefixBidirModelState.prepare_attn` looks up each batch row's S, and `planning.plan_segments` splits the step's query rows into:
 
@@ -129,5 +129,5 @@ The response carries `answers`, `usage.input_tokens`, `usage.output_tokens`, `us
 ## What's not here
 
 - **Images.** Refused on this path; only the v2 server handles them.
-- **Multi-GPU, non-E2B layouts, non-bf16, Triton attention, speculative decoding.** All refused by `_check_config` or the FlashAttention guard.
+- **Multi-GPU, non-bf16, Triton attention, speculative decoding.** All refused by `_check_config` or the FlashAttention guard. (Non-E2B Gemma 4 layouts are fine — shape is read from the checkpoint.)
 - **Batching inside one request.** The decider fires one vLLM request per question; batching happens across requests in the scheduler, not inside `Decider.answer`.

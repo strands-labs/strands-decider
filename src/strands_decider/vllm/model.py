@@ -1,4 +1,9 @@
-"""Gemma 4 E2B with the V2 readout and prefix-bidirectional attention."""
+"""Gemma 4 with the V2 readout and prefix-bidirectional attention.
+
+Works for any Gemma 4 variant whose checkpoint ships a `decision_config.json`
+and a `readout.safetensors`; `hidden_size`, `vocab_size`, and layer count all
+come from the checkpoint's own config rather than being hard-coded to E2B.
+"""
 
 from __future__ import annotations
 
@@ -173,4 +178,4 @@ _register_text_only = MULTIMODAL_REGISTRY.register_processor(
 
 @_register_text_only
 class StrandsDeciderForConditionalGeneration(_Decider, Gemma4ForConditionalGeneration):
-    """The E2B layout. Images are disabled in settings and refused per request."""
+    """Any Gemma 4 layout the checkpoint declares. Images are disabled in settings and refused per request."""
