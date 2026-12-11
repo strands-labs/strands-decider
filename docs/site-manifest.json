@@ -83,6 +83,17 @@
       }
     },
     {
+      "id": "deployment-eks",
+      "source": "docs/deployment/eks.md",
+      "slug": "deployment/eks",
+      "title": "EKS",
+      "description": "Run Strands Decider on an Amazon EKS Auto Mode cluster, on Graviton CPUs or an NVIDIA GPU.",
+      "nav": {
+        "group": "Deployment",
+        "order": 7
+      }
+    },
+    {
       "id": "deployment-terraform",
       "source": "docs/deployment/terraform.md",
       "slug": "deployment/terraform",
