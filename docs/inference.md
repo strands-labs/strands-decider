@@ -142,6 +142,40 @@ What this path gives you over the default server:
   a plugin (gated by `STRANDS_DECIDER_VLLM_PLUGIN=1`, which the CLI sets
   for you).
 
+### Flags worth knowing
+
+The vLLM path has its own flag surface; it does not share `--device`,
+`--batching`, `--quantization`, or the v1 batcher flags with the default
+`serve`.
+
+- `--revision REV` pins the checkpoint revision.
+- `--host`, `--port` set the bind address (loopback by default — a wider
+  bind prints a warning because the server has no authentication).
+- `--served-model-name NAME` names the model in responses and logs.
+- `--max-length N` caps the input tokens the server will accept
+  (`state` + each `questions[*].instructions` tokenized). vLLM
+  pre-allocates its KV cache sized for `N + 1`, so lowering it is the
+  main way to fit a bigger model on a smaller GPU. Defaults to the
+  checkpoint's `decision_config.max_length_validated`. For 31B on one
+  80 GB H100, pass `--max-length 8192`; see the limits list below.
+- `--max-num-batched-tokens N` caps tokens per scheduler step. Must be
+  `>= --max-length + 1`; defaults to `--max-length + 1`.
+- `--max-num-seqs N` caps the number of sequences vLLM schedules
+  concurrently. Smaller values trade throughput for lower per-request
+  tail latency.
+- `--gpu-memory-utilization FRAC` is the fraction of each GPU's HBM
+  vLLM claims for weights, activations, and KV cache (default `0.90`).
+  Raise toward `0.95` if you need a few more GB of KV on a tight model;
+  don't go to `1.0` without headroom for activation spikes.
+- `--limit-concurrency N` caps in-flight HTTP requests at the FastAPI
+  layer (default 128). Returns 503 once the ceiling is hit.
+
+What is not a flag yet:
+
+- No `--tensor-parallel-size` / `--data-parallel-size` (see #202).
+- No `--vision` or `--device` — vLLM picks the one CUDA device it sees,
+  and images are refused (see #203).
+
 Limits of the current release:
 
 - **Text only.** Image requests are refused. The transformers path is
