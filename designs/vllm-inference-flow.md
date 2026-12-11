@@ -2,6 +2,8 @@
 
 How a request moves through the vLLM-backed server (`src/strands_decider/vllm/`, gated by the `[vllm]` extra). Text-only; images are refused on this path.
 
+Unlike the v2 inference flow (`inference-flow.md`), where we own the request loop end-to-end and call a `Backend` for the forward pass, here **vLLM owns the loop**. The whole subpackage is scaffolding around an unmodified `AsyncLLM`: we shape each decider request into the single `SamplingParams` shape vLLM accepts (`max_tokens=1`, neutral sampling, codes-only allowed tokens), feed it in, then read back one logprobs row per question. The only behavior we inject into vLLM's hot path lives in two plugin-registered pieces — an `EngineCore` monkey-patch (validation + state/question block-hash keys) and the `StrandsDecider` model with its prefix-bidir attention mask — both installed by `register()` behind the `STRANDS_DECIDER_VLLM_PLUGIN=1` opt-in gate. The diagram below shades the vLLM engine as the core box and draws the scaffolding around it; dashed arrows mark the two plugin hooks.
+
 ## Overview
 
 ```mermaid
@@ -19,41 +21,37 @@ flowchart LR
             req -->|text| render
         end
 
-        subgraph decider[Decider]
+        subgraph decider[Decider · scaffolding]
             direction TB
+            shape[Shape into vLLM input<br/>SamplingParams per question<br/>max_tokens=1, codes only]
             q0[Ask question 0<br/>priming state blocks]
             qn[Ask questions 1..N<br/>concurrently]
+            shape --> q0
             q0 -->|state cached| qn
         end
 
-        subgraph vllm[vLLM 0.34 AsyncLLM]
+        subgraph vllm[vLLM 0.34 AsyncLLM · unmodified core]
             direction TB
-
-            subgraph engine[EngineCore patch]
-                direction TB
-                validate[Validate request<br/>max_tokens=1, codes only,<br/>S = prefix_end]
-                keys[Block-hash extra keys<br/>sha256 state, sha256 question]
-                validate --> keys
-            end
-
             sched[Continuous scheduler<br/>+ paged KV cache<br/>+ prefix caching]
-
-            subgraph model[StrandsDecider model]
-                direction TB
-                dec[[Gemma 4 decoder<br/>sliding windows off]]
-                attn[PrefixBidirModelState<br/>split rows → bidir + causal<br/>FlashAttention × 2 per layer]
-                head[Readout head<br/>readout.safetensors<br/>softcap · temperature<br/>mask to code ids]
-                dec --> attn
-                attn -->|hidden state| head
-            end
-
-            keys --> sched --> dec
+            dec[[Gemma 4 decoder forward pass]]
+            sched --> dec
         end
 
-        render -->|RenderedRequest| decider
-        decider -->|SamplingParams<br/>per question| validate
-        head -->|logprobs on codes| decider
-        decider -->|probabilities + cached tokens| read
+        subgraph plugin[strands-decider plugin hooks]
+            direction TB
+            engine[EngineCore patch<br/>validate request<br/>sha256 state / question<br/>block-hash extra keys]
+            attn[PrefixBidirModelState<br/>split rows → bidir + causal<br/>FlashAttention × 2 per layer]
+            head[Readout head<br/>readout.safetensors<br/>softcap · mask to code ids]
+        end
+
+        render -->|RenderedRequest| shape
+        qn -->|AsyncLLM.generate| sched
+        dec -->|logprobs on codes| qn
+        qn -->|probabilities + cached tokens| read
+
+        engine -.->|monkey-patch| sched
+        attn -.->|per-layer mask| dec
+        head -.->|replaces LM head| dec
     end
 
     client -->|POST /v1/systemone| req
