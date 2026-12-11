@@ -1,4 +1,3 @@
-import { readFileSync } from "fs";
 import * as path from "path";
 import { CfnMapping, CfnOutput, IgnoreMode, RemovalPolicy, Stack, StackProps, Token } from "aws-cdk-lib";
 import * as codebuild from "aws-cdk-lib/aws-codebuild";
@@ -8,6 +7,7 @@ import * as s3 from "aws-cdk-lib/aws-s3";
 import * as sagemaker from "aws-cdk-lib/aws-sagemaker";
 import { Construct } from "constructs";
 import { ContainerImageBuild, NodejsBuild } from "@cdklabs/deploy-time-build";
+import { fetchModelBuild } from "../../common/fetch-model-build";
 
 /**
  * The stack and endpoint name for a model's Hugging Face Hub id: its name, lowercased, with
@@ -159,13 +159,6 @@ export function maxConcurrencyFor(setting: unknown, device: "cuda" | "cpu"): num
 
 const REPO_ROOT = path.join(__dirname, "..", "..", "..");
 
-// The versions scripts/fetch-model.ts runs with in CodeBuild: the ones package.json pins, so the
-// build and a local `npm run build` agree.
-const PACKAGE = JSON.parse(readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
-const FETCH_DEPENDENCIES = ["@huggingface/hub", "tsx"].map(
-  (name) => `${name}@${(PACKAGE.devDependencies[name] as string).replace(/^[\^~]/, "")}`,
-);
-
 // The build uploads this directory to S3; keep only what the image needs, as
 // Dockerfile.dockerignore does for a plain docker build.
 const ASSET_EXCLUDE = [
@@ -237,20 +230,14 @@ export class DeciderEndpointStack extends Stack {
       autoDeleteObjects: true,
     });
     // A CodeBuild job during `cdk deploy` (deploy-time-build's NodejsBuild) runs
-    // scripts/fetch-model.ts, which writes the model and its base model to model/, and
-    // syncs that folder to s3://<bucket>/<endpoint>/<model_revision>/. It runs again when the model
-    // or its revision changes; the revision is in the path, so the SageMaker model changes with it.
+    // ../common/scripts/fetch-model.ts, which the EKS stack also uses: it writes the model and its
+    // base model to model/, and the job syncs that folder to
+    // s3://<bucket>/<endpoint>/<model_revision>/. It runs again when the model or its revision
+    // changes; the revision is in the path, so the SageMaker model changes with it.
     const modelPrefix = `${endpointName}/${ctx("model_revision")}/`;
     const modelData = new NodejsBuild(this, "ModelData", {
-      assets: [{ path: path.join(__dirname, "..", "scripts"), extractPath: "fetch" }],
-      nodejsVersion: 22,
+      ...fetchModelBuild(modelId, ctx("model_revision")),
       computeType: codebuild.ComputeType.LARGE, // 128 GB of disk for the largest models
-      buildEnvironment: { MODEL: modelId, MODEL_REVISION: ctx("model_revision") },
-      buildCommands: [
-        `npm install --no-save --no-audit --no-fund ${FETCH_DEPENDENCIES.join(" ")}`,
-        'npx tsx fetch-model.ts "$MODEL" "$MODEL_REVISION" model',
-      ],
-      outputSourceDirectory: "model",
       destinationBucket: bucket,
       destinationKeyPrefix: modelPrefix,
     });
@@ -307,7 +294,7 @@ export class DeciderEndpointStack extends Stack {
           },
         },
         environment: {
-          // scripts/fetch-model.ts's layout: /opt/ml/model/<model name>/ and /opt/ml/model/base/.
+          // fetch-model.ts's layout: /opt/ml/model/<model name>/ and /opt/ml/model/base/.
           DECIDER_CHECKPOINT: `/opt/ml/model/${modelId.split("/").pop()}`,
           DECIDER_DEVICE: device,
           ...servingEnvironment,

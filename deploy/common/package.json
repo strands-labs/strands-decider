@@ -1,0 +1,18 @@
+{
+  "name": "strands-decider-deploy-common",
+  "version": "0.1.0",
+  "description": "Scripts the deploy stacks share: fetch-model.ts stages a model for S3",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@huggingface/hub": "2.17.8",
+    "@types/node": "22.20.5",
+    "tsx": "^4.23.15",
+    "typescript": "7.0.2"
+  }
+}
