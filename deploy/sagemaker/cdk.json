@@ -1,6 +1,7 @@
 {
   "app": "npx tsx bin/cdk-app.ts",
   "context": {
+    "endpoint_type": "classic",
     "model": "StrandsAgents/strands-decider-2B-qwen3.5-v1-2610",
     "model_revision": "main",
     "instance_type": "ml.g6.xlarge",
@@ -11,6 +12,13 @@
     "dlc_image_tag": "serve-sagemaker-cuda-v1",
     "max_concurrency": "",
     "device_map": "",
-    "serve_args": ""
+    "serve_args": "",
+    "endpoint_name": "strands-decider-ic",
+    "models": "",
+    "component_memory_mb": 8000,
+    "component_num_accelerators": 1,
+    "component_num_cpu_cores": "",
+    "component_copy_count": 1,
+    "volume_size_gb": 128
   }
 }

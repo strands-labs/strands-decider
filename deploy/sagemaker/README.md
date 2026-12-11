@@ -255,16 +255,72 @@ The notebook [samples/ask-the-endpoint.ipynb](samples/ask-the-endpoint.ipynb) ca
 step by step: each question type, the confidence, a check of an agent's tool call, and the error
 for a request that is not valid.
 
+## Inference components
+
+The default stack above is the classic one-model-per-endpoint form. Pass `-c endpoint_type=ic`
+to deploy an inference-component-based endpoint instead: one pool of instances that hosts any
+number of models side by side, each as its own `InferenceComponent`. Clients invoke with
+`InferenceComponentName=<component>`; the benchmark runner takes the
+`sagemaker.inference_components` map from its `environment.yaml` ([benchmark/README.md,
+SageMaker](../../benchmark/README.md#sagemaker)).
+
+```bash
+npx cdk deploy \
+  -c endpoint_type=ic \
+  -c endpoint_name=strands-decider-v2 \
+  -c models=StrandsAgents/strands-decider-E2B-gemma4-v2-2611,StrandsAgents/strands-decider-E4B-gemma4-v2-2611 \
+  -c instance_type=ml.g6e.xlarge \
+  -c image=build
+```
+
+> `-c image=build` is required for IC today. The published Deep Learning Container
+> (`strands-decider:serve-sagemaker-cuda-v1`) does not currently come up in inference-component
+> mode: the container writes nothing to CloudWatch and the first component times out at the
+> ping health check. The image built from this folder's `Dockerfile` serves `strands-decider serve`
+> directly and works. Omit `-c image=build` only once the DLC supports IC.
+
+One stack, one endpoint, one shared S3 bucket and execution role. Each entry in `models` becomes
+a component named after the Hub id's model part (`strands-decider-e2b-gemma4-v2-2611` etc.); add
+`@revision` to pin a Hub revision per model.
+
+| Setting (in addition to those above) | Default | Meaning |
+| --- | --- | --- |
+| `endpoint_type` | `classic` | `classic` runs the stack above. `ic` runs the inference-component stack. |
+| `endpoint_name` | `strands-decider-ic` | The IC endpoint and stack name. |
+| `models` | from `model` | Comma list of Hub ids, each optionally `id@revision`. Falls back to `model` when unset. |
+| `component_memory_mb` | `8000` | Per-copy system memory each component reserves. Must be large enough for the DLC's Python + CUDA runtime plus staging, and small enough that the instance has room. |
+| `component_num_accelerators` | `1` | Per-copy GPUs. `0` for a CPU-only component. SageMaker can't share one GPU between components. |
+| `component_num_cpu_cores` | empty | Per-copy CPU cores. Empty leaves SageMaker to decide. |
+| `component_copy_count` | `1` | How many copies of each component to run. Scale hot models up. |
+| `volume_size_gb` | `128` | EBS volume for instance types without NVMe. Larger when the hosted models together are above 128 GB. |
+
+### Choosing an instance for inference components
+
+SageMaker's IC scheduler reserves resources for its agent on each instance and exposes only a
+fraction of the host's system memory to components. On small hosts this leaves too little for a
+component to run: `ml.g5.xlarge` (16 GB RAM) refuses component requests above about 2 GB, which
+is not enough for the DLC's Python and CUDA runtime to start. Pick an instance with at least
+32 GB system RAM — `ml.g5.2xlarge`, `ml.g6e.xlarge`, `ml.g5.4xlarge` — so each component can
+request around 8 GB and still boot.
+
+To host several models at once on one instance, pick an instance with enough GPUs for them:
+each component copy claims whole accelerators, so one-GPU instances fit one component copy at
+a time. `ml.g6e.12xlarge` (four L40S) and `ml.p5.*` can pack several components.
+
 ## Deleting it
 
 An endpoint costs money for every hour it runs, whether or not it gets requests. When you
 no longer need it:
 
 ```bash
-npx cdk destroy                    # the default model
-npx cdk destroy -c model=<Hub id>  # any other model you deployed
+npx cdk destroy                             # the default model, classic stack
+npx cdk destroy -c model=<Hub id>           # another classic stack
+npx cdk destroy -c endpoint_type=ic \
+                -c endpoint_name=<name>     # an inference-component stack
 ```
 
-This deletes everything that model's `cdk deploy` created: the endpoint, the endpoint config,
-the SageMaker model, the S3 bucket with the model, the ECR repository with the image (when it
-built one), the CodeBuild projects and the roles.
+For a classic stack, this deletes everything that model's `cdk deploy` created: the endpoint,
+the endpoint config, the SageMaker model, the S3 bucket with the model, the ECR repository with
+the image (when it built one), the CodeBuild projects and the roles. For an IC stack it deletes
+the one endpoint, every `InferenceComponent` on it, every SageMaker model, the shared bucket
+and role.
