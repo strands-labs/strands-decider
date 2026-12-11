@@ -70,6 +70,22 @@ def test_which_checkpoints_take_the_decision_path(ckpt, tmp_path, monkeypatch):
     assert calls == [("org/decision", "v2")]
 
 
+@pytest.mark.parametrize(
+    ("options", "refusal"),
+    [
+        ({"dtype": "float32"}, "--device neuron runs bfloat16"),
+        ({"reuse_state": False}, "--device neuron always encodes the state once per pass"),
+        ({"device_map": "auto"}, "device_map splits the model across CUDA GPUs"),
+    ],
+)
+def test_neuron_refuses_what_it_cannot_run_before_loading(ckpt, monkeypatch, options, refusal):
+    from strands_decider.backends import neuron
+
+    monkeypatch.setattr(neuron, "load_backend", lambda *a, **k: pytest.fail("loaded a backend"))
+    with pytest.raises(ValueError, match=refusal):
+        load_decision_engine(str(ckpt), device="neuron", **options)
+
+
 def test_the_engine_answers_as_the_core_does(ckpt):
     engine = load_decision_engine(str(ckpt), device="cpu", model_name="t")
     images = [IMAGE, image_b64(50, 90, "JPEG")]
