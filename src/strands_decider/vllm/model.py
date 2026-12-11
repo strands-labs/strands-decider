@@ -1,8 +1,11 @@
 """Gemma 4 with the V2 readout and prefix-bidirectional attention.
 
-Works for any Gemma 4 variant whose checkpoint ships a `decision_config.json`
-and a `readout.safetensors`; `hidden_size`, `vocab_size`, and layer count all
-come from the checkpoint's own config rather than being hard-coded to E2B.
+Supports any strands-decider v2 checkpoint whose base is ``Gemma4ForConditionalGeneration``
+(E2B, E4B, 26B-A4B, 31B). ``hidden_size``, ``vocab_size``, and layer count all come from
+the checkpoint's own ``hf_text_config`` rather than being hard-coded to E2B. The 12B
+checkpoint ships ``Gemma4UnifiedForConditionalGeneration``, a separate vLLM class, and is
+refused at startup until a parallel subclass lands; use the transformers backend for 12B
+in the meantime.
 """
 
 from __future__ import annotations
@@ -178,4 +181,8 @@ _register_text_only = MULTIMODAL_REGISTRY.register_processor(
 
 @_register_text_only
 class StrandsDeciderForConditionalGeneration(_Decider, Gemma4ForConditionalGeneration):
-    """Any Gemma 4 layout the checkpoint declares. Images are disabled in settings and refused per request."""
+    """Any Gemma4ForConditionalGeneration layout the checkpoint declares (E2B / E4B / 26B-A4B / 31B).
+
+    The 12B checkpoint uses Gemma4UnifiedForConditionalGeneration and is refused at
+    startup; images are disabled in settings and refused per request.
+    """

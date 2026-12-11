@@ -101,7 +101,7 @@ vLLM's continuous scheduler batches these requests across clients. Each question
 
 ## 6. Decoder forward pass with the prefix_bidir split
 
-`StrandsDeciderForConditionalGeneration` loads whatever Gemma 4 layout the checkpoint declares (shape is read from `hf_text_config` at load time, not hard-coded to E2B) with sliding windows stripped (`_without_sliding_windows`), then declares `PrefixBidirModelState` as its model state class.
+`StrandsDeciderForConditionalGeneration` loads any checkpoint whose base architecture is `Gemma4ForConditionalGeneration` — shape is read from `hf_text_config` at load time, not hard-coded to E2B, so E2B, E4B, 26B-A4B, and 31B all work. Sliding windows are stripped (`_without_sliding_windows`), then it declares `PrefixBidirModelState` as its model state class. The 12B v2 checkpoint uses `Gemma4UnifiedForConditionalGeneration`, a distinct vLLM class not yet subclassed by this plugin; `settings.py` refuses it with a clear message, and the transformers backend is the current path for 12B.
 
 For each step, `PrefixBidirModelState.prepare_attn` looks up each batch row's S, and `planning.plan_segments` splits the step's query rows into:
 
@@ -129,5 +129,7 @@ The response carries `answers`, `usage.input_tokens`, `usage.output_tokens`, `us
 ## What's not here
 
 - **Images.** Refused on this path; only the v2 server handles them.
-- **Multi-GPU, non-bf16, Triton attention, speculative decoding.** All refused by `_check_config` or the FlashAttention guard. (Non-E2B Gemma 4 layouts are fine — shape is read from the checkpoint.)
+- **Multi-GPU, non-bf16, Triton attention, speculative decoding.** All refused by `_check_config` or the FlashAttention guard. The CLI pins TP=1/DP=1 today; shape is read from the checkpoint so non-E2B `Gemma4ForConditionalGeneration` variants work on one GPU.
+- **12B.** The 12B v2 checkpoint uses `Gemma4UnifiedForConditionalGeneration` and is refused at startup; use the transformers backend for 12B until a Unified subclass lands.
+- **31B at full 32 k context on a single 80 GB GPU.** Weights (~63 GB) leave ~4 GB for KV, which isn't enough for `max_model_len = 32769`. Pass `--max-length 8192` to serve 31B on one H100, or wait for multi-GPU tensor-parallel support for the full context.
 - **Batching inside one request.** The decider fires one vLLM request per question; batching happens across requests in the scheduler, not inside `Decider.answer`.
