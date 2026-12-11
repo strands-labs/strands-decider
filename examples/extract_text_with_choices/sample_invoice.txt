@@ -1,0 +1,13 @@
+INVOICE
+Northwind  Paper   Supply
+Invoice number: INV-2026-0042
+Invoice date: 14 March 2026
+
+Item                          Qty    Amount
+A4 copy paper, 80 gsm          40    $1,200.00
+
+Subtotal:     $1,200.00
+Tax (0%):     $0.00
+Total due:    $1,200.00
+
+Payment is due within 30 days of the invoice date.
