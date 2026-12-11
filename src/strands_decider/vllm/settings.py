@@ -14,7 +14,7 @@ from strands_decider import core
 from strands_decider.core.config import IMAGE
 from strands_decider.modeling import checkpoint_dir
 
-from . import BASE_ARCHITECTURE, PLUGIN_ARCHITECTURE
+from . import PLUGIN_ARCHITECTURES
 
 
 @dataclass(frozen=True)
@@ -33,13 +33,13 @@ def settings(args: argparse.Namespace) -> Settings:
         config = core.DecisionConfig.load(path)
         tokenizer = core.load_tokenizer(path)
         architecture = json.loads((path / "config.json").read_text("utf-8"))["architectures"][0]
-        if architecture != BASE_ARCHITECTURE:
-            raise ValueError(
-                f"config.json names {architecture}; this first release serves {BASE_ARCHITECTURE}"
-            )
+        plugin_architecture = PLUGIN_ARCHITECTURES.get(architecture)
+        if plugin_architecture is None:
+            supported = ", ".join(PLUGIN_ARCHITECTURES)
+            raise ValueError(f"config.json names {architecture}; this release serves {supported}")
         max_length = args.max_length or config.max_length_validated
         max_images = _max_images(config, path, args.max_images)
-        engine_args = _engine_args(args, path, max_length, max_images)
+        engine_args = _engine_args(args, path, max_length, max_images, plugin_architecture)
     except (OSError, ValueError) as error:
         raise SystemExit(f"strands-decider serve-vllm: {args.model}: {error}") from None
     return Settings(config, tokenizer, engine_args, args.served_model_name, max_length, max_images)
@@ -53,7 +53,11 @@ def _max_images(config: core.DecisionConfig, path: Path, requested: int) -> int:
 
 
 def _engine_args(
-    args: argparse.Namespace, path: Path, max_length: int, max_images: int
+    args: argparse.Namespace,
+    path: Path,
+    max_length: int,
+    max_images: int,
+    plugin_architecture: str,
 ) -> AsyncEngineArgs:
     max_model_len = max_length + 1
     budget = args.max_num_batched_tokens or max_model_len
@@ -65,7 +69,7 @@ def _engine_args(
         dtype="bfloat16",
         seed=0,
         hf_overrides={
-            "architectures": [PLUGIN_ARCHITECTURE],
+            "architectures": [plugin_architecture],
             "text_config": {"use_bidirectional_attention": None},
         },
         max_model_len=max_model_len,
