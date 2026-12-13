@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import threading
+import time
 import warnings
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -68,8 +69,9 @@ class DecisionEngine:
 
     At most `max_concurrency` requests run on the backend at once. One, the default, keeps a
     burst of long or image requests from holding several states on the device together; the
-    others wait up to `queue_timeout` seconds and then get EngineBusy. Every refusal is decided
-    before a request waits, except an image file that only fails when the backend decodes it."""
+    others wait up to `queue_timeout` seconds from their arrival and then get EngineBusy. Every
+    refusal is decided before a request waits, except an image file that only fails when the
+    backend decodes it."""
 
     def __init__(
         self,
@@ -101,9 +103,11 @@ class DecisionEngine:
             return f"this checkpoint does not take images: its decision_config.json inputs are {inputs}"
         return None if self.backend.takes_images else NO_IMAGE_PROCESSOR
 
-    def evaluate(self, request: Request) -> SystemOneResponse:
+    def evaluate(self, request: Request, *, arrived: float | None = None) -> SystemOneResponse:
         """The answers to `request`. RequestRefused is the caller's error and EngineBusy a full
-        queue; anything else is the runtime's."""
+        queue; anything else is the runtime's. `arrived`, a `time.monotonic()` reading, starts
+        the queue timeout when the request was received rather than when this call began, so
+        that time spent waiting for a worker thread counts."""
         if request.images and (problem := self.image_problem):
             raise RequestRefused(problem)
         try:
@@ -111,7 +115,10 @@ class DecisionEngine:
         except ValueError as e:
             raise RequestRefused(str(e)) from e
         questions = [list(q.question_ids) for q in rendered.questions.values()]
-        if not self._slots.acquire(timeout=self.queue_timeout):
+        timeout = self.queue_timeout
+        if arrived is not None:
+            timeout = max(0.0, arrived + timeout - time.monotonic())
+        if not self._slots.acquire(timeout=timeout):
             raise EngineBusy(
                 f"the engine is busy: no slot came free in {self.queue_timeout:g} s "
                 f"({self.max_concurrency} request(s) at a time)"
