@@ -4,7 +4,8 @@ It is the reference runtime: in bf16 on CUDA with `reuse_state=False`, its proba
 ones a checkpoint's golden vectors hold. It loads the base's multimodal class without the audio
 tower, runs every decoder layer under prefix_bidir (transformers_attention.py), and returns each
 question's final-norm hidden state at its last token. By default the state is encoded once and
-the questions run in batches over its keys and values.
+the questions run in batches over its keys and values. The KV-shared layers of E2B and E4B run
+only the tokens read (transformers_kv_shared.py).
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from transformers.utils import logging as hf_logging
 from ..core import RenderedImage
 from .images import image_pixels, load_image_processor
 from .transformers_attention import StateCache, StateSplit, use_prefix_bidir
+from .transformers_kv_shared import reading, skip_unread_tokens
 
 # The base's multimodal class, by config.json's model_type: the 12B is Gemma4Unified.
 _ARCHITECTURES = {
@@ -36,6 +38,11 @@ _DEVICE_DTYPES = {"cpu": torch.float32, "cuda": torch.bfloat16, "mps": torch.bfl
 _MAX_BATCH_TOKENS = 65536
 # Metal aborts the process when two threads use the device at once, so calls on MPS take turns.
 _MPS_TURNS = threading.Lock()
+# How many tokens a pass reads at the end of each prompt. The last one's final state is the
+# answer's. The one before keeps the KV-shared layers, which run only the tokens read, off a single
+# query, a 64k+1 width that torch 2.7's CUDA SDPA gets wrong with one key/value head
+# (transformers_attention).
+_TOKENS_READ = 2
 
 
 def load_backend(
@@ -94,6 +101,7 @@ def load_backend(
     if device_map is not None:
         _check_on_gpus(path, model)
     use_prefix_bidir(model)
+    skip_unread_tokens(model)
     # Split or quantized: the loader placed the model, and a later move can gather or reject it.
     return TransformersBackend(
         (model if quantization or device_map is not None else model.to(device)).eval(),
@@ -265,21 +273,28 @@ class TransformersBackend:
         ids: torch.Tensor,
         mask: torch.Tensor | StateSplit | None,
         positions: torch.Tensor,
+        read: list[list[int]],
         cache: StateCache | None = None,
         pixels: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """The final-norm hidden states of `ids` [rows, n] at `positions`, every layer under
-        `mask`. A mask per layer type replaces Gemma 4's own: its causal rule, its sliding
-        windows and its bidirectional image blocks all go."""
-        out = self.model.model(
-            input_ids=ids,
-            attention_mask={t: mask for t in self._layer_types},
-            position_ids=positions,
-            past_key_values=cache,
-            use_cache=cache is not None,
-            **(pixels or {}),
-        )
+        `mask`, at each row's tokens `read` ([rows, k] indices), as [rows, k, hidden]. A mask per
+        layer type replaces Gemma 4's own, so its causal rule, its sliding windows and its
+        bidirectional image blocks all go. The KV-shared layers, where the model has them, run
+        only the tokens read."""
+        with reading(torch.tensor(read, device=self.device)) as reads:
+            out = self.model.model(
+                input_ids=ids,
+                attention_mask={t: mask for t in self._layer_types},
+                position_ids=positions,
+                past_key_values=cache,
+                use_cache=cache is not None,
+                **(pixels or {}),
+            )
         hidden: torch.Tensor = out.last_hidden_state
+        if not reads.taken:  # every token ran through every layer
+            index = reads.tokens.to(hidden.device)[..., None].expand(-1, -1, hidden.shape[-1])
+            hidden = hidden.gather(1, index)
         return hidden
 
     def _full_pass(
@@ -288,17 +303,20 @@ class TransformersBackend:
         """One prompt in one pass under prefix_bidir: the reference."""
         ids = torch.tensor([state + question], device=self.device)
         positions = torch.arange(ids.shape[1], device=self.device).view(1, -1)
-        return self._decode(ids, StateSplit(len(state)), positions, None, pixels)[0, -1]
+        read = _last_tokens([ids.shape[1]])
+        return self._decode(ids, StateSplit(len(state)), positions, read, None, pixels)[0, -1]
 
     def _over_state(
         self, state: list[int], questions: list[list[int]], pixels: dict[str, torch.Tensor]
     ) -> list[torch.Tensor]:
         """The state once, then the questions in batches over its keys and values. The state
-        never attends to a question, so its keys and values are the same for every question."""
+        never attends to a question, so its keys and values are the same for every question,
+        and its own final states are never read."""
         s = len(state)
         cache = StateCache()
         ids = torch.tensor([state], device=self.device)
-        self._decode(ids, None, torch.arange(s, device=self.device).view(1, -1), cache, pixels)
+        positions = torch.arange(s, device=self.device).view(1, -1)
+        self._decode(ids, None, positions, _last_tokens([s]), cache, pixels)
         cache.freeze(s)
         return [row for qs in self._batches(s, questions) for row in self._question_pass(cache, qs)]
 
@@ -335,5 +353,11 @@ class TransformersBackend:
             cols = torch.arange(s + width, device=self.device)
             mask = (cols.view(1, -1) < (s + lengths).view(-1, 1))[:, None, None, :]
         positions = (torch.arange(width, device=self.device) + s).expand(len(questions), -1)
-        hidden = self._decode(ids.to(self.device), mask, positions, cache)
-        return [hidden[r, len(q) - 1] for r, q in enumerate(questions)]
+        read = _last_tokens([len(q) for q in questions])
+        hidden = self._decode(ids.to(self.device), mask, positions, read, cache)
+        return list(hidden[:, -1])
+
+
+def _last_tokens(lengths: list[int]) -> list[list[int]]:
+    """The last `_TOKENS_READ` token indices of each prompt of `lengths` tokens, for `_decode`."""
+    return [[max(n - _TOKENS_READ + i, 0) for i in range(_TOKENS_READ)] for n in lengths]
