@@ -12,6 +12,8 @@ from typing import Any
 
 import numpy as np
 
+from benchmark.runner.workload import calibration_tolerance
+
 ARTIFACTS = ("summary.json", "summary.csv", "manifest.json")
 
 
@@ -95,16 +97,24 @@ def _model_label(model: str) -> str:
 
 def _throughput_subtitle(summaries: dict[str, dict[str, Any]]) -> str:
     input_tokens: set[int] = set()
+    requested_tokens: set[int] = set()
     questions: set[int] = set()
     for summary in summaries.values():
         for point in summary.get("closed_loop", []):
             for repetition in point.get("repetitions", []):
                 for shape in repetition.get("shapes", {}).values():
-                    input_tokens.add(
-                        int(shape.get("requested_input_tokens", shape["input_tokens"]))
-                    )
+                    measured = int(shape["input_tokens"])
+                    requested = int(shape.get("requested_input_tokens", measured))
+                    requested_tokens.add(requested)
+                    if abs(measured - requested) > calibration_tolerance(requested):
+                        input_tokens.add(measured)
+                    else:
+                        input_tokens.add(requested)
                     questions.add(int(shape["questions"]))
     tokens_label = ", ".join(f"{value:,}" for value in sorted(input_tokens)) or "unknown"
+    if requested_tokens != input_tokens:
+        targets = ", ".join(f"{value:,}" for value in sorted(requested_tokens))
+        tokens_label = f"{tokens_label} (target {targets})"
     questions_label = ", ".join(str(value) for value in sorted(questions)) or "unknown"
     return f"Input tokens: {tokens_label} · {questions_label} choices per request"
 
