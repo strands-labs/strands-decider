@@ -36,6 +36,29 @@ pass `--device` explicitly:
 See [designs/inference](../../designs/inference.md#environments-for-serving)
 for the full matrix of device × model combinations.
 
+## Concurrency
+
+A v2 model (`-v2-2611`) runs one request at a time by default. Other requests
+wait up to `--queue-timeout` seconds (60 by default) for their turn, then get a
+503. A request's questions already run together on the device, and requests do
+not batch across each other yet, so on one GPU `--max-concurrency N` above 1
+only makes them share the device and adds no throughput.
+
+Measured with the repository's benchmark runner (`benchmark/`, standard
+preset, 4 questions on its 256-token shape, which the server counts as about
+308 tokens with the Gemma 4 chat template), bf16:
+
+| Host | Model | Default (1) | Raised cap |
+| --- | --- | --- | --- |
+| One H100 | E2B v2 | 15.59 req/s at 32 clients | 8.96 req/s with `--max-concurrency 8` |
+| One H100 | 31B v2 | 9.13 req/s at 32 clients | 5.25 req/s with `--max-concurrency 8` |
+| One H100 | 26B-A4B v2 | 9.71 req/s at 32 clients | 5.71 req/s with `--max-concurrency 8` |
+| One L4 (`ml.g6.xlarge`) | E4B v2 | 6.88 req/s peak | 6.56 req/s peak with `max_concurrency=4` |
+
+So keep the default for a v2 model on one GPU, and add instances, not
+concurrency, for more throughput. A v1 model batches concurrent requests on
+CUDA, so this does not apply to it ([Inference server](../inference.md)).
+
 ## See also
 
 - Source: [`deploy/README.md`](https://github.com/strands-labs/strands-decider/blob/main/deploy/README.md) — the top-level deploy guide in the SDK repo, covering local plus every other target.
