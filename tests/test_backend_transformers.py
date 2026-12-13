@@ -5,6 +5,7 @@ STRANDS_DECIDER_TEST_CHECKPOINT, a model checkpoint."""
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import math
 import os
@@ -383,6 +384,29 @@ def test_skipping_the_tokens_not_read_keeps_the_answers(two_shared, images, monk
     _every_token(monkeypatch)
     for backend, got in zip((full, reuse), skipped, strict=True):
         assert _rel(backend.forward(state, questions, imgs), got) < 2e-5
+
+
+def test_a_stopped_state_pass_frees_its_tensors_at_once(two_shared):
+    """The state's pass stops by raising inside the model. Its traceback would keep that pass's
+    frames and their tensors in a reference cycle until the garbage collector ran, and a GPU
+    doesn't get that memory back before then. With the collector off, three-question requests
+    leave no tensor behind."""
+
+    def live_tensors() -> int:
+        return sum(isinstance(o, torch.Tensor) for o in gc.get_objects())
+
+    backend = load_backend(str(two_shared), dtype="float32")
+    state, questions, _ = _prompt(two_shared, request())
+    backend.forward(state, questions)  # whatever the first call sets up for good
+    gc.collect()
+    gc.disable()
+    try:
+        before = live_tensors()
+        for _ in range(3):
+            backend.forward(state, questions)
+        assert live_tensors() == before
+    finally:
+        gc.enable()
 
 
 def test_passes_on_several_threads_read_their_own_tokens(two_shared):

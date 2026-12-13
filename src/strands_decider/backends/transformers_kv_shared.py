@@ -60,7 +60,11 @@ def reading(tokens: torch.Tensor) -> Iterator[Reads]:
     _local.reads = reads
     try:
         yield reads
-    except _NothingRead:
+    except _NothingRead as stop:
+        # Its traceback holds the stopped pass's frames, and with them its activations, in a
+        # reference cycle that only the garbage collector frees. Memory the collector hasn't
+        # freed yet stays taken on the GPU (E4B ran out on a 22 GB L4 at 16,384 tokens).
+        stop.__traceback__ = None
         reads.stopped = True
     finally:
         _local.reads = None
