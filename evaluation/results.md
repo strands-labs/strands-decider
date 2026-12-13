@@ -578,56 +578,109 @@ python evaluation/device_parity.py StrandsAgents/strands-decider-2B-hobson-v19 \
 
 ## Skipping what no answer reads in v2 E2B and E4B
 
-Measured on an M3 Pro (36 GB) running macOS 26.7.3, with torch 2.15.0 and transformers 5.27.1,
-`StrandsAgents/strands-decider-E2B-gemma4-v2-2611` in bf16 on MPS and in float32 on the CPU, the
-transformers backend's default on each device. The KV-shared layers of E2B and E4B run only the
-last two tokens of each prompt
+The KV-shared layers of E2B and E4B run only the last two tokens of each prompt, and the state's
+pass of a request with several questions stops before them
 ([The v2 inference flow](../designs/inference-flow.md#6-decoder-forward-pass-backend)).
 `evaluation/kv_shared.py` asks each request both ways, with the tokens read and with every token
-through every layer as before, alternating which way goes first. With every token, one question
-takes what it takes on `main`, 354 against 352 ms on a 256-token state and 1,163 against 1,187 ms
-on a 1,024-token one.
+through every layer as before, alternating which way goes first. With every token, a question
+takes what it takes on `main` (timed separately with E2B on MPS and one question, 354 against
+352 ms on a 256-token state and 1,163 against 1,187 ms on a 1,024-token one). Each request is a
+policy document of the given length with one choice question, or with a choice, a yes/no and a
+score question.
 
-**The answers are the same.** On E2B's golden vectors, every request with a state under 8,192
-tokens (442 of 490 requests, 1,282 questions) gets the same top option both ways on all but one
-question, an exact tie at 0.445 when every token runs. The probabilities differ by 0.0017 on
-average and by 0.016 at most. Both ways conform to the golden vectors (`tests/core_conformance.py`),
-with top-1 agreement 0.993 for the tokens read and 0.992 for every token, and a mean |dp| of 0.0032
-each. On E4B's 418 requests under 4,096 tokens (1,210 questions), the two ways agree on every top
-option, with a mean |dp| of 0.0008 between them, and both agree with the golden vectors on 0.998 of
-the questions at a mean |dp| of 0.0018. On the CPU in float32, the requests below give the same
-rounded answers both ways.
+**The answers are the same.** JevBench's 231 public tasks (the harness at `1bcc55e`, run against
+`strands-decider serve` with the same command as `evaluation/jevbench/jevbench.sh`, by hand,
+because that script takes v1 checkpoints only), served once by `main` and once by the branch.
 
-**E2B is 2.0 to 2.7 times faster on MPS.** Each request is a policy document of the given length
-with one choice question, or with a choice, a yes/no and a score question. Medians of 7 warm runs.
+| model and device | correct on main | correct on the branch | same answer | Brier, main and branch | ECE, main and branch |
+| --- | ---: | ---: | ---: | --- | --- |
+| E2B, M3 Pro (MPS) | 202 of 231 | 202 of 231 | 231 of 231 | 0.1878, 0.1878 | 0.0603, 0.0603 |
+| E2B, L4 | 202 of 231 | 202 of 231 | 231 of 231 | 0.1879, 0.1878 | 0.0611, 0.0603 |
+| E4B, L4 | 204 of 231 | 204 of 231 | 231 of 231 | 0.1579, 0.1578 | 0.0274, 0.0274 |
+
+Each pair gives the same answer on every task, and 202 and 204 are the E2B and E4B v2 cards'
+87.4 and 88.3. On the golden vectors on an L4, both ways conform (`tests/core_conformance.py`).
+On the 1,426 questions of all 490 E2B requests, up to 32,768 tokens, the top option agrees 0.994
+of the time with the tokens read and 0.995 with every token, at a mean |dp| of 0.0033 for both.
+On the 1,354 questions of the 466 E4B requests under 16,384 tokens, it agrees 0.995 and 0.997 of
+the time, at 0.0021 and 0.0020. Every question where either way leaves the golden top option is a
+close call, with a golden top probability of 0.9 or less.
+
+**On a GPU, E2B is up to 2.4 times faster and E4B up to 1.7 times.** One NVIDIA L4 (a SageMaker
+ml.g6.12xlarge) in bf16, with torch 2.7.1, CUDA 12.8 and transformers 5.19.0, medians of 7 warm
+runs.
+
+E2B on the L4.
 
 | state tokens | questions | input tokens | every token | tokens read | speedup |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 | 1 | 173 | 183 ms | 91 ms | 2.02x |
-| 64 | 3 | 331 | 352 ms | 179 ms | 1.97x |
-| 256 | 1 | 365 | 354 ms | 149 ms | 2.37x |
-| 256 | 3 | 523 | 543 ms | 245 ms | 2.21x |
-| 1,024 | 1 | 1,133 | 1,163 ms | 438 ms | 2.66x |
-| 1,024 | 3 | 1,291 | 1,356 ms | 546 ms | 2.48x |
-| 4,096 | 1 | 4,205 | 6,730 ms | 2,659 ms | 2.53x |
-| 4,096 | 3 | 4,363 | 7,156 ms | 2,871 ms | 2.49x |
+| 64 | 1 | 173 | 51 ms | 50 ms | 1.01x |
+| 64 | 3 | 331 | 96 ms | 76 ms | 1.27x |
+| 256 | 1 | 365 | 54 ms | 51 ms | 1.04x |
+| 256 | 3 | 523 | 100 ms | 77 ms | 1.31x |
+| 1,024 | 1 | 1,133 | 134 ms | 68 ms | 1.96x |
+| 1,024 | 3 | 1,291 | 177 ms | 94 ms | 1.90x |
+| 4,096 | 1 | 4,205 | 658 ms | 276 ms | 2.39x |
+| 4,096 | 3 | 4,363 | 731 ms | 325 ms | 2.25x |
+| 16,384 | 1 | 16,493 | 4,750 ms | 1,954 ms | 2.43x |
+| 16,384 | 3 | 16,651 | 4,993 ms | 2,132 ms | 2.34x |
 
-**And 1.7 to 2.7 times faster on the CPU**, medians of 3 warm runs.
+E4B on the L4.
 
 | state tokens | questions | input tokens | every token | tokens read | speedup |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 | 1 | 173 | 778 ms | 442 ms | 1.76x |
-| 64 | 3 | 331 | 1,447 ms | 838 ms | 1.73x |
-| 256 | 1 | 365 | 1,322 ms | 617 ms | 2.14x |
-| 256 | 3 | 523 | 2,058 ms | 1,038 ms | 1.98x |
-| 1,024 | 1 | 1,133 | 3,719 ms | 1,390 ms | 2.68x |
-| 1,024 | 3 | 1,291 | 4,517 ms | 1,870 ms | 2.42x |
-| 2,048 | 1 | 2,157 | 7,739 ms | 2,850 ms | 2.71x |
-| 2,048 | 3 | 2,315 | 8,681 ms | 3,285 ms | 2.64x |
+| 64 | 1 | 173 | 75 ms | 74 ms | 1.01x |
+| 64 | 3 | 331 | 129 ms | 101 ms | 1.28x |
+| 256 | 1 | 365 | 95 ms | 79 ms | 1.20x |
+| 256 | 3 | 523 | 161 ms | 118 ms | 1.37x |
+| 1,024 | 1 | 1,133 | 275 ms | 185 ms | 1.48x |
+| 1,024 | 3 | 1,291 | 346 ms | 234 ms | 1.48x |
+| 4,096 | 1 | 4,205 | 1,265 ms | 766 ms | 1.65x |
+| 4,096 | 3 | 4,363 | 1,364 ms | 842 ms | 1.62x |
+| 16,384 | 1 | 16,493 | 7,198 ms | 4,232 ms | 1.70x |
+| 16,384 | 3 | 16,651 | 7,499 ms | 4,479 ms | 1.67x |
 
-**E4B is 1.5 to 1.7 times faster on MPS**, measured the same way with its weights loaded straight
+A short request with one question gains little on a GPU, where fixed costs take most of its time.
+A request with several questions gains even at 64 tokens, because its state's pass skips the
+shared layers whole.
+
+**Memory stays the same.** E4B with three questions on a 16,384-token state peaks at 17.15 GiB
+both ways, 14.23 GiB of it the weights and buffers. After five more such requests in a row,
+14.24 GiB stays allocated, the same as after one.
+
+**On a Mac, E2B is 2.0 to 2.7 times faster on MPS and 1.8 to 2.9 times on the CPU.** An M3 Pro
+(36 GB) running macOS 26.7.3, with torch 2.15.0 and transformers 5.27.1, in bf16 on MPS and in
+float32 on the CPU, the backend's default on each device.
+
+E2B on MPS, medians of 7.
+
+| state tokens | questions | input tokens | every token | tokens read | speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 1 | 173 | 186 ms | 92 ms | 2.03x |
+| 64 | 3 | 331 | 358 ms | 156 ms | 2.30x |
+| 256 | 1 | 365 | 357 ms | 151 ms | 2.36x |
+| 256 | 3 | 523 | 545 ms | 224 ms | 2.44x |
+| 1,024 | 1 | 1,133 | 1,137 ms | 427 ms | 2.66x |
+| 1,024 | 3 | 1,291 | 1,334 ms | 510 ms | 2.61x |
+| 4,096 | 1 | 4,205 | 6,629 ms | 2,607 ms | 2.54x |
+| 4,096 | 3 | 4,363 | 7,003 ms | 2,783 ms | 2.52x |
+
+E2B on the CPU, medians of 3.
+
+| state tokens | questions | input tokens | every token | tokens read | speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 1 | 173 | 780 ms | 439 ms | 1.78x |
+| 64 | 3 | 331 | 1,462 ms | 660 ms | 2.21x |
+| 256 | 1 | 365 | 1,387 ms | 659 ms | 2.11x |
+| 256 | 3 | 523 | 2,058 ms | 865 ms | 2.38x |
+| 1,024 | 1 | 1,133 | 3,919 ms | 1,506 ms | 2.60x |
+| 1,024 | 3 | 1,291 | 4,818 ms | 1,692 ms | 2.85x |
+| 2,048 | 1 | 2,157 | 7,869 ms | 2,966 ms | 2.65x |
+| 2,048 | 3 | 2,315 | 8,900 ms | 3,109 ms | 2.86x |
+
+E4B on MPS is 1.5 to 1.7 times faster, measured the same way with its weights loaded straight
 onto the GPU, so that the load fits in 36 GB beside other apps. One question on a 64-token state
-takes 251 ms against 367 ms, and on a 4,096-token state 6.7 s against 11.4 s.
+takes 241 against 360 ms, and on a 4,096-token state 6.4 against 11.0 s.
 
 The skipped layers do 70% of the multiply-adds in E2B's linear layers and 42% in E4B's, which
 caps the gain near 3.3 and 1.7 times. Short prompts fall short of it because each pass has fixed
@@ -639,8 +692,8 @@ python evaluation/kv_shared.py latency StrandsAgents/strands-decider-E2B-gemma4-
   --device mps --out mps.json
 python evaluation/kv_shared.py latency StrandsAgents/strands-decider-E2B-gemma4-v2-2611 \
   --device cpu --lengths 64,256,1024,2048 --reps 3 --warmup 1 --out cpu.json
+python evaluation/kv_shared.py latency StrandsAgents/strands-decider-E4B-gemma4-v2-2611 \
+  --device cuda --lengths 64,256,1024,4096,16384 --out cuda-e4b.json
 python evaluation/kv_shared.py goldens StrandsAgents/strands-decider-E2B-gemma4-v2-2611 \
-  --device mps --max-state 8192 --out goldens.json
-python evaluation/kv_shared.py goldens StrandsAgents/strands-decider-E4B-gemma4-v2-2611 \
-  --device mps --max-state 4096 --out goldens-e4b.json
+  --device cuda --out goldens.json
 ```
