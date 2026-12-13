@@ -576,3 +576,71 @@ python evaluation/device_parity.py StrandsAgents/strands-decider-2B-hobson-v19 \
   --device cpu --device mps --device mlx --out parity.json
 ```
 
+## Skipping what no answer reads in v2 E2B and E4B
+
+Measured on an M3 Pro (36 GB) running macOS 26.7.3, with torch 2.15.0 and transformers 5.27.1,
+`StrandsAgents/strands-decider-E2B-gemma4-v2-2611` in bf16 on MPS and in float32 on the CPU, the
+transformers backend's default on each device. The KV-shared layers of E2B and E4B run only the
+last two tokens of each prompt
+([The v2 inference flow](../designs/inference-flow.md#6-decoder-forward-pass-backend)).
+`evaluation/kv_shared.py` asks each request both ways, with the tokens read and with every token
+through every layer as before, alternating which way goes first. With every token, one question
+takes what it takes on `main`, 354 against 352 ms on a 256-token state and 1,163 against 1,187 ms
+on a 1,024-token one.
+
+**The answers are the same.** On E2B's golden vectors, every request with a state under 8,192
+tokens (442 of 490 requests, 1,282 questions) gets the same top option both ways on all but one
+question, an exact tie at 0.445 when every token runs. The probabilities differ by 0.0017 on
+average and by 0.016 at most. Both ways conform to the golden vectors (`tests/core_conformance.py`),
+with top-1 agreement 0.993 for the tokens read and 0.992 for every token, and a mean |dp| of 0.0032
+each. On E4B's 418 requests under 4,096 tokens (1,210 questions), the two ways agree on every top
+option, with a mean |dp| of 0.0008 between them, and both agree with the golden vectors on 0.998 of
+the questions at a mean |dp| of 0.0018. On the CPU in float32, the requests below give the same
+rounded answers both ways.
+
+**E2B is 2.0 to 2.7 times faster on MPS.** Each request is a policy document of the given length
+with one choice question, or with a choice, a yes/no and a score question. Medians of 7 warm runs.
+
+| state tokens | questions | input tokens | every token | tokens read | speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 1 | 173 | 183 ms | 91 ms | 2.02x |
+| 64 | 3 | 331 | 352 ms | 179 ms | 1.97x |
+| 256 | 1 | 365 | 354 ms | 149 ms | 2.37x |
+| 256 | 3 | 523 | 543 ms | 245 ms | 2.21x |
+| 1,024 | 1 | 1,133 | 1,163 ms | 438 ms | 2.66x |
+| 1,024 | 3 | 1,291 | 1,356 ms | 546 ms | 2.48x |
+| 4,096 | 1 | 4,205 | 6,730 ms | 2,659 ms | 2.53x |
+| 4,096 | 3 | 4,363 | 7,156 ms | 2,871 ms | 2.49x |
+
+**And 1.7 to 2.7 times faster on the CPU**, medians of 3 warm runs.
+
+| state tokens | questions | input tokens | every token | tokens read | speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 1 | 173 | 778 ms | 442 ms | 1.76x |
+| 64 | 3 | 331 | 1,447 ms | 838 ms | 1.73x |
+| 256 | 1 | 365 | 1,322 ms | 617 ms | 2.14x |
+| 256 | 3 | 523 | 2,058 ms | 1,038 ms | 1.98x |
+| 1,024 | 1 | 1,133 | 3,719 ms | 1,390 ms | 2.68x |
+| 1,024 | 3 | 1,291 | 4,517 ms | 1,870 ms | 2.42x |
+| 2,048 | 1 | 2,157 | 7,739 ms | 2,850 ms | 2.71x |
+| 2,048 | 3 | 2,315 | 8,681 ms | 3,285 ms | 2.64x |
+
+**E4B is 1.5 to 1.7 times faster on MPS**, measured the same way with its weights loaded straight
+onto the GPU, so that the load fits in 36 GB beside other apps. One question on a 64-token state
+takes 251 ms against 367 ms, and on a 4,096-token state 6.7 s against 11.4 s.
+
+The skipped layers do 70% of the multiply-adds in E2B's linear layers and 42% in E4B's, which
+caps the gain near 3.3 and 1.7 times. Short prompts fall short of it because each pass has fixed
+costs. Long ones fall short because attention over the state, which grows with the square of its
+length, stays in the layers that keep every token.
+
+```bash
+python evaluation/kv_shared.py latency StrandsAgents/strands-decider-E2B-gemma4-v2-2611 \
+  --device mps --out mps.json
+python evaluation/kv_shared.py latency StrandsAgents/strands-decider-E2B-gemma4-v2-2611 \
+  --device cpu --lengths 64,256,1024,2048 --reps 3 --warmup 1 --out cpu.json
+python evaluation/kv_shared.py goldens StrandsAgents/strands-decider-E2B-gemma4-v2-2611 \
+  --device mps --max-state 8192 --out goldens.json
+python evaluation/kv_shared.py goldens StrandsAgents/strands-decider-E4B-gemma4-v2-2611 \
+  --device mps --max-state 4096 --out goldens-e4b.json
+```
