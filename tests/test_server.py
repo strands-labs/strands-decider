@@ -135,6 +135,34 @@ def test_sagemaker_paths_alias_the_api():
         assert client.post("/invocations", json=bad).status_code == 422
 
 
+@pytest.mark.parametrize("api_key", [None, "", "s3cret"])
+def test_an_api_key_guards_inference_and_leaves_health_open(api_key):
+    """With a key, both inference paths answer 401 unless the request carries `Bearer <key>`;
+    /health and /ping stay open for probes. Without one, or with an empty one, nothing is asked."""
+    app = server.create_app(
+        "checkpoints/strands-decider-test",
+        device="cpu",
+        warmup=False,
+        build_engine=_StubEngine,
+        api_key=api_key,
+    )
+    body = {"state": "x", "questions": {"q": {"type": "noul", "instructions": "Yes?"}}}
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/ping").status_code == 200
+        for path in ("/v1/systemone", "/invocations"):
+            if not api_key:
+                assert client.post(path, json=body).status_code == 200
+                continue
+            for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "s3cret"},
+                            {"Authorization": "Basic s3cret"}):  # fmt: skip
+                r = client.post(path, json=body, headers=headers)
+                assert r.status_code == 401, headers
+                assert r.headers["www-authenticate"] == "Bearer"
+            ok = client.post(path, json=body, headers={"Authorization": "bearer s3cret"})
+            assert ok.status_code == 200, ok.text
+
+
 def test_documented_payload_round_trips(client):
     r = client.post(
         "/v1/systemone",

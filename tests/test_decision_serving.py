@@ -233,6 +233,22 @@ def test_serve_command_options(ckpt, tmp_path, monkeypatch):
     assert len(started) == 2
 
 
+def test_serve_reads_the_api_key_from_the_environment(ckpt, monkeypatch):
+    """STRANDS_DECIDER_API_KEY guards a model checkpoint's inference paths, not its health."""
+    import uvicorn
+
+    started = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: started.append(app))
+    monkeypatch.setenv(server.API_KEY_ENV, "s3cret")
+    code, out = _cli("serve", str(ckpt), "--device", "cpu", "--no-warmup")
+    assert code == 0 and f"{server.API_KEY_ENV} required" in out, out
+    with TestClient(started[0]) as client:
+        assert client.get("/ping").status_code == 200
+        assert client.post("/v1/systemone", json=request()).status_code == 401
+        auth = {"Authorization": "Bearer s3cret"}
+        assert client.post("/invocations", json=request(), headers=auth).status_code == 200
+
+
 def test_serve_takes_a_max_length(ckpt, caplog):
     """`--max-length` is the longest prompt served, in place of max_length_validated (8192
     here): a prompt of that many tokens is answered and a longer one refused, never truncated,

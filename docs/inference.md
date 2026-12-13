@@ -58,6 +58,31 @@ Metal through mlx-lm.
 | `--device mlx` | `pip install "strands-decider[mlx]"` | Apple silicon GPU through mlx-lm. |
 | `--device cpu` | `pip install strands-decider` | CPU-only hosts. |
 
+### Authentication
+
+The server checks no credentials by default. To require an API key on
+`POST /v1/systemone` and `POST /invocations`, set `STRANDS_DECIDER_API_KEY`
+before starting it, and send the key as a bearer token:
+
+```bash
+export STRANDS_DECIDER_API_KEY="$(openssl rand -hex 32)"
+strands-decider serve StrandsAgents/strands-decider-E2B-gemma4-v1-2610 --port 8000
+
+curl -s localhost:8000/v1/systemone -H "Authorization: Bearer $STRANDS_DECIDER_API_KEY" \
+  -H 'content-type: application/json' -d '{"state": "…", "questions": {…}}'
+```
+
+A request with a missing or wrong key gets `401`. `/health` and `/ping` stay
+open, so load balancers and SageMaker health checks need no key. An empty
+value leaves the check off. The key is read from the environment, not a flag,
+so it does not appear in the process list.
+
+The key travels in plain text unless the connection is encrypted: put the
+server behind TLS (a reverse proxy, a load balancer or an API gateway) before
+exposing it beyond localhost. It is one shared key, not user accounts or
+roles; behind SageMaker or AgentCore Runtime, which authenticate callers
+themselves, leave it unset.
+
 ## Flags worth knowing
 
 - `--vision` loads the vision tower on the v1 Qwen3.5 checkpoint so requests

@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import collections
 import contextlib
+import hmac
 import io
 import logging
 import os
@@ -39,6 +40,28 @@ from .schema import (
 )
 
 logger = logging.getLogger(__name__)
+
+API_KEY_ENV = "STRANDS_DECIDER_API_KEY"
+
+
+def _require_api_key(api_key: str | None) -> list:
+    """The dependencies for the inference routes: none without a key, else one that refuses a
+    request whose `Authorization` header is not `Bearer <key>` with 401. /health and /ping stay
+    open, so load balancers and SageMaker can probe without the key."""
+    if not api_key:
+        return []
+    expected = api_key.encode()
+
+    async def check(request: Request) -> None:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip().encode(), expected):
+            raise HTTPException(
+                status_code=401,
+                detail="missing or invalid API key",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    return [Depends(check)]
 
 
 def _needs_serialisation(device: str) -> bool:
@@ -240,6 +263,7 @@ def create_app(
     queue_timeout: float = 60.0,
     revision: str | None = None,
     max_length: int | None = None,
+    api_key: str | None = None,
 ) -> FastAPI:
     if max_concurrency is not None and max_concurrency < 1:
         raise ValueError("--max-concurrency must be at least 1")
@@ -282,7 +306,7 @@ def create_app(
         )
         if warmup:  # before uvicorn binds the listener
             _warm_up_decision(engine)
-        return _decision_app(engine, checkpoint)
+        return _decision_app(engine, checkpoint, api_key=api_key)
     for flag, value in (
         ("--dtype", dtype),
         ("--quantization", quantization),
@@ -422,8 +446,10 @@ def create_app(
 
     # The engine runs in a worker thread. With --max-concurrency N, at most N requests run at
     # once and the rest wait on the event loop, holding no thread and no GPU memory.
-    @app.post("/v1/systemone", response_model=SystemOneResponse)
-    @app.post("/invocations", response_model=SystemOneResponse)
+    auth = _require_api_key(api_key)
+
+    @app.post("/v1/systemone", response_model=SystemOneResponse, dependencies=auth)
+    @app.post("/invocations", response_model=SystemOneResponse, dependencies=auth)
     async def systemone(
         request: SystemOneRequest, http: Request, eng: SystemOneEngine = Depends(get_engine)
     ) -> JSONResponse:
@@ -476,7 +502,7 @@ def _warm_up_decision(engine: DecisionEngine) -> None:
     logger.debug("warmed up in %.1f s", time.perf_counter() - started)
 
 
-def _decision_app(engine: DecisionEngine, checkpoint: str) -> FastAPI:
+def _decision_app(engine: DecisionEngine, checkpoint: str, api_key: str | None = None) -> FastAPI:
     """A model checkpoint on v1's paths, with v1's responses. The engine bounds its own
     concurrency, after its refusals and with a timeout (503), and its backend takes turns on MPS,
     so the app adds no limiter and no lock."""
@@ -492,8 +518,10 @@ def _decision_app(engine: DecisionEngine, checkpoint: str) -> FastAPI:
     async def health() -> dict:
         return {"status": "ok", "checkpoint": checkpoint, **engine.describe()}
 
-    @app.post("/v1/systemone", response_model=SystemOneResponse)
-    @app.post("/invocations", response_model=SystemOneResponse)
+    auth = _require_api_key(api_key)
+
+    @app.post("/v1/systemone", response_model=SystemOneResponse, dependencies=auth)
+    @app.post("/invocations", response_model=SystemOneResponse, dependencies=auth)
     async def systemone(http: Request) -> JSONResponse:
         try:
             # The core's request model, not v1's: v1's would drop `audio`, which the core

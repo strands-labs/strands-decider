@@ -165,10 +165,13 @@ def serve_cmd(
         help="Answer every request shape once before serving, so no request waits for a compile.",
     ),
 ) -> None:
-    """Serve POST /v1/systemone. JevBench's typesafe adapter runs against it unchanged."""
+    """Serve POST /v1/systemone. JevBench's typesafe adapter runs against it unchanged.
+
+    Set STRANDS_DECIDER_API_KEY to require `Authorization: Bearer <key>` on inference requests.
+    """
     import uvicorn
 
-    from .server import create_app
+    from .server import API_KEY_ENV, create_app
 
     selected_device = resolve_device(device)
     try:  # before anything is announced: the arguments' checks, and a model checkpoint's load
@@ -191,10 +194,14 @@ def serve_cmd(
             queue_timeout=queue_timeout,
             revision=revision,
             max_length=max_length,
+            api_key=os.environ.get(API_KEY_ENV) or None,
         )
     except ValueError as e:
         raise typer.BadParameter(str(e)) from e
-    console.print(f"[green]serving[/] {checkpoint} on http://{host}:{port} ({selected_device})")
+    auth = f", {API_KEY_ENV} required" if os.environ.get(API_KEY_ENV) else ""
+    console.print(
+        f"[green]serving[/] {checkpoint} on http://{host}:{port} ({selected_device}{auth})"
+    )
     # Single worker: the model owns the GPU, and forking more would just duplicate it.
     uvicorn.run(app_, host=host, port=port, workers=1)
 
