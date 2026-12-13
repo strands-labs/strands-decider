@@ -24,8 +24,9 @@ PYTHONPATH=src uv run --project benchmark python -m benchmark.runner summarize R
 ## Interpreting the standard graphs
 
 The throughput graph answers whether added concurrency raises throughput and where the best
-observed point occurs. Its request type is fixed: 1,024-token choice requests with four questions
-and four options.
+observed point occurs. Its request type is fixed: 256-token choice requests with four questions
+and four options. When the target is below the smallest request the server can render, the title
+shows the server-reported input tokens with the target in parentheses.
 
 The latency graph answers how serial request latency changes across the calibrated, equal-weight
 256-, 1,024-, 2,048-, and 4,096-token request shapes. It uses p50 at concurrency 1, one line per

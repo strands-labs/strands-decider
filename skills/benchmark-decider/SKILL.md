@@ -31,7 +31,8 @@ Keep the workload and measurement settings fixed when evaluating an inference ch
 
 - synthetic input targets: 256, 1,024, 2,048, and 4,096 server-reported tokens per request;
 - four choice questions per request, with four options each;
-- throughput uses a fixed 1,024-token request shape;
+- throughput uses a fixed 256-token request shape (the server-reported count is higher when the
+  minimal synthetic request already exceeds 256 tokens; the runner warns);
 - serial latency uses an equal mix of 256-, 1,024-, 2,048-, and 4,096-token requests;
 - 50% repeated and 50% unique request states;
 - closed-loop concurrency only;
