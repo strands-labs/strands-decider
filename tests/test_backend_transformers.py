@@ -244,8 +244,8 @@ def test_no_layer_gets_a_dense_mask(backends, ckpt, sdpa_calls):
     """A full pass runs the state's queries over its keys, then the question's over every key,
     unmasked. Over a reused state, a batch with padding masks key columns, a row per question.
     The KV-shared layers run each prompt's last two tokens alone, unmasked in a full pass and under
-    the batch's key mask over a reused state. No n x n mask, which is what lets a longer state
-    fit."""
+    the batch's key mask over a reused state, and the state's own pass stops before them. No n x n
+    mask, which is what lets a longer state fit."""
     full, reuse = backends
     state, questions, _ = _prompt(ckpt, request())
     s, (own, shared) = len(state), _layers(full)
@@ -257,12 +257,10 @@ def test_no_layer_gets_a_dense_mask(backends, ckpt, sdpa_calls):
     sdpa_calls.clear()
     reuse.forward(state, questions)
     layers = own + shared
-    assert [call[1:] for call in sdpa_calls[:layers]] == [(s, s, None)] * own + [
-        (2, s, None)
-    ] * shared
+    assert [call[1:] for call in sdpa_calls[:own]] == [(s, s, None)] * own
     for b, batch in enumerate([questions[:2], questions[2:]]):
         width = max(map(len, batch))
-        for layer, (rows, q, k, mask) in enumerate(sdpa_calls[layers * (b + 1) : layers * (b + 2)]):
+        for layer, (rows, q, k, mask) in enumerate(sdpa_calls[own + layers * b :][:layers]):
             assert (rows, q, k) == (len(batch), width if layer < own else 2, s + width)
             sees = torch.ones(len(batch), s + width, dtype=torch.bool)
             for row, x in enumerate(batch):  # the state and its own question, never the padding
@@ -356,19 +354,21 @@ def _every_token(monkeypatch):
 
 
 def test_the_kv_shared_layers_run_only_the_last_two_tokens(two_shared, layer_queries):
-    """In a full pass, the state's pass and two question batches over it, one of them padded, the
-    first two layers run every token and the two KV-shared layers each prompt's last two."""
+    """In a full pass and in two question batches over a reused state, one of them padded, the
+    first two layers run every token and the two KV-shared layers each prompt's last two. The
+    state's own pass, whose final states nothing reads, stops after the first two layers."""
     full = load_backend(str(two_shared), reuse_state=False)
     state, questions, _ = _prompt(two_shared, request())
     full.forward(state, questions[:1])
     _reusing(full, max_batch=2).forward(state, questions)
-    widths = [
-        len(state) + len(questions[0]),
-        len(state),
-        max(map(len, questions[:2])),
-        len(questions[2]),
+    passes = [
+        (len(state) + len(questions[0]), range(4)),  # the full pass
+        (len(state), range(2)),  # the state's pass, which stops at the first KV-shared layer
+        (max(map(len, questions[:2])), range(4)),  # the padded batch
+        (len(questions[2]), range(4)),
     ]
-    assert layer_queries == [(layer, w if layer < 2 else 2) for w in widths for layer in range(4)]
+    want = [(layer, n if layer < 2 else 2) for n, layers in passes for layer in layers]
+    assert layer_queries == want
     assert skip_unread_tokens(full.model) == 2  # hooked once, at load
 
 

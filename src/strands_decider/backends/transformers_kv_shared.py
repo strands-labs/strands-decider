@@ -8,9 +8,10 @@ tokens' work in those layers is thrown away. That is about 70% of the multiply-a
 linear layers, as those layers' MLPs are twice as wide, and about 42% of E4B's.
 
 `skip_unread_tokens` hooks those layers so that, inside `reading`, they run only the tokens read
-and give them the states that a pass of every token gives. transformers does the same for
-generation (`logits_to_keep`, from 5.23), but only for the last tokens of every row and not under
-the backend's masks. The 12B, 26B-A4B and 31B share no keys and values and are left as they are.
+and give them the states that a pass of every token gives. A pass that reads nothing, the
+state's pass before its questions, stops before them. transformers does the same for generation
+(`logits_to_keep`, from 5.23), but only for the last tokens of every row and not under the
+backend's masks. The 12B, 26B-A4B and 31B share no keys and values and are left as they are.
 """
 
 from __future__ import annotations
@@ -32,11 +33,18 @@ _HOOKED = "_strands_decider_kv_shared_layers"
 
 @dataclass
 class Reads:
-    """The tokens of each row that a pass reads, [rows, k] indices, and whether the model's
-    KV-shared layers took them, so that its last hidden state holds those k tokens alone."""
+    """The tokens of each row that a pass reads, [rows, k] indices. `taken` says whether the
+    model's KV-shared layers took them, so that its last hidden state holds those k tokens alone,
+    and `stopped` whether the pass, reading none, stopped at the first KV-shared layer."""
 
     tokens: torch.Tensor
     taken: bool = False
+    stopped: bool = False
+
+
+class _NothingRead(Exception):
+    """Ends a pass that reads no tokens at the model's first KV-shared layer. Every layer before
+    it has given the cache its keys and values, and no later layer adds any."""
 
 
 # The reads of the pass running on each thread, since passes may run on several threads at once.
@@ -46,11 +54,14 @@ _local = threading.local()
 @contextlib.contextmanager
 def reading(tokens: torch.Tensor) -> Iterator[Reads]:
     """Within this block, on this thread, the model's KV-shared layers, if hooked, run only
-    `tokens` ([rows, k] indices) of each row."""
+    `tokens` ([rows, k] indices) of each row. With k = 0 the pass stops before them, and the
+    block ends without the model's output."""
     reads = Reads(tokens)
     _local.reads = reads
     try:
         yield reads
+    except _NothingRead:
+        reads.stopped = True
     finally:
         _local.reads = None
 
@@ -76,15 +87,17 @@ def _keep_read_tokens(
     module: torch.nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any], *, first: bool
 ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
     """A KV-shared layer's inputs at the tokens read. The first such layer takes the hidden
-    states, which leave it with the tokens read alone, and every one takes its per-layer input,
-    rotary embeddings, positions and mask. The keys and values it attends with are an earlier
-    layer's, over every token, untouched."""
+    states, which leave it with the tokens read alone, or ends a pass that reads none. Every one
+    takes its per-layer input, rotary embeddings, positions and mask at those tokens. The keys and
+    values it attends with are an earlier layer's, over every token, untouched."""
     reads: Reads | None = getattr(_local, "reads", None)
     if reads is None:
         return None
     tokens = reads.tokens
     hidden, per_layer_input, *rest = args
     if first:
+        if tokens.shape[1] == 0:
+            raise _NothingRead
         hidden, reads.taken = _take(hidden, tokens), True
     cos, sin = kwargs["position_embeddings"]
     kwargs = {

@@ -218,6 +218,7 @@ class TransformersBackend:
         self._devices = sorted({str(p.device) for p in model.parameters()})
         text = model.config.get_text_config()
         self._layer_types = sorted(set(text.layer_types))
+        self._hidden_size = int(text.hidden_size)
         self._pad_id = int(text.pad_token_id or 0)
         self._turns: contextlib.AbstractContextManager[Any] = (
             _MPS_TURNS if self.device.type == "mps" else contextlib.nullcontext()
@@ -281,8 +282,9 @@ class TransformersBackend:
         `mask`, at each row's tokens `read` ([rows, k] indices), as [rows, k, hidden]. A mask per
         layer type replaces Gemma 4's own, so its causal rule, its sliding windows and its
         bidirectional image blocks all go. The KV-shared layers, where the model has them, run
-        only the tokens read."""
-        with reading(torch.tensor(read, device=self.device)) as reads:
+        only the tokens read, and a pass that reads none (k = 0) stops before them."""
+        tokens = torch.tensor(read, dtype=torch.long, device=self.device)
+        with reading(tokens) as reads:
             out = self.model.model(
                 input_ids=ids,
                 attention_mask={t: mask for t in self._layer_types},
@@ -291,9 +293,11 @@ class TransformersBackend:
                 use_cache=cache is not None,
                 **(pixels or {}),
             )
+        if reads.stopped:
+            return torch.empty(len(read), 0, self._hidden_size, device=self.device)
         hidden: torch.Tensor = out.last_hidden_state
         if not reads.taken:  # every token ran through every layer
-            index = reads.tokens.to(hidden.device)[..., None].expand(-1, -1, hidden.shape[-1])
+            index = tokens.to(hidden.device)[..., None].expand(-1, -1, hidden.shape[-1])
             hidden = hidden.gather(1, index)
         return hidden
 
@@ -310,13 +314,14 @@ class TransformersBackend:
         self, state: list[int], questions: list[list[int]], pixels: dict[str, torch.Tensor]
     ) -> list[torch.Tensor]:
         """The state once, then the questions in batches over its keys and values. The state
-        never attends to a question, so its keys and values are the same for every question,
-        and its own final states are never read."""
+        never attends to a question, so its keys and values are the same for every question.
+        Nothing reads the state's own final states, so its pass reads no tokens, and stops before
+        the KV-shared layers, which add no keys or values."""
         s = len(state)
         cache = StateCache()
         ids = torch.tensor([state], device=self.device)
         positions = torch.arange(s, device=self.device).view(1, -1)
-        self._decode(ids, None, positions, _last_tokens([s]), cache, pixels)
+        self._decode(ids, None, positions, [[]], cache, pixels)
         cache.freeze(s)
         return [row for qs in self._batches(s, questions) for row in self._question_pass(cache, qs)]
 
