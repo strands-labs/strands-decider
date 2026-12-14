@@ -41,6 +41,47 @@ def warn_on_fail(label: str) -> Iterator[None]:
         print(f"{label} cleanup warning: {error}", file=sys.stderr, flush=True)
 
 
+def check_vpc_block_public_access(ec2: Any, region: str) -> None:
+    """Fail-fast when account-level VPC Block Public Access would strand the SSM session.
+
+    ``block-ingress`` and ``block-bidirectional`` both drop return traffic for the SSM agent's
+    outbound calls to ``ssm.<region>.amazonaws.com`` through the IGW, so the instance never
+    registers and `send_command` returns ``InvalidInstanceId``. ``describe_vpc_block_public_access_options``
+    is a free read and surfaces an exclusion the operator can add before paying for compute.
+    """
+    try:
+        options = ec2.describe_vpc_block_public_access_options()["VpcBlockPublicAccessOptions"]
+    except ClientError as error:
+        # Older boto3 or regions without BPA: don't block on a feature probe.
+        print(f"vpc block-public-access check skipped: {error}", file=sys.stderr, flush=True)
+        return
+    mode = options.get("InternetGatewayBlockMode", "off")
+    if mode == "off":
+        return
+    vpcs = ec2.describe_vpcs(Filters=[{"Name": "is-default", "Values": ["true"]}])["Vpcs"]
+    if len(vpcs) != 1:
+        raise RuntimeError(f"expected one default VPC, found {len(vpcs)}")
+    vpc_id = vpcs[0]["VpcId"]
+    exclusions = ec2.describe_vpc_block_public_access_exclusions().get(
+        "VpcBlockPublicAccessExclusions", []
+    )
+    allowed = {"allow-bidirectional", "allow-egress"}
+    for exclusion in exclusions:
+        if exclusion.get("ResourceArn", "").endswith(f":vpc/{vpc_id}") and (
+            exclusion.get("InternetGatewayExclusionMode") in allowed
+            and exclusion.get("State") == "create-complete"
+        ):
+            return
+    raise RuntimeError(
+        f"VPC Block Public Access is active in {region} (mode={mode}) and the default VPC "
+        f"{vpc_id} has no bidirectional exclusion. SSM would hang because the agent cannot "
+        f"reach ssm.{region}.amazonaws.com. Add an exclusion before retrying:\n"
+        f"  aws ec2 create-vpc-block-public-access-exclusion --region {region} \\\n"
+        f"    --vpc-id {vpc_id} --internet-gateway-exclusion-mode allow-bidirectional\n"
+        "or set the account-level option to `off` with the operator's approval."
+    )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -460,6 +501,7 @@ def main() -> int:
     lambda_client = session.client("lambda")
     s3 = session.client("s3")
     ssm = session.client("ssm")
+    check_vpc_block_public_access(ec2, region)
     suffix = uuid.uuid4().hex[:10]
     role_name = f"strands-decider-benchmark-{suffix}"
     profile_name = role_name

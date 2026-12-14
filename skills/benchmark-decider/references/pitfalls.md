@@ -62,6 +62,34 @@ improvement. Also report the latency increase required to reach peak throughput.
 Failure-free throughput matters. Timeouts, refusals, incomplete answer sets, OOMs, and server
 crashes cannot be excluded from the interpretation merely because successful requests were fast.
 
+## VPC Block Public Access
+
+An account-level VPC Block Public Access (BPA) policy set to `block-ingress` or
+`block-bidirectional` drops return traffic for the SSM agent's outbound call to
+`ssm.<region>.amazonaws.com` at the IGW. A fresh EC2 client never registers with SSM, so
+`run_on_ec2.py` hangs or returns `InvalidInstanceId`, and interactive SSH into the instance
+times out even with a correct security group. The failure looks like an EC2 problem because
+`describe-instance-status` returns `ok/ok`; the drop is above the SG and NACL layer.
+
+Verify before launching:
+
+```bash
+aws ec2 describe-vpc-block-public-access-options --region REGION
+```
+
+If `InternetGatewayBlockMode` is anything but `off`, add a bidirectional exclusion for the VPC
+the benchmark client will use (the default VPC for `run_on_ec2.py`):
+
+```bash
+aws ec2 describe-vpc-block-public-access-exclusions --region REGION
+aws ec2 create-vpc-block-public-access-exclusion --region REGION \
+    --vpc-id vpc-... --internet-gateway-exclusion-mode allow-bidirectional
+```
+
+`run_on_ec2.py` runs this check as a preflight and fails fast with the exact commands above
+when no exclusion is in place, so no EC2 or IAM resources are created against a VPC that
+cannot host a reachable SSM session.
+
 ## Baselines and artifacts
 
 The first standard run becomes the accepted baseline; later compatible runs become candidates.
