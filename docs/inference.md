@@ -157,7 +157,7 @@ The vLLM path has its own flag surface; it does not share `--device`,
   pre-allocates its KV cache sized for `N + 1`, so lowering it is the
   main way to fit a bigger model on a smaller GPU. Defaults to the
   checkpoint's `decision_config.max_length_validated`. For 31B on one
-  80 GB H100, pass `--max-length 8192`; see the limits list below.
+  80 GB H100, pass `--max-length 8192`.
 - `--max-num-batched-tokens N` caps tokens per scheduler step. Must be
   `>= --max-length + 1`; defaults to `--max-length + 1`.
 - `--max-num-seqs N` caps the number of sequences vLLM schedules
@@ -175,22 +175,6 @@ What is not a flag yet:
 - No `--tensor-parallel-size` / `--data-parallel-size` (see #202).
 - No `--vision` or `--device` — vLLM picks the one CUDA device it sees,
   and images are refused (see #203).
-
-Limits of the current release:
-
-- **Text only.** Image requests are refused. The transformers path is
-  the one that accepts images. (Follow-up: #203.)
-- **Single GPU today.** The CLI pins tensor-parallel and data-parallel
-  to 1; multi-GPU is a follow-up (#202). This caps model size to what
-  fits on one GPU with KV cache headroom.
-- **Model coverage.** Any strands-decider v2 checkpoint whose base is
-  `Gemma4ForConditionalGeneration` works — E2B, E4B, 26B-A4B, and 31B.
-  The 12B v2 checkpoint uses a different vLLM class
-  (`Gemma4UnifiedForConditionalGeneration`) and is refused at startup;
-  use `strands-decider serve` for 12B until #201 lands.
-- **31B on one 80 GB GPU.** Weights (~63 GB) leave only a few GB for KV
-  cache at the checkpoint's full 32 k context. Serve 31B on one H100
-  with `--max-length 8192` (or smaller) for now.
 
 See [designs/vllm-inference-flow](../designs/vllm-inference-flow.md) for
 how a request moves through the plugin, how the EngineCore patch makes
