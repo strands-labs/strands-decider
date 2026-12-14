@@ -212,10 +212,10 @@ def serve_vllm_cmd(
     gpu_memory_utilization: float = typer.Option(0.90, "--gpu-memory-utilization"),
     limit_concurrency: int = typer.Option(128, "--limit-concurrency"),
 ) -> None:
-    """Serve POST /v1/systemone on vLLM (text-only, needs the [vllm] extra).
+    """Serve POST /v1/systemone on vLLM (text-only, needs the 'vllm' extra).
 
     Separate from `serve` because the flag surface (vLLM engine args, text-only E2B, FlashAttention
-    only) does not overlap with the transformers/MLX backends. See docs/vllm.md.
+    only) does not overlap with the transformers/MLX backends. See docs/inference.md.
     """
     import argparse
     import os
