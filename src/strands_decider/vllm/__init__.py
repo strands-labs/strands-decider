@@ -56,4 +56,10 @@ def register() -> None:
         AttentionBackendEnum.FLASH_ATTN,
         "strands_decider.vllm.attention.FlashBackend",
     )
+    # Triton attention runs on Ampere (A100, A10G) and Ada (L40, L40S) where FlashAttention's
+    # Hopper kernels do not, and ``--attention-backend TRITON_ATTN`` can also pick it on Hopper.
+    register_backend(
+        AttentionBackendEnum.TRITON_ATTN,
+        "strands_decider.vllm.attention.TritonBackend",
+    )
     engine.install()

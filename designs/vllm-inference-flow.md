@@ -40,7 +40,7 @@ flowchart LR
         subgraph plugin[strands-decider plugin hooks]
             direction TB
             engine[EngineCore patch<br/>validate request<br/>sha256 state / question<br/>block-hash extra keys]
-            attn[PrefixBidirModelState<br/>split rows → bidir + causal<br/>FlashAttention × 2 per layer]
+            attn[PrefixBidirModelState<br/>split rows → bidir + causal<br/>FlashAttention / Triton × 2 per layer]
             head[Readout head<br/>readout.safetensors<br/>softcap · mask to code ids]
         end
 
@@ -108,7 +108,7 @@ For each step, `PrefixBidirModelState.prepare_attn` looks up each batch row's S,
 - `bidir` segments: state queries `[c, S)` attending to keys `[0, S)`, and question queries `[max(c, S), L)` attending to keys `[0, L)`. Both run non-causally.
 - `causal` segments: any row without an S, or a row that only computes the final token (an exact cache-hit repeat whose mask is already causal).
 
-The split is attached to every FlashAttention metadata object in the step. `_FlashImpl.forward` then runs FlashAttention twice per layer over the same paged KV cache — once non-causal with the bidir segments, once causal with the causal segments — slicing `query`/`output` by row indices and stitching results back. FlashAttention writes keys and values before attention reads them, so two reads on one cache are correct. Non-FlashAttention backends (Triton on Ampere/Ada) are refused at state init.
+The split is attached to every attention metadata object in the step. `_FlashImpl.forward` (on Hopper) and `_TritonImpl.forward` (on Ampere / Ada, or when `--attention-backend TRITON_ATTN` is set on Hopper) then run the backend's kernel twice per layer over the same paged KV cache — once non-causal with the bidir segments, once causal with the causal segments — slicing `query`/`output` by row indices and stitching results back. Both backends set `forward_includes_kv_cache_update = False`: keys and values are written in a separate op before attention reads them, so two reads on one cache are correct. The split logic is backend-agnostic; only the metadata dataclass and the kernel vLLM dispatches to differ. Any other backend (xFormers, FlashInfer, …) is refused at state init.
 
 ## 7. Readout (model, not core)
 
@@ -129,7 +129,7 @@ The response carries `answers`, `usage.input_tokens`, `usage.output_tokens`, `us
 ## What's not here
 
 - **Images.** Refused on this path; only the v2 server handles them.
-- **Non-bf16, Triton attention, speculative decoding, pipeline / context parallelism.** All refused by `_check_config` or the FlashAttention guard. Tensor and data parallelism are not refused, just not exposed by the CLI yet (see #202). Shape is read from the checkpoint, so non-E2B `Gemma4ForConditionalGeneration` variants work on one GPU.
+- **Non-bf16, speculative decoding, pipeline / context parallelism.** All refused by `_check_config`. Tensor and data parallelism are not refused, just not exposed by the CLI yet (see #202). Shape is read from the checkpoint, so non-E2B `Gemma4ForConditionalGeneration` variants work on one GPU. FlashAttention (Hopper) and Triton attention (Ampere, Ada, or opt-in on Hopper) are both supported; other backends (xFormers, FlashInfer, …) are refused by `PrefixBidirModelState.__init__`.
 - **12B.** The 12B v2 checkpoint uses `Gemma4UnifiedForConditionalGeneration` and is refused at startup; use the transformers backend for 12B until a Unified subclass lands.
 - **31B at full 32 k context on a single 80 GB GPU.** Weights (~63 GB) leave ~4 GB for KV, which isn't enough for `max_model_len = 32769`. Pass `--max-length 8192` to serve 31B on one H100, or wait for multi-GPU tensor-parallel support for the full context.
 - **Batching inside one request.** The decider fires one vLLM request per question; batching happens across requests in the scheduler, not inside `Decider.answer`.

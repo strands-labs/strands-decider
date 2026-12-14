@@ -176,6 +176,21 @@ What is not a flag yet:
 - No `--vision` or `--device` — vLLM picks the one CUDA device it sees,
   and images are refused (see #203).
 
+### GPUs
+
+vLLM picks FlashAttention on Hopper (H100, H200) and Triton attention on
+Ampere (A10G) and Ada (L40S). Both backends go through the same
+prefix-bidirectional split, so the server returns the same answers on
+either. Pass `--attention-backend TRITON_ATTN` to force Triton on Hopper.
+Other backends (xFormers, FlashInfer, …) are refused at startup.
+
+Tested combinations so far:
+
+- **H100:** E2B, E4B, 26B-A4B, 31B (with `--max-length 8192`).
+- **L40S (48 GB):** E2B, E4B.
+- **A10G (24 GB):** E2B. E4B does not fit at the default
+  `--max-length`; lower it to serve E4B on 24 GB.
+
 See [designs/vllm-inference-flow](../designs/vllm-inference-flow.md) for
 how a request moves through the plugin, how the EngineCore patch makes
 prefix-bidirectional attention safe for prefix caching, and what

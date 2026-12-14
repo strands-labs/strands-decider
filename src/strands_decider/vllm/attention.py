@@ -1,11 +1,15 @@
-"""The prefix_bidir mask on vLLM's FlashAttention, under Model Runner V2.
+"""The prefix_bidir mask on vLLM's FlashAttention and Triton attention, under Model Runner V2.
 
 In each step that computes prefix_bidir tokens, the model state splits the step's token rows
 (``planning``) and attaches to every KV-cache group's metadata restricted copies for one non-causal
 and one causal call, which the backend runs as vLLM's own call on their rows. Two calls per layer
-on one paged KV cache are correct because FlashAttention writes a step's keys and values in its own
+on one paged KV cache are correct because both backends write a step's keys and values in their own
 op before attention (``do_kv_cache_update``), and ``forward`` only reads them. Requests without S
 (vLLM's warm-up) and metadata without a split take vLLM's path unchanged.
+
+FlashAttention runs on Hopper and later (H100, H200). Triton runs on Ampere and Ada (A100, A10G,
+L40/L40S) and on Hopper when ``--attention-backend TRITON_ATTN`` selects it. The split logic is
+backend-agnostic; only the metadata dataclass and the kernel vLLM dispatches to differ.
 """
 
 from __future__ import annotations
@@ -22,6 +26,11 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionImpl,
     FlashAttentionMetadata,
 )
+from vllm.v1.attention.backends.triton_attn import (
+    TritonAttentionBackend,
+    TritonAttentionImpl,
+    TritonAttentionMetadata,
+)
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from . import PREFIX_END_KEY
@@ -29,13 +38,23 @@ from .planning import Segment, plan_segments
 
 #: The attribute under which a metadata object carries its step's split.
 _SPLIT = "strands_decider_split"
-#: What a restricted copy clears: FA3's ahead-of-time schedule, made for the whole batch, and the
-#: masks of features the plugin refuses.
-_CLEARED = {
-    "scheduler_metadata": None,
-    "mm_prefix_query_range_tensor": None,
-    "rswa_prefix_lens": None,
+#: Per-backend fields a restricted copy clears: the backend's AOT schedule, made for the whole
+#: batch, and the masks of features the plugin refuses. FA uses ``mm_prefix_query_range_tensor``
+#: for PrefixLM multimodal ranges; Triton uses ``mm_prefix_range`` / ``mm_prefix_range_tensor``.
+_CLEARED: dict[type, dict[str, Any]] = {
+    FlashAttentionMetadata: {
+        "scheduler_metadata": None,
+        "mm_prefix_query_range_tensor": None,
+        "rswa_prefix_lens": None,
+    },
+    TritonAttentionMetadata: {
+        "scheduler_metadata": None,
+        "mm_prefix_range": None,
+        "mm_prefix_range_tensor": None,
+        "rswa_prefix_lens": None,
+    },
 }
+_METADATA_TYPES = tuple(_CLEARED)
 
 
 class PrefixBidirModelState(DefaultModelState):
@@ -48,12 +67,12 @@ class PrefixBidirModelState(DefaultModelState):
             for name, layer in layers
             if isinstance(layer, Attention)
             and layer.attn_type == AttentionType.DECODER
-            and not isinstance(layer.impl, _FlashImpl)
+            and not isinstance(layer.impl, (_FlashImpl, _TritonImpl))
         )
-        if other:  # vLLM picks Triton attention on Ampere and Ada, and --attention-backend can too
+        if other:  # another backend --attention-backend selected, or a layer vLLM routed elsewhere
             raise ValueError(
-                f"strands-decider: attention layers {other[:3]}... are not on FLASH_ATTN, which "
-                "runs the prefix_bidir mask"
+                f"strands-decider: attention layers {other[:3]}... are not on FLASH_ATTN or "
+                "TRITON_ATTN, which run the prefix_bidir mask"
             )
 
     def add_request(self, req_index: int, new_req_data: Any) -> None:
@@ -89,7 +108,7 @@ class PrefixBidirModelState(DefaultModelState):
 
 def _attach(metadata: dict[str, Any], bidir: list[Segment], causal: list[Segment]) -> None:
     """Gives every distinct metadata object of the step (one per KV-cache group) its split."""
-    groups = {id(m): m for m in metadata.values() if isinstance(m, FlashAttentionMetadata)}
+    groups = {id(m): m for m in metadata.values() if isinstance(m, _METADATA_TYPES)}
     device = next(iter(groups.values())).query_start_loc.device
     calls = [_Call(bidir, device, causal=False)]
     if causal:
@@ -99,7 +118,7 @@ def _attach(metadata: dict[str, Any], bidir: list[Segment], causal: list[Segment
 
 
 class _Call:
-    """One FlashAttention call of a split step: its segments' token rows (a slice when contiguous),
+    """One attention call of a split step: its segments' token rows (a slice when contiguous),
     and the index tensors that restrict a metadata object to them, copied to the device once."""
 
     def __init__(self, segments: list[Segment], device: torch.device, *, causal: bool) -> None:
@@ -115,21 +134,21 @@ class _Call:
         token_rows, query_start_loc, self.batch_rows, keys = flat.to(
             device, non_blocking=True
         ).split([len(h) for h in host])
-        # FlashAttention takes these two in int32.
+        # FlashAttention and Triton attention both take these two in int32.
         self.query_start_loc, self.keys = query_start_loc.int(), keys.int()
         self.rows = token_rows
         self.causal = causal
         self.num_tokens, self.max_query_len = sum(lengths), max(lengths)
         self.max_keys = max(k for *_, k in segments)
 
-    def restrict(self, md: FlashAttentionMetadata) -> FlashAttentionMetadata:
+    def restrict(self, md: Any) -> Any:
         fields: dict[str, Any] = dict(
             num_actual_tokens=self.num_tokens,
             max_query_len=self.max_query_len,
             query_start_loc=self.query_start_loc,
             block_table=md.block_table.index_select(0, self.batch_rows),
             causal=self.causal,
-            **_CLEARED,
+            **_CLEARED[type(md)],
         )
         if self.causal:  # each causal segment ends its row: the row's own length, on the device
             fields.update(seq_lens=md.seq_lens.index_select(0, self.batch_rows))
@@ -165,7 +184,40 @@ class _FlashImpl(FlashAttentionImpl):
         return output
 
 
+class _TritonImpl(TritonAttentionImpl):
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: Any,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        scales = (output_scale, output_block_scale)
+        split = getattr(attn_metadata, _SPLIT, None)
+        if split is None:
+            return super().forward(
+                layer, query, key, value, kv_cache, attn_metadata, output, *scales
+            )
+        for rows, md in split:
+            q = query[rows]
+            out = torch.empty_like(q)
+            super().forward(layer, q, key, value, kv_cache, md, out, *scales)
+            output[rows] = out
+        return output
+
+
 class FlashBackend(FlashAttentionBackend):
     @staticmethod
     def get_impl_cls() -> type[FlashAttentionImpl]:
         return _FlashImpl
+
+
+class TritonBackend(TritonAttentionBackend):
+    @staticmethod
+    def get_impl_cls() -> type[TritonAttentionImpl]:
+        return _TritonImpl
