@@ -8,11 +8,20 @@ path must not require the extra.
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("vllm")
+# Skip the subtree when the real vllm is not installed. Require vllm.exceptions in particular,
+# because when `src/strands_decider/` ends up on sys.path (the pip editable install can place it
+# there), bare `import vllm` resolves to `strands_decider.vllm` and importorskip does not skip.
+pytest.importorskip("vllm.exceptions")
+
+# Set the plugin opt-in before any vllm-adjacent module import below triggers register(), and
+# before pytest first invokes the module-scoped `preprocess` fixture in test_engine.py. A
+# function-scoped autouse fixture would fire too late for that.
+os.environ["STRANDS_DECIDER_VLLM_PLUGIN"] = "1"
 
 from fastapi.testclient import TestClient
 from tokenizers import AddedToken, Regex, Tokenizer, models, pre_tokenizers
@@ -21,11 +30,6 @@ from strands_decider import core
 from strands_decider.vllm.cli import parser
 from strands_decider.vllm.server import build_app
 from strands_decider.vllm.settings import settings
-
-
-@pytest.fixture(autouse=True)
-def _opt_in_vllm_plugin(monkeypatch):
-    monkeypatch.setenv("STRANDS_DECIDER_VLLM_PLUGIN", "1")
 
 
 def toy_tokenizer() -> Tokenizer:
