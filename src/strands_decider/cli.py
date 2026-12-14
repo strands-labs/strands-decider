@@ -229,15 +229,23 @@ def serve_vllm_cmd(
         "NCCL_SOCKET_IFNAME": "lo",
     }.items():
         os.environ.setdefault(key, value)
+    import sys
+
     try:
         from .vllm.server import serve
     except ModuleNotFoundError as error:
         if error.name == "vllm" or (error.name or "").startswith("vllm."):
-            typer.echo(
-                "the vllm extra is not installed; install it with "
-                f"`pip install 'strands-decider[vllm]'` ({error})",
-                err=True,
-            )
+            if sys.platform == "linux":
+                hint = "install it with `pip install 'strands-decider[vllm]'`"
+            else:
+                # The [vllm] extra carries `sys_platform == 'linux'`, so on macOS / Windows
+                # pip install 'strands-decider[vllm]' resolves without pulling vLLM in. Direct
+                # the operator to a Linux host instead of looping on the same no-op command.
+                hint = (
+                    f"the [vllm] extra is Linux-only (sys_platform={sys.platform!r}); "
+                    "serve from a Linux host or use `strands-decider serve` on this machine"
+                )
+            typer.echo(f"the vllm extra is not installed; {hint} ({error})", err=True)
             raise typer.Exit(code=2) from error
         raise
     serve(
