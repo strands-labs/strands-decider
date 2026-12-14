@@ -159,6 +159,13 @@ module = [
 ]
 ignore_missing_imports = true
 
+# The vLLM plugin lives in an optional, Linux-only extra and depends on vllm symbols
+# (torch.nn.Module mixins, EngineCore internals) the detached lint env can't resolve.
+# Skip it here; the vllm-plugin CI job runs mypy on this subtree with vllm installed.
+[[tool.mypy.overrides]]
+module = "strands_decider.vllm.*"
+ignore_errors = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests", "training/tests"]
 # "." so `import training.*` resolves; test_hf_export imports multistep_eval; "tests" and
