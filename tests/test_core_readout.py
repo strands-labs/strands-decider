@@ -51,7 +51,7 @@ def _bf16(x: float) -> float:
 
 
 def _after_the_gemm(z: float, c: float | None, t: float) -> float:
-    """strands-decider-vllm's float32 steps on one bf16 logit: `tanh(z / c) * c`, then `z / T`."""
+    """serve-vllm's float32 steps on one bf16 logit: `tanh(z / c) * c`, then `z / T`."""
     if c is not None:
         z = _f32(_f32(math.tanh(_f32(z / _f32(c)))) * _f32(c))
     return _f32(z / _f32(t)) if t != 1.0 else z
