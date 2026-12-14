@@ -129,7 +129,7 @@ The response carries `answers`, `usage.input_tokens`, `usage.output_tokens`, `us
 ## What's not here
 
 - **Images.** Refused on this path; only the v2 server handles them.
-- **Multi-GPU, non-bf16, Triton attention, speculative decoding.** All refused by `_check_config` or the FlashAttention guard. The CLI pins TP=1/DP=1 today; shape is read from the checkpoint so non-E2B `Gemma4ForConditionalGeneration` variants work on one GPU.
+- **Non-bf16, Triton attention, speculative decoding, pipeline / context parallelism.** All refused by `_check_config` or the FlashAttention guard. Tensor and data parallelism are not refused, just not exposed by the CLI yet (see #202). Shape is read from the checkpoint, so non-E2B `Gemma4ForConditionalGeneration` variants work on one GPU.
 - **12B.** The 12B v2 checkpoint uses `Gemma4UnifiedForConditionalGeneration` and is refused at startup; use the transformers backend for 12B until a Unified subclass lands.
 - **31B at full 32 k context on a single 80 GB GPU.** Weights (~63 GB) leave ~4 GB for KV, which isn't enough for `max_model_len = 32769`. Pass `--max-length 8192` to serve 31B on one H100, or wait for multi-GPU tensor-parallel support for the full context.
 - **Batching inside one request.** The decider fires one vLLM request per question; batching happens across requests in the scheduler, not inside `Decider.answer`.
