@@ -15,10 +15,12 @@ backend-agnostic; only the metadata dataclass and the kernel vLLM dispatches to 
 from __future__ import annotations
 
 import dataclasses
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 import torch
+from torch import nn
+from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.flash_attn import (
@@ -31,6 +33,9 @@ from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionImpl,
     TritonAttentionMetadata,
 )
+from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from . import PREFIX_END_KEY
@@ -55,10 +60,20 @@ _CLEARED: dict[type, dict[str, Any]] = {
     },
 }
 _METADATA_TYPES = tuple(_CLEARED)
+#: One of the two supported metadata dataclasses. Constrained (not bound) so that ``restrict``'s
+#: return type matches the input exactly, not the union — passing a ``FlashAttentionMetadata``
+#: returns a ``FlashAttentionMetadata``.
+_Metadata = TypeVar("_Metadata", FlashAttentionMetadata, TritonAttentionMetadata)
 
 
 class PrefixBidirModelState(DefaultModelState):
-    def __init__(self, vllm_config: Any, model: Any, encoder_cache: Any, device: Any) -> None:
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        model: nn.Module,
+        encoder_cache: EncoderCache | None,
+        device: torch.device,
+    ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self._boundaries: dict[str, int] = {}  # request id -> S
         layers = vllm_config.compilation_config.static_forward_context.items()
@@ -75,7 +90,7 @@ class PrefixBidirModelState(DefaultModelState):
                 "TRITON_ATTN, which run the prefix_bidir mask"
             )
 
-    def add_request(self, req_index: int, new_req_data: Any) -> None:
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
         s = (new_req_data.sampling_params.extra_args or {}).get(PREFIX_END_KEY)
         if s is not None:
@@ -86,7 +101,11 @@ class PrefixBidirModelState(DefaultModelState):
         self._boundaries.pop(req_id, None)
 
     def prepare_attn(
-        self, input_batch: Any, *args: Any, for_capture: bool = False, **kwargs: Any
+        self,
+        input_batch: InputBatch,
+        *args: object,
+        for_capture: bool = False,
+        **kwargs: object,
     ) -> dict[str, Any]:
         metadata = super().prepare_attn(input_batch, *args, for_capture=for_capture, **kwargs)
         if for_capture:
@@ -141,7 +160,7 @@ class _Call:
         self.num_tokens, self.max_query_len = sum(lengths), max(lengths)
         self.max_keys = max(k for *_, k in segments)
 
-    def restrict(self, md: Any) -> Any:
+    def restrict(self, md: _Metadata) -> _Metadata:
         fields: dict[str, Any] = dict(
             num_actual_tokens=self.num_tokens,
             max_query_len=self.max_query_len,
@@ -165,7 +184,7 @@ class _FlashImpl(FlashAttentionImpl):
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: Any,
+        attn_metadata: FlashAttentionMetadata,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
@@ -192,7 +211,7 @@ class _TritonImpl(TritonAttentionImpl):
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: Any,
+        attn_metadata: TritonAttentionMetadata,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
