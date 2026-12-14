@@ -57,7 +57,7 @@ def build_app(config: Settings, start_engine: Callable[[], Any]) -> FastAPI:
             decider.engine.shutdown()
 
     app = FastAPI(
-        title="strands-decider-vllm",
+        title="strands-decider serve-vllm",
         version=__version__,
         lifespan=lifespan,
         docs_url=None,

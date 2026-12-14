@@ -10,7 +10,7 @@ Unlike the v2 inference flow (`inference-flow.md`), where we own the request loo
 flowchart LR
     client[Client]
 
-    subgraph server[strands-decider-vllm server]
+    subgraph server[strands-decider serve-vllm]
         direction LR
 
         subgraph core[Core]
