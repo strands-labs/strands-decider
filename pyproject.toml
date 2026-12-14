@@ -104,8 +104,7 @@ git_describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--mat
 
 [tool.ruff]
 line-length = 100
-# Not requires-python's py311: that would add pyupgrade rewrites (UP017) unrelated to the floor.
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 # Correctness, import hygiene, and pyupgrade (PEP 585 / PEP 604) modernisation.
