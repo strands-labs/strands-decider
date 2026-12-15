@@ -33,3 +33,12 @@ def test_vllm_034_passes_the_gate(monkeypatch, version):
     fake_vllm(monkeypatch, version)
     with pytest.raises(ImportError, match="ModelRegistry"):
         register()
+
+
+def test_register_without_opt_in_is_no_op(monkeypatch):
+    """Without STRANDS_DECIDER_VLLM_PLUGIN=1 the plugin returns before importing vllm."""
+    monkeypatch.delenv("STRANDS_DECIDER_VLLM_PLUGIN", raising=False)
+    # Install a sentinel in place of `vllm`; if register() reached the import it would be used,
+    # but the opt-in gate should return first.
+    monkeypatch.setitem(sys.modules, "vllm", types.ModuleType("vllm"))
+    register()  # must not raise, must not touch vllm

@@ -14,8 +14,10 @@ from types import SimpleNamespace
 import pytest
 
 # Skip the subtree when the real vllm is not installed. Require vllm.exceptions in particular,
-# because when `src/strands_decider/` ends up on sys.path (the pip editable install can place it
-# there), bare `import vllm` resolves to `strands_decider.vllm` and importorskip does not skip.
+# because `tests/` is on pytest's pythonpath (see [tool.pytest.ini_options] in pyproject.toml),
+# so bare `import vllm` resolves to this `tests/vllm_plugin/` package's sibling if one exists and
+# importorskip would not skip. The `vllm_plugin` rename keeps this directory from shadowing the
+# real `vllm` package itself; requiring `vllm.exceptions` is defense in depth.
 pytest.importorskip("vllm.exceptions")
 
 # Set the plugin opt-in before any vllm-adjacent module import below triggers register(), and
