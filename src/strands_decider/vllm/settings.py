@@ -8,9 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from vllm.engine.arg_utils import AsyncEngineArgs
+
 from strands_decider import core
 from strands_decider.modeling import checkpoint_dir
-from vllm.engine.arg_utils import AsyncEngineArgs
 
 from . import BASE_ARCHITECTURE, PLUGIN_ARCHITECTURE
 
@@ -37,7 +38,7 @@ def settings(args: argparse.Namespace) -> Settings:
         max_length = args.max_length or config.max_length_validated
         engine_args = _engine_args(args, path, max_length)
     except (OSError, ValueError) as error:
-        raise SystemExit(f"strands-decider-vllm serve: {args.model}: {error}") from None
+        raise SystemExit(f"strands-decider serve-vllm: {args.model}: {error}") from None
     return Settings(config, tokenizer, engine_args, args.served_model_name, max_length)
 
 

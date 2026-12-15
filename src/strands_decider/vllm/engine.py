@@ -6,8 +6,9 @@ import hashlib
 from typing import Any, NoReturn
 
 import numpy as np
-from strands_decider import core
 from vllm.exceptions import VLLMValidationError
+
+from strands_decider import core
 
 from . import PLUGIN_ARCHITECTURE, PREFIX_END_KEY
 

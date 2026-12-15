@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from strands_decider_vllm import PLUGIN_ARCHITECTURE, cli
-from strands_decider_vllm.cli import parser
-from strands_decider_vllm.settings import settings
+from strands_decider.vllm import PLUGIN_ARCHITECTURE, cli
+from strands_decider.vllm.cli import parser
+from strands_decider.vllm.settings import settings
 
 
 def test_engine_arguments_are_minimal_and_text_only(checkpoint):
@@ -73,7 +73,7 @@ def test_loopback_defaults(monkeypatch):
     monkeypatch.setenv("VLLM_HOST_IP", "10.0.0.1")
     for key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setattr("strands_decider_vllm.server.serve", lambda args: None)
+    monkeypatch.setattr("strands_decider.vllm.server.serve", lambda args: None)
     cli.main(["serve", "/checkpoint"])
     assert os.environ["VLLM_HOST_IP"] == "10.0.0.1"
     assert os.environ["GLOO_SOCKET_IFNAME"] == os.environ["NCCL_SOCKET_IFNAME"] == "lo"

@@ -4,7 +4,7 @@ import argparse
 import json
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -115,7 +115,7 @@ def _run(args: argparse.Namespace) -> int:
             else:
                 out = accepted / "candidate"
 
-            started = datetime.now(timezone.utc)
+            started = datetime.now(UTC)
             runner = BenchmarkRunner(
                 environment,
                 model,
@@ -127,7 +127,7 @@ def _run(args: argparse.Namespace) -> int:
                 advance=lambda completed: progress.advance(task, completed),
             )
             summary, workload = runner.run()
-            ended = datetime.now(timezone.utc)
+            ended = datetime.now(UTC)
             run_id = str(uuid.uuid4())
             manifest = {
                 "run_id": run_id,

@@ -329,7 +329,7 @@ A checkpoint that another trainer wrote with its fine-tuning already merged expo
 tensors under the base's names without `model.language_model.`, and `readout.safetensors`.
 It needs `--base-model`, `--base-revision`, `--max-length-validated` and `--model-card`. The
 export does not write `golden_vectors.jsonl`. Serve the checkpoint with the vLLM runtime,
-`strands-decider-vllm`. Set `base_revision` in the training config when the base is a local
+`strands-decider serve-vllm`. Set `base_revision` in the training config when the base is a local
 directory.
 
 ## Design decisions worth knowing

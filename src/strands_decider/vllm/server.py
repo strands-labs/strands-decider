@@ -13,10 +13,12 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
-from strands_decider.refusals import RequestRefused
 from vllm.exceptions import VLLMValidationError
 
-from . import __version__, logger
+from strands_decider.refusals import RequestRefused
+
+from .. import __version__
+from . import logger
 from .decider import Decider
 from .settings import Settings, settings
 
@@ -55,7 +57,7 @@ def build_app(config: Settings, start_engine: Callable[[], Any]) -> FastAPI:
             decider.engine.shutdown()
 
     app = FastAPI(
-        title="strands-decider-vllm",
+        title="strands-decider serve-vllm",
         version=__version__,
         lifespan=lifespan,
         docs_url=None,

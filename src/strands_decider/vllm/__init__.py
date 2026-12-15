@@ -1,0 +1,59 @@
+"""Text-only Strands Decider V2 support for stock vLLM 0.34.
+
+This subpackage is gated by the `vllm` extra (`pip install strands-decider[vllm]`): it is
+never imported from the base package, so a library consumer that does not install the extra
+never pays vLLM's import cost nor the engine monkey-patches that `register()` installs.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+
+BASE_ARCHITECTURE = "Gemma4ForConditionalGeneration"
+PLUGIN_ARCHITECTURE = "StrandsDeciderForConditionalGeneration"
+PREFIX_END_KEY = "prefix_end"
+OPT_IN_ENV = "STRANDS_DECIDER_VLLM_PLUGIN"
+logger = logging.getLogger("vllm.strands_decider")
+
+
+def register() -> None:
+    """Register the model, attention backend, and request checks in vLLM processes.
+
+    Discovered by vLLM through the ``vllm.general_plugins`` entry point declared in the main
+    ``strands-decider`` distribution. No-op unless ``STRANDS_DECIDER_VLLM_PLUGIN=1`` is set:
+    the entry point ships on the base distribution, so a user with vLLM installed for an
+    unrelated workload would otherwise have its engine monkey-patched. The ``serve-vllm``
+    CLI sets the env var before importing vLLM; it propagates to every worker subprocess.
+    """
+    if os.environ.get(OPT_IN_ENV) != "1":
+        return
+
+    import vllm
+
+    if not re.fullmatch(r"0\.34\.\d+(\+\w+)?", vllm.__version__):
+        logger.warning(
+            "strands-decider vllm plugin needs vLLM 0.34.x, not %s; registering nothing",
+            vllm.__version__,
+        )
+        return
+
+    from vllm import ModelRegistry
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
+
+    from . import engine
+
+    if PLUGIN_ARCHITECTURE in ModelRegistry.get_supported_archs():
+        return
+    ModelRegistry.register_model(
+        PLUGIN_ARCHITECTURE,
+        f"strands_decider.vllm.model:{PLUGIN_ARCHITECTURE}",
+    )
+    MODELS_CONFIG_MAP[PLUGIN_ARCHITECTURE] = MODELS_CONFIG_MAP[BASE_ARCHITECTURE]
+    register_backend(
+        AttentionBackendEnum.FLASH_ATTN,
+        "strands_decider.vllm.attention.FlashBackend",
+    )
+    engine.install()

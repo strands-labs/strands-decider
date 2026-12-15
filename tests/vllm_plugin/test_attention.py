@@ -13,7 +13,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backends.flash_attn import FlashAttentionImpl, FlashAttentionMetadata
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-from strands_decider_vllm.attention import FlashBackend, PrefixBidirModelState
+from strands_decider.vllm.attention import FlashBackend, PrefixBidirModelState
 
 #: A step: row 0 decodes r0; row 1 computes a cold prefix_bidir prompt (S 5, L 12); row 2 a causal
 #: prefill of 7 tokens; row 3 a prefix_bidir prompt with 8 of its 12 tokens cached.

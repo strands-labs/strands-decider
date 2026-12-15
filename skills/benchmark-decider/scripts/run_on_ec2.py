@@ -12,7 +12,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -468,7 +468,7 @@ def main() -> int:
     bucket_name = f"strands-decider-benchmark-{args.account}-{suffix}"
     object_prefix = f"runs/{suffix}"
     lambda_statement_id = f"benchmark-{suffix}"
-    delete_after = (datetime.now(timezone.utc) + timedelta(hours=8)).isoformat(timespec="seconds")
+    delete_after = (datetime.now(UTC) + timedelta(hours=8)).isoformat(timespec="seconds")
     instance_id: str | None = None
     group_id: str | None = None
     role_created = False
