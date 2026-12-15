@@ -62,12 +62,10 @@ jobs:
       # value would match nothing and coverage.py would warn "No data was collected".
       # Also measure strands_decider.cli so the serve-vllm Typer command body — which is
       # exercised in tests/vllm_plugin/test_cli_entry.py — gets credited; it isn't in the
-      # vllm subpackage. --cov-fail-under=0 overrides the repo-wide floor (which targets
-      # the cpu/mac legs) because this job intentionally measures only a vertical slice.
+      # vllm subpackage. The repo-wide 50% floor from pyproject.toml applies here too.
       - run: >-
           python -m pytest -q tests/vllm_plugin
-          --cov=strands_decider.vllm --cov=strands_decider.cli
-          --cov-fail-under=0 --cov-report=xml
+          --cov=strands_decider.vllm --cov=strands_decider.cli --cov-report=xml
       - name: Upload coverage to Codecov
         # Flagged `vllm` so Codecov merges this with the `cpu` and `mac` uploads. The cpu/mac
         # legs don't install the [vllm] extra, so the plugin subpackage would otherwise show
