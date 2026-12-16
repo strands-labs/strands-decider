@@ -42,3 +42,15 @@ def test_register_without_opt_in_is_no_op(monkeypatch):
     # but the opt-in gate should return first.
     monkeypatch.setitem(sys.modules, "vllm", types.ModuleType("vllm"))
     register()  # must not raise, must not touch vllm
+
+
+def test_the_plugins_backends_replace_vllms_flash_and_triton_attention(monkeypatch):
+    """`register_backend` actually lands: both enum members resolve to our subclasses."""
+    monkeypatch.setenv("STRANDS_DECIDER_VLLM_PLUGIN", "1")
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from strands_decider.vllm.attention import FlashBackend, TritonBackend
+
+    register()
+    assert AttentionBackendEnum.FLASH_ATTN.get_class() is FlashBackend
+    assert AttentionBackendEnum.TRITON_ATTN.get_class() is TritonBackend
