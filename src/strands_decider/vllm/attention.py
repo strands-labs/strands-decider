@@ -176,7 +176,15 @@ class _Call:
         return dataclasses.replace(md, **fields)
 
 
-class _FlashImpl(FlashAttentionImpl):
+class _SplitImpl:
+    """Dispatches the step's split across the next backend forward in the MRO.
+
+    Mixed in before the backend's ``AttentionImpl``: ``super().forward`` resolves to the backend's
+    own forward, which runs once when there is no split attached and once per sub-batch when there
+    is. The two concrete impls below are only the mixin + a backend class, so a change here
+    cannot drift across them.
+    """
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -184,7 +192,7 @@ class _FlashImpl(FlashAttentionImpl):
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: FlashAttentionMetadata,
+        attn_metadata: FlashAttentionMetadata | TritonAttentionMetadata,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
@@ -192,42 +200,25 @@ class _FlashImpl(FlashAttentionImpl):
         scales = (output_scale, output_block_scale)
         split = getattr(attn_metadata, _SPLIT, None)
         if split is None:
-            return super().forward(
+            return super().forward(  # type: ignore[misc]
                 layer, query, key, value, kv_cache, attn_metadata, output, *scales
             )
         for rows, md in split:
             q = query[rows]
             out = torch.empty_like(q)
-            super().forward(layer, q, key, value, kv_cache, md, out, *scales)
-            output[rows] = out
-        return output
-
-
-class _TritonImpl(TritonAttentionImpl):
-    def forward(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: TritonAttentionMetadata,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        scales = (output_scale, output_block_scale)
-        split = getattr(attn_metadata, _SPLIT, None)
-        if split is None:
-            return super().forward(
-                layer, query, key, value, kv_cache, attn_metadata, output, *scales
+            super().forward(  # type: ignore[misc]
+                layer, q, key, value, kv_cache, md, out, *scales
             )
-        for rows, md in split:
-            q = query[rows]
-            out = torch.empty_like(q)
-            super().forward(layer, q, key, value, kv_cache, md, out, *scales)
             output[rows] = out
         return output
+
+
+class _FlashImpl(_SplitImpl, FlashAttentionImpl):
+    pass
+
+
+class _TritonImpl(_SplitImpl, TritonAttentionImpl):
+    pass
 
 
 class FlashBackend(FlashAttentionBackend):
