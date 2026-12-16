@@ -36,7 +36,6 @@ def _check_config(config: VllmConfig) -> None:
     cache = config.cache_config
     parallel = config.parallel_config
     checks = [
-        (model.is_mm_prefix_lm, "multimodal PrefixLM mode is on"),
         (scheduler.enable_chunked_prefill, "chunked prefill is on"),
         (
             (scheduler.max_num_scheduled_tokens or model.max_model_len) < model.max_model_len,
@@ -164,13 +163,14 @@ class _Decider:
         return loaded | {_READOUT_WEIGHT}
 
 
-_register_text_only = MULTIMODAL_REGISTRY.register_processor(
+_register = MULTIMODAL_REGISTRY.register_processor(
     Gemma4MultiModalProcessor,
     info=Gemma4ProcessingInfo,
     dummy_inputs=Gemma4DummyInputsBuilder,
 )
 
 
-@_register_text_only
+@_register
 class StrandsDeciderForConditionalGeneration(_Decider, Gemma4ForConditionalGeneration):
-    """The E2B layout. Images are disabled in settings and refused per request."""
+    """The E2B layout with the V2 readout and prefix-bidirectional attention. Images are accepted
+    when the checkpoint's decision_config lists them as an input and `--max-images` is positive."""
