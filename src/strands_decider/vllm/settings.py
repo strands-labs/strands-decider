@@ -1,4 +1,4 @@
-"""Validated text-only server settings and vLLM engine arguments."""
+"""Validated server settings and vLLM engine arguments."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Any
 from vllm.engine.arg_utils import AsyncEngineArgs
 
 from strands_decider import core
+from strands_decider.core.config import IMAGE
 from strands_decider.modeling import checkpoint_dir
 
 from . import BASE_ARCHITECTURE, PLUGIN_ARCHITECTURE
@@ -23,6 +24,7 @@ class Settings:
     engine_args: AsyncEngineArgs
     served_name: str
     max_length: int
+    max_images: int  # 0 when the checkpoint doesn't take images
 
 
 def settings(args: argparse.Namespace) -> Settings:
@@ -36,13 +38,25 @@ def settings(args: argparse.Namespace) -> Settings:
                 f"config.json names {architecture}; this first release serves {BASE_ARCHITECTURE}"
             )
         max_length = args.max_length or config.max_length_validated
-        engine_args = _engine_args(args, path, max_length)
+        max_images = _max_images(config, path, args.max_images)
+        engine_args = _engine_args(args, path, max_length, max_images)
     except (OSError, ValueError) as error:
         raise SystemExit(f"strands-decider serve-vllm: {args.model}: {error}") from None
-    return Settings(config, tokenizer, engine_args, args.served_model_name, max_length)
+    return Settings(
+        config, tokenizer, engine_args, args.served_model_name, max_length, max_images
+    )
 
 
-def _engine_args(args: argparse.Namespace, path: Path, max_length: int) -> AsyncEngineArgs:
+def _max_images(config: core.DecisionConfig, path: Path, requested: int) -> int:
+    if IMAGE not in config.inputs:
+        return 0
+    core.check_image_processor(path)
+    return requested
+
+
+def _engine_args(
+    args: argparse.Namespace, path: Path, max_length: int, max_images: int
+) -> AsyncEngineArgs:
     max_model_len = max_length + 1
     budget = args.max_num_batched_tokens or max_model_len
     if budget < max_model_len:
@@ -66,5 +80,5 @@ def _engine_args(args: argparse.Namespace, path: Path, max_length: int) -> Async
         logprobs_mode="processed_logprobs",
         max_logprobs=core.MAX_CODES,
         gpu_memory_utilization=args.gpu_memory_utilization,
-        limit_mm_per_prompt={"image": 0, "video": 0, "audio": 0},
+        limit_mm_per_prompt={"image": max_images, "video": 0, "audio": 0},
     )
