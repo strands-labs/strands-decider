@@ -1,12 +1,15 @@
-"""Text routes, refusals, error isolation, and question scheduling."""
+"""Routes, refusals, error isolation, and question scheduling."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import math
 
 import pytest
+from PIL import Image
 from vllm.exceptions import VLLMValidationError
 
 from strands_decider import core
@@ -17,6 +20,12 @@ QUESTIONS = {
     "score": {"type": "score", "instructions": "How much?", "criteria": ["low", "high"]},
 }
 TEXT = {"state": "A ticket.", "questions": QUESTIONS}
+
+
+def _png(width: int = 96, height: int = 96, colour: tuple[int, int, int] = (12, 34, 56)) -> str:
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height), colour).save(buffer, format="PNG")
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
 def test_text_request_and_sagemaker_routes(server):
@@ -49,6 +58,41 @@ def test_text_request_and_sagemaker_routes(server):
         assert params.max_tokens == 1
         assert params.allowed_token_ids == list(question.code_token_ids)
         assert params.extra_args == {"prefix_end": question.state_len}
+
+
+def test_image_request_passes_pixels_through(server, image_checkpoint):
+    service = server(path=image_checkpoint)
+    body = {"state": "Look.", "images": [_png()], "questions": QUESTIONS}
+    with service.client as client:
+        health = client.get("/health").json()
+        assert health["inputs"] == ["text", "image"]
+        response = client.post("/v1/systemone", json=body)
+    assert response.status_code == 200
+    assert len(service.engine.calls) == 3
+    for prompt, _ in service.engine.calls:
+        assert set(prompt) == {"prompt_token_ids", "multi_modal_data", "mm_processor_kwargs"}
+        assert len(prompt["multi_modal_data"]["image"]) == 1
+        pil = prompt["multi_modal_data"]["image"][0]
+        assert isinstance(pil, Image.Image) and pil.mode == "RGB"
+        assert prompt["mm_processor_kwargs"] == {"do_resize": False}
+
+
+def test_image_request_is_refused_on_text_only_checkpoint(server):
+    service = server()
+    body = {"state": "Look.", "images": [_png()], "questions": QUESTIONS}
+    with service.client as client:
+        response = client.post("/v1/systemone", json=body)
+    assert response.status_code == 422
+    assert service.engine.calls == []
+
+
+def test_too_many_images_are_refused(server, image_checkpoint):
+    service = server("--max-images", "1", path=image_checkpoint)
+    body = {"state": "Look.", "images": [_png(), _png(colour=(90, 90, 90))], "questions": QUESTIONS}
+    with service.client as client:
+        response = client.post("/v1/systemone", json=body)
+    assert response.status_code == 422
+    assert service.engine.calls == []
 
 
 def test_first_question_seeds_cache_and_failure_cancels_rest(server):

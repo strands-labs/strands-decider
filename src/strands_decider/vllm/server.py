@@ -1,4 +1,4 @@
-"""Text-only System One HTTP API on vLLM's continuous scheduler."""
+"""System One HTTP API on vLLM's continuous scheduler."""
 
 from __future__ import annotations
 
@@ -23,31 +23,36 @@ from .decider import Decider
 from .settings import Settings, settings
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
-_MAX_BODY = 2**20
+_TEXT_BODY = 2**20
+# core.MAX_IMAGE_BYTES before base64 is 16 MiB; base64 inflates it by 4/3. Reserve that per image.
+_PER_IMAGE_BODY = (16 * 2**20) * 4 // 3 + 1024
 _BODY_TIMEOUT = 30.0
 
 
-async def _body(request: Request) -> bytes:
+async def _body(request: Request, limit: int) -> bytes:
     declared = request.headers.get("content-length")
     try:
         size = int(declared) if declared is not None else None
     except ValueError:
         raise HTTPException(400, "invalid content-length") from None
-    if size is not None and size > _MAX_BODY:
-        raise HTTPException(413, f"request body exceeds {_MAX_BODY} bytes")
+    if size is not None and size > limit:
+        raise HTTPException(413, f"request body exceeds {limit} bytes")
     data = bytearray()
     try:
         async with asyncio.timeout(_BODY_TIMEOUT):
             async for chunk in request.stream():
                 data.extend(chunk)
-                if len(data) > _MAX_BODY:
-                    raise HTTPException(413, f"request body exceeds {_MAX_BODY} bytes")
+                if len(data) > limit:
+                    raise HTTPException(413, f"request body exceeds {limit} bytes")
     except TimeoutError:
         raise HTTPException(408, "request body timed out") from None
     return bytes(data)
 
 
 def build_app(config: Settings, start_engine: Callable[[], Any]) -> FastAPI:
+    body_limit = _TEXT_BODY + config.max_images * _PER_IMAGE_BODY
+    inputs = ["text", "image"] if config.max_images > 0 else ["text"]
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         decider = app.state.decider = Decider(start_engine(), config)
@@ -74,7 +79,7 @@ def build_app(config: Settings, start_engine: Callable[[], Any]) -> FastAPI:
         return {
             "status": "ok",
             "model": config.served_name,
-            "inputs": ["text"],
+            "inputs": inputs,
             "max_length": config.max_length,
             "version": __version__,
         }
@@ -83,7 +88,7 @@ def build_app(config: Settings, start_engine: Callable[[], Any]) -> FastAPI:
         started = time.perf_counter()
         decider: Decider = request.app.state.decider
         try:
-            rendered = await decider.prepare(await _body(request))
+            rendered = await decider.prepare(await _body(request, body_limit))
             response = await decider.answer(rendered)
         except HTTPException:
             raise
