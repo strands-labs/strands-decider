@@ -393,7 +393,9 @@ def test_a_stopped_state_pass_frees_its_tensors_at_once(two_shared):
     leave no tensor behind."""
 
     def live_tensors() -> int:
-        return sum(isinstance(o, torch.Tensor) for o in gc.get_objects())
+        # Not isinstance, which falls back to each object's __class__, and reading that on
+        # torch.distributed.reduce_op raises a FutureWarning.
+        return sum(issubclass(type(o), torch.Tensor) for o in gc.get_objects())
 
     backend = load_backend(str(two_shared), dtype="float32")
     state, questions, _ = _prompt(two_shared, request())
