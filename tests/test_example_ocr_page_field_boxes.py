@@ -13,8 +13,10 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
+from PIL import Image, ImageChops
 
 from examples.ocr_page_field_boxes import find_fields as ff
+from examples.ocr_page_field_boxes import make_sample
 from strands_decider.core import Request, decode_image
 from strands_decider.schema import MAX_CHOICE_OPTIONS
 
@@ -188,11 +190,11 @@ def test_ties_go_to_the_earliest(invoice):
     assert found.line_score == 1 / len(invoice)
 
 
-def test_lines_are_read_top_to_bottom_then_left_to_right():
+def test_lines_are_read_row_by_row_then_left_to_right():
     page = {
         "lines": [
             {"text": "right", "box": [0.6, 0.101, 0.7, 0.12]},
-            {"text": "  left ", "box": [0.1, 0.104, 0.2, 0.12]},  # the same band, further left
+            {"text": "  left ", "box": [0.1, 0.104, 0.2, 0.12]},  # the same row, further left
             {"text": "  ", "box": [0.1, 0.3, 0.2, 0.32]},  # nothing to read
             {"text": "top", "box": [0.5, 0.05, 0.6, 0.06]},
         ]
@@ -204,6 +206,34 @@ def test_lines_are_read_top_to_bottom_then_left_to_right():
         '[2] "left" at [100, 104, 200, 120]',
         '[3] "right" at [600, 101, 700, 120]',
     ]
+
+
+def test_a_row_keeps_its_order_when_its_pieces_differ_in_height(invoice):
+    # On the sample "$1,280.00" starts higher than "Subtotal", and "Unit price" than "Qty".
+    texts = [line.text for line in invoice]
+    assert texts[16:20] == ["Description", "Qty", "Unit price", "Amount"]
+    assert texts[32:34] == ["Subtotal", "$1,280.00"]
+
+    label = {"text": "Total", "box": [0.1, 0.556, 0.2, 0.567]}
+    value = {"text": "$9.00", "box": [0.6, 0.55, 0.7, 0.566]}  # taller, and it starts higher
+    below = {"text": "Paid", "box": [0.1, 0.571, 0.2, 0.585]}  # the next row, close under it
+    lines = ff.read_page({"lines": [below, value, label]})
+    assert [line.text for line in lines] == ["Total", "$9.00", "Paid"]
+
+
+def test_a_word_that_is_not_in_its_line_fails_when_the_page_is_read():
+    words = [
+        {"text": "Total", "box": [0.1, 0.5, 0.2, 0.52]},
+        {"text": "du e", "box": [0.21, 0.5, 0.3, 0.52]},  # the line's text writes it "due"
+    ]
+    page = {
+        "lines": [
+            {"text": "Paid", "box": [0.1, 0.4, 0.2, 0.42]},
+            {"text": "Total due", "box": [0.1, 0.5, 0.3, 0.52], "words": words},
+        ]
+    }
+    with pytest.raises(ValueError, match="line 2: word 'du e' is not in its line 'Total due'"):
+        ff.read_page(page)  # before any request, not after the first one
 
 
 def test_long_page_is_ranked_in_rounds():
@@ -370,3 +400,40 @@ def test_command_line_prints_requests_and_results_and_draws(monkeypatch, capsys,
     assert decode_image(base64.b64encode(out.read_bytes()).decode()).width == 850
     with pytest.raises(SystemExit):  # nothing to draw on without the page image
         ff.main([str(ff.SAMPLE), "--draw", str(out)])
+
+
+def test_a_box_is_drawn_where_it_is_on_the_page(tmp_path):
+    box = (0.2, 0.8, 0.4, 0.85)  # 170 to 340 across and 880 to 935 down the 850 x 1100 page
+    out = tmp_path / "boxes.png"
+    ff.draw(ff.SAMPLE_IMAGE, {"total": ff.Found("total", 0.9, "x", box)}, out)
+    left_of_the_name = (0, 0, 345, 1100)  # the name is drawn right of the box
+    with Image.open(ff.SAMPLE_IMAGE) as page, Image.open(out) as drawn:
+        assert drawn.size == page.size == (850, 1100)
+        before = page.convert("RGB").crop(left_of_the_name)
+        changed = ImageChops.difference(before, drawn.convert("RGB").crop(left_of_the_name))
+    # The outline is 4 pixels outside the box on every side.
+    assert changed.getbbox() == pytest.approx((166, 876, 345, 940), abs=1)
+
+
+@pytest.mark.parametrize("fields", ['["the total due"]', '{"total": 5}', "the total due"])
+def test_fields_must_be_a_json_object_of_descriptions(fields, capsys):
+    with pytest.raises(SystemExit):
+        ff.main(["--fields", fields])
+    assert "argument --fields" in capsys.readouterr().err
+
+
+def test_the_sample_page_can_be_made_again(tmp_path):
+    assert make_sample.main([str(tmp_path)]) == 0
+    again = json.loads((tmp_path / "sample_page.json").read_text())
+    page = json.loads(ff.SAMPLE.read_text())
+    assert (again["width"], again["height"]) == (page["width"], page["height"]) == (850, 1100)
+
+    def texts(lines: Sequence[Mapping[str, Any]]) -> list[tuple[str, list[str]]]:
+        return [(line["text"], [word["text"] for word in line["words"]]) for line in lines]
+
+    assert texts(again["lines"]) == texts(page["lines"])
+    # The boxes follow the font's metrics, which the test leaves to Pillow: they only have to
+    # be boxes the example accepts, in the same reading order.
+    assert [line.text for line in ff.read_page(again)] == [line.text for line in ff.read_page(page)]
+    with Image.open(tmp_path / "sample_page.png") as drawn:
+        assert drawn.size == (850, 1100)

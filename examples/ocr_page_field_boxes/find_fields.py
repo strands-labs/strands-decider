@@ -16,9 +16,10 @@ the page's OCR lines:
 
 Candidate rules (deterministic, and bounded by the server's option limit):
 
-- Lines: the OCR lines in reading order, top to bottom in bands of 1% of the page height and
-  left to right inside a band. A page with more lines than the limit is ranked in rounds. Each
-  round picks a winner from groups of at most `MAX_OPTIONS` lines, until one line is left.
+- Lines: the OCR lines in reading order, row by row from the top of the page and left to right
+  inside a row. A line is on a row when its vertical center is inside the row's first line, or
+  that line's center is inside it. A page with more lines than the limit is ranked in rounds.
+  Each round picks a winner from groups of at most `MAX_OPTIONS` lines, until one line is left.
 - Parts: the whole line, then every run of neighboring words of the line that has a letter or
   a digit, shortest first and left to right, until `MAX_OPTIONS` are offered. On a line of more
   than 22 words the longest runs are the ones left out.
@@ -110,8 +111,51 @@ def checked(box: Any, where: str) -> Box:
     return (left, top, right, bottom)
 
 
+def word_spans(line: Line, where: str = "") -> list[tuple[int, int]]:
+    """(start, end) of each word of `line` in the line's text.
+
+    A `ValueError` when a word is not in the text after the words before it, as when an OCR
+    engine writes a word one way in its line and another way on its own.
+    """
+    spans, cursor = [], 0
+    for word in line.words:
+        start = line.text.find(word.text, cursor)
+        if start < 0:
+            raise ValueError(f"{where}word {word.text!r} is not in its line {line.text!r}")
+        cursor = start + len(word.text)
+        spans.append((start, cursor))
+    return spans
+
+
+def reading_order(lines: Sequence[Line]) -> list[Line]:
+    """`lines` row by row from the top of the page, and left to right inside a row.
+
+    A line is on a row when its vertical center is inside the row's first line, or that line's
+    center is inside it. A label and the value beside it then stay in order when one of them
+    has taller glyphs, as "Subtotal" and "$1,280.00" do.
+    """
+
+    def center(line: Line) -> float:
+        return (line.box[1] + line.box[3]) / 2
+
+    def same_row(first: Line, line: Line) -> bool:
+        inside_first = first.box[1] <= center(line) <= first.box[3]
+        return inside_first or line.box[1] <= center(first) <= line.box[3]
+
+    rows: list[list[Line]] = []
+    for line in sorted(lines, key=lambda line: (center(line), line.box[0])):
+        if rows and same_row(rows[-1][0], line):
+            rows[-1].append(line)
+        else:
+            rows.append([line])
+    return [line for row in rows for line in sorted(row, key=lambda line: line.box[0])]
+
+
 def read_page(page: Mapping[str, Any]) -> list[Line]:
-    """The OCR lines of `page` in reading order, with every box checked."""
+    """The OCR lines of `page` in reading order, with every box and every word checked.
+
+    A page that `find_fields` cannot use fails here, before any request goes out.
+    """
     lines = []
     for number, raw in enumerate(page["lines"], start=1):
         where = f"line {number} ({raw['text']!r})"
@@ -120,8 +164,10 @@ def read_page(page: Mapping[str, Any]) -> list[Line]:
             for word in raw.get("words", ())
         )
         if raw["text"].strip():
-            lines.append(Line(raw["text"].strip(), checked(raw["box"], where), words))
-    return sorted(lines, key=lambda line: (round(line.box[1] * 100), line.box[0]))
+            line = Line(raw["text"].strip(), checked(raw["box"], where), words)
+            word_spans(line, f"line {number}: ")
+            lines.append(line)
+    return reading_order(lines)
 
 
 def listed(line: Line) -> str:
@@ -145,13 +191,7 @@ def parts(line: Line, limit: int = MAX_OPTIONS) -> list[Piece]:
 
     A run's text is cut from the line's own text, and its box is the union of its words' boxes.
     """
-    spans, cursor = [], 0
-    for word in line.words:
-        start = line.text.find(word.text, cursor)
-        if start < 0:
-            raise ValueError(f"word {word.text!r} is not in its line {line.text!r}")
-        cursor = start + len(word.text)
-        spans.append((start, cursor))
+    spans = word_spans(line)
     candidates = [Piece(line.text, line.box)]
     for length in range(1, len(spans)):
         for first in range(len(spans) - length + 1):
@@ -367,13 +407,26 @@ SAMPLE_FIELDS = {
 }
 
 
+def fields_argument(text: str) -> dict[str, str]:
+    """`--fields` as a JSON object of field name -> description, or a parser error."""
+    try:
+        fields: Any = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(f"not JSON ({exc})") from None
+    if not isinstance(fields, dict) or not all(isinstance(v, str) for v in fields.values()):
+        raise argparse.ArgumentTypeError(
+            f"expected a JSON object of field name -> description, got {text!r}"
+        )
+    return fields
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("page", nargs="?", type=Path, help="the page's OCR lines, as JSON")
     parser.add_argument("--image", type=Path, help="the page image, sent with the first request")
     parser.add_argument(
         "--fields",
-        type=json.loads,
+        type=fields_argument,
         default=SAMPLE_FIELDS,
         help='JSON object of field name -> description, e.g. \'{"total": "the total due"}\'',
     )

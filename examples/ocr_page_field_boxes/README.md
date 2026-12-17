@@ -75,11 +75,14 @@ words:
 A box is `[left, top, right, bottom]` in fractions of the page width and height, with
 `0 <= left < right <= 1` and `0 <= top < bottom <= 1`. `read_page` raises a `ValueError` that
 names the line or the word of any other box, such as one in pixels. `words` is optional, and a
-line without it is never narrowed. `width` and `height` are the size of the page image in pixels,
-for turning a box back into pixels. The example does not read them.
+line without it is never narrowed. The words of a line must be in its text, in reading order.
+`read_page` raises a `ValueError` for a word that is not, so a page the example cannot use fails
+before any request goes out. `width` and `height` are the size of the page image in pixels, for
+turning a box back into pixels. The example does not read them.
 
-The sample page is synthetic. A script drew it and wrote the box of every line and word from the
-font's metrics, so no OCR engine ran and the text has no reading errors.
+The sample page is synthetic. [`make_sample.py`](make_sample.py) drew it and wrote the box of
+every line and word from the font's metrics, so no OCR engine ran and the text has no reading
+errors. Run it to make the two files again.
 
 ## How it works
 
@@ -106,20 +109,21 @@ Text on the page in reading order, each piece with its box [left, top, right, bo
    the chosen words' boxes. An absent field has `"text": null` and `"box": null`.
 
 The questions about one field cannot see the questions about another, so the fields of a page
-can share the two requests. In our runs a field got the same box alone and beside other fields
-in at least 395 of 396 cases per model. The server reads the state once per request, and each
-field adds about 38 input tokens per OCR line to the first request, because its `choice` lists
-the lines again as options. For the sample page of 41 lines and five fields, the first request
-is 9,603 input tokens and the second is 1,980.
+can share the two requests. The server reads the state once per request, and each field adds
+about 38 input tokens per OCR line to the first request, because its `choice` lists the lines
+again as options. For the sample page of 41 lines and five fields, the first request is 9,603
+input tokens and the second is 1,980.
 
 ### Candidate rules
 
 The candidates are deterministic, and they stay within the 255 options one `choice` accepts.
 
-- The example offers the lines in reading order: top to bottom in bands of 1% of the page
-  height, and left to right inside a band. It ranks a page of more than 255 lines in rounds.
-  Each round is one more request, and picks a winner from groups of at most 255 lines, until one
-  line is left.
+- The example offers the lines in reading order: row by row from the top of the page, and left
+  to right inside a row. A line is on a row when its vertical center is inside the row's first
+  line, or that line's center is inside it, so a label stays before the value beside it when
+  one of the two has taller glyphs. It ranks a page of more than 255 lines in rounds. Each round
+  is one more request, and picks a winner from groups of at most 255 lines, until one line is
+  left.
 - The parts of a line are the whole line, then every run of neighboring words that has a letter
   or a digit, shortest first and left to right, until 255 are offered. On a line of more than 22
   words the longest runs are the ones left out.
@@ -127,43 +131,18 @@ The candidates are deterministic, and they stay within the 255 options one `choi
 
 ### Which model
 
-Use the 26B-A4B or the 31B. The numbers below are directional. Each set is 200 fields, 150 that
-are filled in on their page and 50 that the page leaves blank: PDF pages from
-[ExtractBench](https://huggingface.co/datasets/llamaindex/ExtractBench) and scanned forms from
-[FUNSD](https://guillaumejaume.github.io/FUNSD/), with OCR lines from RapidOCR. A filled field
-counts when the returned box has an IoU of at least 0.5 with the annotated box of its value, and
-a blank field counts when its result is empty. Every request carried the page image, and
-`PRESENT` was the default.
-
-| Model | ExtractBench: value boxed | Blank left empty | FUNSD: value boxed | Blank left empty |
-| --- | --- | --- | --- | --- |
-| E2B | 26.7 | 96.0 | 40.7 | 74.0 |
-| E4B | 50.7 | 70.0 | 61.3 | 70.0 |
-| 12B | 52.7 | 56.0 | 65.3 | 70.0 |
-| 26B-A4B | 69.3 | 90.0 | 69.3 | 82.0 |
-| 31B | 74.7 | 94.0 | 70.7 | 90.0 |
-
-The page image helps. Without it the 26B-A4B boxes 64.0 of the ExtractBench values and 60.7 of
-the FUNSD ones, and the 31B boxes 70.7 and 68.0.
+Use the 26B-A4B, which the example is pinned to, or the 31B. The smaller models box fewer
+values. The page image is optional. Send it when you have it.
 
 ### Known limits
 
 - The model can only pick what the OCR found. A value the OCR missed or misread cannot come back
-  right, and a value that runs over several lines, such as an address, gets one line of it. On
-  the pages above, no line and no part of a line reaches an IoU of 0.5 with the annotated box
-  for 22% of the filled ExtractBench fields and 23% of the FUNSD ones.
+  right, and a value that runs over several lines, such as an address, gets one line of it.
 - Each field gets one box. A field the page shows twice gets one of the two.
-- `PRESENT` trades missed values for boxes on blank fields. The smaller models give blank fields
-  high scores. At 0.5 the 12B leaves only 56% of ExtractBench's blank fields empty, so raise it
-  for them.
-- A dense page makes a long request. One field on a page of about 130 lines is about 9,600
-  input tokens in the first request and 4,500 in the second, which the 26B-A4B answers in about
-  1.0 s and 0.24 s on one H100. The largest request we sent, 11 fields on a page of 91 lines,
-  was about 41,400 input tokens, and every model answered it. If the server runs out of memory,
-  ask for fewer fields per request.
-- The 31B fills about three quarters of one 80 GB GPU once loaded. In one of our runs a 31B
-  server began to answer some requests with HTTP 500 (CUDA out of memory) after about 740
-  requests, and answered again later without a restart. No other model did.
+- `PRESENT` trades missed values for boxes on blank fields. Raise it when blank fields come back
+  with a box, and lower it when filled ones come back empty.
+- A dense page makes a long request, because every field lists the page's lines again. If the
+  server runs out of memory, ask for fewer fields per request.
 - The v2 models were trained on text only, and the page image reaches them through the base
   model's own image input at 280 soft tokens or fewer, about 0.65 megapixels for the whole
   page. The model reads the text from the OCR lines, with or without the image.
@@ -173,8 +152,8 @@ the FUNSD ones, and the 31B boxes 70.7 and 68.0.
   apart.
 - The scores are model scores, not calibrated confidence. `line_score` and `part_score` are
   shares among the options offered, so they can be high when the right piece was not offered.
-- The wording of the questions and `PRESENT` were checked only on the two sets above. Check them
-  on your own pages before relying on them.
+- The wording of the questions and `PRESENT` were picked on English PDF pages and scanned forms.
+  Check them on your own pages before relying on them.
 
 ## The exact requests
 
