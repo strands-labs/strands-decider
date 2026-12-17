@@ -97,7 +97,11 @@ class Decider:
             )
         ]
         output = outputs[-1]
-        if list(output.prompt_token_ids) != list(question.ids):
+        # When the prompt carries images, the Gemma 4 multimodal processor expands each
+        # `<|image|>` placeholder into its per-patch soft-token span, so `output.prompt_token_ids`
+        # no longer matches the rendered ids. The comparison is a sanity check for the text path
+        # and is skipped here.
+        if pixels is None and list(output.prompt_token_ids) != list(question.ids):
             raise RuntimeError("vLLM changed the rendered prompt token ids")
         logprobs = output.outputs[0].logprobs[0]
         probabilities = [math.exp(logprobs[token].logprob) for token in question.code_token_ids]
