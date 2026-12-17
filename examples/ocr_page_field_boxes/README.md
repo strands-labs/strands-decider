@@ -187,23 +187,23 @@ left out:
 
 The server answers each question under the same key, in the shape of the
 [public schema](../../src/strands_decider/schema.py). This response was recorded from the pinned
-model on one H100. It shows three of the ten answers and four of the 41 lines:
+model on one A100 (80 GB). It shows three of the ten answers and four of the 41 lines:
 
 ```json
 {
   "model": "strands-decider-26B-A4B-gemma4-v2-2611",
   "answers": {
-    "invoice_date:present": {"type": "noul", "noul": 0.9951},
+    "invoice_date:present": {"type": "noul", "noul": 0.9949},
     "invoice_date:line:0": {
       "type": "choice",
       "choice": "6",
-      "probabilities": {"5": 0.0031, "6": 0.9625, "7": 0.0007, "8": 0.0128},
-      "confidence": 0.9616
+      "probabilities": {"5": 0.0028, "6": 0.9591, "7": 0.0008, "8": 0.0178},
+      "confidence": 0.958
     },
-    "purchase_order:present": {"type": "noul", "noul": 0.0078}
+    "purchase_order:present": {"type": "noul", "noul": 0.0072}
   },
   "usage": {"input_tokens": 9603, "output_tokens": 10},
-  "latency_ms": 1212.38
+  "latency_ms": 2026.45
 }
 ```
 
@@ -236,7 +236,7 @@ five words:
 }
 ```
 
-The model gave option 13 a probability of 0.9981. The example turns the answers into one result
+The model gave option 13 a probability of 0.998. The example turns the answers into one result
 per field. The box of the invoice date is the union of the fixture's boxes for "March", "4," and
 "2027", and the absent field is empty:
 
@@ -244,16 +244,16 @@ per field. The box of the invoice date is the union of the fixture's boxes for "
 {
   "invoice_date": {
     "field": "invoice_date",
-    "present": 0.9951,
+    "present": 0.9949,
     "text": "March 4, 2027",
     "box": [0.7165, 0.1827, 0.8506, 0.1964],
     "line_text": "Invoice date: March 4, 2027",
-    "line_score": 0.9625,
-    "part_score": 0.9981
+    "line_score": 0.9591,
+    "part_score": 0.998
   },
   "purchase_order": {
     "field": "purchase_order",
-    "present": 0.0078,
+    "present": 0.0072,
     "text": null,
     "box": null,
     "line_text": null,
