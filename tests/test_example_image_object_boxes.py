@@ -7,20 +7,23 @@ image that is sent and how a box is read from the answers, without a model.
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 from collections.abc import Mapping
 from typing import Any
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
+from PIL.JpegImagePlugin import get_sampling
 
 from examples.image_object_boxes import find_boxes as fb
+from examples.image_object_boxes import make_sample
 from strands_decider.core import Request, decode_image, resized_size
 from strands_decider.core.images import MAX_SOFT_TOKENS, PATCH_SIZE, POOLING_KERNEL_SIZE
 
 # The sample's objects as (left, top, right, bottom) in pixels of the 960 x 640 drawing.
-DESK = {"mug": (410, 472, 536, 580), "clock": (120, 60, 260, 200), "plant": (700, 250, 860, 500)}
+DESK = {name: make_sample.BOXES[name] for name in ("mug", "clock", "plant")}
 
 
 def on_grid(box: tuple[float, ...], width: int, height: int) -> fb.Box:
@@ -41,13 +44,18 @@ def spread(peaks: Mapping[int, float]) -> dict[str, float]:
 
 class StubDecider:
     """`objects` maps a name to its box in positions. `decoys` maps (name, side) to a second
-    position, which that side's answer prefers slightly over the right one."""
+    position, which that side's answer prefers slightly over the right one. An `undecided` stub
+    gives every option of a pick the same score."""
 
     def __init__(
-        self, objects: Mapping[str, fb.Box], decoys: Mapping[tuple[str, str], int] | None = None
+        self,
+        objects: Mapping[str, fb.Box],
+        decoys: Mapping[tuple[str, str], int] | None = None,
+        undecided: bool = False,
     ) -> None:
         self.objects = objects
         self.decoys = decoys or {}
+        self.undecided = undecided
         self.requests: list[dict[str, Any]] = []
 
     def ask(
@@ -64,6 +72,8 @@ class StubDecider:
             elif kind == "pick":
                 options, right = question["criteria"], fb.option_name(self.objects[name])
                 share = {o: 0.8 if o == right else 0.2 / (len(options) - 1) for o in options}
+                if self.undecided:
+                    share = dict.fromkeys(options, 1 / len(options))
                 answers[key] = {"type": "choice", "probabilities": share}
             else:
                 value = self.objects.get(name, (0, 0, 1000, 1000))[fb.SIDES.index(kind)]
@@ -80,9 +90,15 @@ def desk() -> Image.Image:
         return fb.upright(opened)
 
 
-def desk_stub(**decoys: int) -> StubDecider:
+def desk_stub(undecided: bool = False, **decoys: int) -> StubDecider:
     objects = {name: on_grid(box, 960, 640) for name, box in DESK.items()}
-    return StubDecider(objects, {tuple(key.split("_")): value for key, value in decoys.items()})
+    sides = {tuple(key.split("_")): value for key, value in decoys.items()}
+    return StubDecider(objects, sides, undecided)
+
+
+def sent_image(stub: StubDecider, request: int = 0) -> Image.Image:
+    """The image a request carried, opened."""
+    return Image.open(io.BytesIO(base64.b64decode(stub.requests[request]["images"][0])))
 
 
 def test_sizes_match_the_package():
@@ -93,13 +109,36 @@ def test_sizes_match_the_package():
         assert fb.server_size(width, height) == resized_size(width, height)
 
 
-def test_image_goes_out_as_the_server_would_resize_it(desk):
+def test_a_large_image_goes_out_at_a_size_the_server_keeps(desk):
     stub = desk_stub()
     fb.find_boxes(stub, desk, {"mug": "the red mug"})
     sent = decode_image(stub.requests[0]["images"][0])
     assert (sent.format, sent.width, sent.height) == ("JPEG", 960, 624)
     assert resized_size(sent.width, sent.height) == (sent.width, sent.height)
     assert sent.tokens <= MAX_SOFT_TOKENS
+    assert get_sampling(sent_image(stub)) == 0  # 4:4:4, the color is not subsampled
+
+    # One call of `server_size` is not always enough: the server would resize this one again.
+    assert fb.server_size(1000, 2000) == (528, 1104) != resized_size(528, 1104)
+    assert fb.sent_size(1000, 2000) == (528, 1152)
+    tall = decode_image(fb.encode(Image.new("RGB", (1000, 2000), "white")))
+    assert (tall.format, tall.width, tall.height) == ("JPEG", 528, 1152)
+    for width in range(100, 4100, 97):
+        for height in range(100, 4100, 89):
+            size, server = fb.sent_size(width, height), resized_size(width, height)
+            if size == (width, height):  # the server would only enlarge it
+                assert width <= server[0] and height <= server[1]
+            else:
+                assert resized_size(*size) == size
+
+
+def test_a_small_image_goes_out_as_it_is():
+    small = Image.effect_mandelbrot((640, 480), (-2, -1.5, 1, 1.5), 60).convert("RGB")
+    stub = StubDecider({"all": (0, 0, 1000, 1000)})
+    fb.find_boxes(stub, small, {"all": "the whole image"})
+    sent = decode_image(stub.requests[0]["images"][0])
+    assert (sent.format, sent.width, sent.height) == ("PNG", 640, 480)  # not 912 x 672
+    assert sent_image(stub).convert("RGB").tobytes() == small.tobytes()  # pixel for pixel
 
 
 def test_one_request_boxes_every_phrase(desk):
@@ -152,7 +191,29 @@ def test_low_side_stays_under_the_high_side():
     high = [0.0, 0.0, 0.9, 0.0, 0.1]
     assert fb.best_pair(low, high) == (1, 2)  # 0.9 * 0.9 would put the low side past the high
     assert fb.best_pair([0.5, 0.5, 0.0], [0.0, 0.5, 0.5]) == (0, 1)  # ties: the earliest pair
-    assert fb.best_pair([0.0, 1.0], [0.0, 1.0]) == (0, 1)  # a box always has a size
+    assert fb.best_pair([0.0, 0.5, 0.5], [0.0, 0.5, 0.5]) == (1, 2)  # a box always has a size
+
+
+def test_sides_that_leave_no_box_give_none(desk):
+    assert fb.best_pair([0, 0, 0, 0, 1], [1, 0, 0, 0, 0]) is None  # the low side is past the high
+    assert fb.best_pair([0.0, 1.0], [0.0, 1.0]) is None  # both sides at one position
+
+    class Crossed(StubDecider):
+        """Puts all of ymin on the bottom border and all of ymax on the top border."""
+
+        def ask(
+            self, image: str, questions: Mapping[str, dict[str, Any]]
+        ) -> Mapping[str, dict[str, Any]]:
+            answers = dict(super().ask(image, questions))
+            for key, border in (("mug:ymin", "1000"), ("mug:ymax", "0")):
+                share = {p: float(p == border) for p in fb.POSITIONS}
+                answers[key] = {"type": "choice", "probabilities": share}
+            return answers
+
+    stub = Crossed({"mug": on_grid(DESK["mug"], 960, 640)})
+    found = fb.find_boxes(stub, desk, {"mug": "the red mug"}, pick=True)["mug"]
+    assert found == fb.Found("the red mug", pytest.approx(0.9), None)  # not the top-left corner
+    assert len(stub.requests) == 1  # and nothing to pick from
 
 
 def test_peaks_keep_the_likeliest_positions_that_stand_apart():
@@ -160,6 +221,11 @@ def test_peaks_keep_the_likeliest_positions_that_stand_apart():
     assert fb.peaks([0.0, 0.5, 0.0, 0.01, 0.0]) == [1]  # the second is under PICK_FLOOR
     assert fb.peaks([0.3, 0.4, 0.3, 0.0, 0.0]) == [1]  # neighbors are one peak
     assert fb.peaks([0.01, 0.015, 0.01, 0.012]) == [1]  # none over the floor: the likeliest
+    # A tie keeps the earlier position, as `best_pair` does, so the pick offers the own box once.
+    assert fb.peaks([0.3, 0.3, 0.1, 0.0]) == [0]
+    tied = {"ymin": [0.3, 0.3, 0.1, 0.0], "xmin": [0.3, 0.3, 0.1, 0.0]}
+    tied |= {"ymax": [0.0, 0.0, 0.5, 0.5], "xmax": [0.0, 0.0, 0.5, 0.5]}
+    assert fb.pick_options(tied, fb.own_box(tied)) == [(0, 0, 40, 40)]
 
 
 def test_pick_moves_a_side_that_landed_on_another_object(desk):
@@ -177,6 +243,14 @@ def test_pick_moves_a_side_that_landed_on_another_object(desk):
     assert stub.requests[1]["images"] == stub.requests[0]["images"]
     options = list(stub.requests[1]["questions"]["mug:pick"]["criteria"])
     assert options == [fb.option_name(look.positions), fb.option_name(truth)]
+
+
+def test_pick_ties_go_to_the_earliest_option(desk):
+    stub = desk_stub(undecided=True, mug_xmax=900)
+    found = fb.find_boxes(stub, desk, {"mug": "the red mug"}, pick=True)["mug"]
+    options = list(stub.requests[1]["questions"]["mug:pick"]["criteria"])
+    assert len(options) == 2 and found.pick_score == 0.5  # two boxes, the same score
+    assert fb.option_name(found.positions) == options[0]  # the first one offered wins
 
 
 def test_pick_is_not_asked_when_the_look_leaves_one_box(desk):
@@ -213,7 +287,8 @@ def test_boxes_are_in_pixels_of_the_upright_image():
     found = fb.find_boxes(stub, Image.open(buffer), {"all": "the whole image"})["all"]
     assert found.box == (0.0, 0.0, 100.0, 200.0)
     sent = decode_image(stub.requests[0]["images"][0])
-    assert (sent.width, sent.height) == resized_size(100, 200) == (528, 1104)
+    assert (sent.width, sent.height) == (100, 200)  # sent upright, with no orientation left
+    assert sent_image(stub).getexif().get(0x0112) is None
 
 
 def test_same_inputs_same_requests(desk):
@@ -246,3 +321,17 @@ def test_command_line_prints_results_and_draws(monkeypatch, capsys, tmp_path):
     assert results["clock"]["positions"] == list(on_grid(DESK["clock"], 960, 640))
     with Image.open(out) as drawn:
         assert drawn.size == (960, 640)
+
+
+@pytest.mark.parametrize("phrases", ['["the dog"]', '{"dog": 3}', "the dog"])
+def test_phrases_must_be_a_json_object_of_phrases(phrases, capsys):
+    with pytest.raises(SystemExit):
+        fb.main(["--phrases", phrases])
+    assert "argument --phrases" in capsys.readouterr().err
+
+
+def test_the_sample_is_the_drawing_the_script_makes(desk):
+    again = make_sample.draw()
+    assert again.size == desk.size == (960, 640)
+    # Pillow versions can differ by a shade at a shape's edge, so the two are compared loosely.
+    assert max(ImageStat.Stat(ImageChops.difference(again, desk)).mean) < 1

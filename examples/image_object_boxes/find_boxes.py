@@ -3,6 +3,9 @@
 **Experimental.** A sample of what the existing question types can do with an image, written to
 be read rather than deployed. The wording, the grid and the thresholds are illustrative.
 
+This is zero-shot visual grounding, not object detection. Each phrase gets one box, and nothing
+is trained for it: the boxes come from the released weights as they are.
+
 The model never writes a coordinate. It reads the image and, for each phrase, answers five
 questions in one request (the look):
 
@@ -12,7 +15,8 @@ questions in one request (the look):
   with no box.
 
 The box is read from the four answers. On each axis it is the pair of positions, low side then
-high side, with the largest product of probabilities among the pairs that keep low < high.
+high side, with the largest product of probabilities among the pairs that keep low < high. A
+phrase whose sides leave no such pair with a product above 0 gets no box.
 
 The four sides are answered independently, so one of them can land on a neighboring object.
 An optional second request (the pick, `pick=True` or `--pick`) checks for that. It writes out a
@@ -80,7 +84,7 @@ Box = tuple[int, int, int, int]
 class Found:
     phrase: str
     present: float
-    box: tuple[float, float, float, float] | None  # left, top, right, bottom; None when absent
+    box: tuple[float, float, float, float] | None  # left, top, right, bottom; None: no box
     positions: Box | None = None  # the same box as the model chose it
     look_score: float | None = None  # product of the four sides' probabilities for this box
     pick_score: float | None = None  # None when the pick was not asked
@@ -120,15 +124,39 @@ def server_size(width: int, height: int) -> tuple[int, int]:
     return target_width, target_height
 
 
+def sent_size(width: int, height: int) -> tuple[int, int]:
+    """The size an upright image of `width` x `height` goes out at.
+
+    An image the server would only enlarge keeps its own size. A larger one gets a size the
+    server keeps as it is. `server_size` alone is not always one: it rounds each side down to a
+    multiple of 48 pixels, which changes the aspect ratio, and the new ratio can round to a
+    larger size. Asking again until the answer stops changing ends at a size that stays.
+    """
+    size = server_size(width, height)
+    if width <= size[0] and height <= size[1]:
+        return width, height
+    while (again := server_size(*size)) != size:
+        size = again
+    return size
+
+
 def encode(image: Image.Image) -> str:
-    """An upright image as the request carries it: a base64 JPEG at the size the server would
-    resize it to anyway, so the upload stays small whatever the photo's size."""
-    width, height = server_size(*image.size)
-    bicubic = Image.Resampling.BICUBIC
-    # Width first, then height: the server's own order (`resize_image`).
-    small = image.resize((width, image.height), bicubic).resize((width, height), bicubic)
+    """An upright image as the request carries it, in base64.
+
+    An image the server would only enlarge goes out as it is, as a PNG. A larger one is reduced
+    to `sent_size` and goes out as a JPEG, so the upload stays small whatever the photo's size
+    and the server does not resize it a second time.
+    """
+    size = sent_size(*image.size)
     buffer = io.BytesIO()
-    small.save(buffer, format="JPEG", quality=92)
+    if size == image.size:
+        image.save(buffer, format="PNG")
+    else:
+        bicubic = Image.Resampling.BICUBIC
+        # Width first, then height: the server's own order (`resize_image`).
+        small = image.resize((size[0], image.height), bicubic).resize(size, bicubic)
+        # Color at full resolution (4:4:4), so sharp colored edges are not smeared.
+        small.save(buffer, format="JPEG", quality=92, subsampling=0)
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
@@ -185,27 +213,34 @@ def pick_question(phrase: str, boxes: Sequence[Box]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- reading the look
 
 
-def best_pair(low: Sequence[float], high: Sequence[float]) -> tuple[int, int]:
-    """Indices (i, j) with i < j and the largest low[i] * high[j]. Ties go to the earliest."""
+def best_pair(low: Sequence[float], high: Sequence[float]) -> tuple[int, int] | None:
+    """Indices (i, j) with i < j and the largest low[i] * high[j]. Ties go to the earliest.
+
+    None when every such product is 0: the low side is not under the high side anywhere.
+    """
     pairs = ((i, j) for i in range(len(low)) for j in range(i + 1, len(high)))
-    return max(pairs, key=lambda pair: low[pair[0]] * high[pair[1]])
+    i, j = max(pairs, key=lambda pair: low[pair[0]] * high[pair[1]])
+    return (i, j) if low[i] * high[j] > 0 else None
 
 
-def own_box(sides: Mapping[str, Sequence[float]]) -> Box:
-    """The box the look gives on its own. `sides` maps each side to its probabilities, one per
-    position."""
-    top, bottom = best_pair(sides["ymin"], sides["ymax"])
-    left, right = best_pair(sides["xmin"], sides["xmax"])
-    return top * STEP, left * STEP, bottom * STEP, right * STEP
+def own_box(sides: Mapping[str, Sequence[float]]) -> Box | None:
+    """The box the look gives on its own, or None when its sides leave no box. `sides` maps each
+    side to its probabilities, one per position."""
+    rows = best_pair(sides["ymin"], sides["ymax"])
+    columns = best_pair(sides["xmin"], sides["xmax"])
+    if rows is None or columns is None:
+        return None
+    return rows[0] * STEP, columns[0] * STEP, rows[1] * STEP, columns[1] * STEP
 
 
 def peaks(p: Sequence[float]) -> list[int]:
     """The positions the pick tries for one side, as indices: its local maxima, likeliest first,
     each at least `PICK_FLOOR` and `PICK_APART` positions from the ones already kept, at most
-    `PICK_PEAKS`. With none over the floor, the likeliest position alone."""
+    `PICK_PEAKS`. With none over the floor, the likeliest position alone. Of neighbors with the
+    same probability the earliest is the maximum, as in `best_pair`."""
     last = len(p) - 1
     local = [
-        i for i in range(len(p)) if (i == 0 or p[i] >= p[i - 1]) and (i == last or p[i] > p[i + 1])
+        i for i in range(len(p)) if (i == 0 or p[i] > p[i - 1]) and (i == last or p[i] >= p[i + 1])
     ]
     kept: list[int] = []
     for i in sorted(local, key=lambda i: -p[i]):
@@ -260,7 +295,9 @@ def find_boxes(
                 side: [answers[f"{name}:{side}"]["probabilities"][p] for p in POSITIONS]
                 for side in SIDES
             }
-            looks[name] = (sides, own_box(sides))
+            own = own_box(sides)
+            if own is not None:
+                looks[name] = (sides, own)
 
     options = {name: pick_options(*look) for name, look in looks.items()} if pick else {}
     pick_questions = {
@@ -350,12 +387,23 @@ SAMPLE_PHRASES = {
 }
 
 
+def phrases_argument(text: str) -> dict[str, str]:
+    """`--phrases` as a JSON object of name -> phrase, or a parser error."""
+    try:
+        phrases: Any = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(f"not JSON ({exc})") from None
+    if not isinstance(phrases, dict) or not all(isinstance(v, str) for v in phrases.values()):
+        raise argparse.ArgumentTypeError(f"expected a JSON object of name -> phrase, got {text!r}")
+    return phrases
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("image", nargs="?", type=Path, default=SAMPLE)
     parser.add_argument(
         "--phrases",
-        type=json.loads,
+        type=phrases_argument,
         default=SAMPLE_PHRASES,
         help='JSON object of name -> phrase, e.g. \'{"dog": "the dog on the left"}\'',
     )
@@ -371,7 +419,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.show_requests:
         for number, (request, response) in enumerate(decider.exchanges, start=1):
-            sizes = [f"<base64 JPEG, {len(data):,} characters>" for data in request["images"]]
+            # A JPEG in base64 begins with "/9j/". The other form `encode` sends is a PNG.
+            sizes = [
+                f"<base64 {'JPEG' if data.startswith('/9j/') else 'PNG'}, {len(data):,} characters>"
+                for data in request["images"]
+            ]
             print(f"--- request {number} ---\n{json.dumps({**request, 'images': sizes}, indent=2)}")
             print(f"--- response {number} ---\n{json.dumps(response, indent=2)}")
     print(json.dumps({name: asdict(found) for name, found in results.items()}, indent=2))

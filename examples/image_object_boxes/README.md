@@ -6,9 +6,10 @@ for each side of the box, and one `noul` that says whether the image shows the o
 box is read from the probabilities of the answers, and every phrase about one image goes in the
 same request.
 
-The v2 models were trained on text only, and an image reaches them through the base model's own
-image input, so the boxes here come from the released weights as they are. Each phrase gets one
-box. The example does not list every object of a class the way a detector does.
+This is zero-shot visual grounding, not object detection. Each phrase gets one box, and the
+example does not list every object of a class the way a detector does. The v2 models were trained
+on text only, and an image reaches them through the base model's own image input, so the boxes
+come from the released weights as they are.
 
 **Pinned to:** `strands-decider` 0.4.0 and
 [`StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611`](https://huggingface.co/StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611)
@@ -37,7 +38,9 @@ python examples/image_object_boxes/find_boxes.py --show-requests
 
 With no arguments it reads [`sample_desk.png`](sample_desk.png), a synthetic drawing of a desk,
 and asks for four phrases. One of them, "the laptop", names something the drawing does not show.
-Pass your own image and phrases:
+The drawing was made for this example: [`make_sample.py`](make_sample.py) draws it from flat
+shapes with Pillow. It holds no photo and no third-party asset, and it is under this repository's
+license, Apache-2.0. Pass your own image and phrases:
 
 ```bash
 python examples/image_object_boxes/find_boxes.py photo.jpg \
@@ -53,9 +56,11 @@ example needs Pillow, which `strands-decider` already installs, and the standard
 The example sends one request per image, whatever the number of phrases. This page calls that
 request the look. `--pick` adds a second request, the pick.
 
-1. The example turns the image upright by its EXIF orientation and sends it as a JPEG at the
-   size the server would resize it to anyway, which is at most 280 soft tokens of 48 x 48 pixels
-   (960 x 624 for the sample). A large photo therefore stays a small upload.
+1. The example turns the image upright by its EXIF orientation. An image the server would only
+   enlarge goes out as it is, as a PNG. A larger one is reduced first and goes out as a JPEG, at
+   a size the server keeps as it is: at most 280 soft tokens of 48 x 48 pixels (960 x 624 for
+   the sample). A large photo therefore stays a small upload, and the server does not resize it
+   a second time.
 2. Four `choice` questions per phrase ask where each side is: ymin, xmin, ymax and xmax. The
    options of each are the 51 positions 0, 20, ... 1000, in thousandths of the image's height
    (ymin, ymax) or width (xmin, xmax).
@@ -63,7 +68,8 @@ request the look. `--pick` adds a second request, the pick.
    below `PRESENT` (0.3) ends that phrase with `"box": null`.
 4. The example reads the box from the four answers. On each axis it takes the pair of positions,
    low side and high side, with the largest product of probabilities among the pairs where low is
-   under high, so a box always has a size.
+   under high, so a box always has a size. A phrase whose sides leave no such pair with a product
+   above 0 gets `"box": null`.
 5. With `--pick`, a second request checks the box. The four sides are answered independently, so
    one of them can land on a neighboring object. The pick is one more `choice` per phrase whose
    options are whole boxes, written as numbers. The look's own box comes first, then every other
@@ -79,20 +85,8 @@ answer alone or beside others. Each phrase adds about 1,930 input tokens to the 
 
 ### Which model
 
-Use the 26B-A4B or the 31B. The numbers below are directional. The first two columns are the
-share of 480 phrases sampled from the RefCOCO validation split whose box has an IoU of at least
-0.5 with the annotated box, with a box returned for every phrase (`present=0`). The last two
-columns use the `noul` score at the default `PRESENT`. They show how many of those 480 phrases
-keep their box, and how many of 240 gRefCOCO phrases that describe nothing in their image get
-none.
-
-| Model | One request | With the pick | Box kept | No box when absent |
-| --- | --- | --- | --- | --- |
-| E2B | 18.8 | 16.7 | 87.7 | 77.9 |
-| E4B | 37.5 | 43.8 | 89.4 | 83.8 |
-| 12B | 64.4 | 69.4 | 94.4 | 79.2 |
-| 26B-A4B | 75.4 | 80.2 | 94.2 | 85.8 |
-| 31B | 78.1 | 82.1 | 95.0 | 80.8 |
+Use the 26B-A4B, which the example is pinned to, or the 31B. The smaller the model, the fewer of
+its boxes land on the object.
 
 ### Known limits
 
