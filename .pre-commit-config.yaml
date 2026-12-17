@@ -12,8 +12,8 @@
 repos:
   - repo: local
     hooks:
-      - id: ruff
-        name: ruff (legacy alias)
+      - id: ruff-check
+        name: ruff check
         entry: ruff check --fix --force-exclude
         language: system
         types_or: [python, pyi]
