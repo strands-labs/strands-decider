@@ -62,6 +62,34 @@ improvement. Also report the latency increase required to reach peak throughput.
 Failure-free throughput matters. Timeouts, refusals, incomplete answer sets, OOMs, and server
 crashes cannot be excluded from the interpretation merely because successful requests were fast.
 
+## VPC Block Public Access
+
+An account-level VPC Block Public Access (BPA) policy set to `block-ingress` or
+`block-bidirectional` drops return traffic for the SSM agent's outbound call to
+`ssm.<region>.amazonaws.com` at the IGW. A fresh EC2 client never registers with SSM, so
+`send_command` returns `InvalidInstanceId`, and interactive SSH into the instance times out
+even with a correct security group. The failure looks like an EC2 problem because
+`describe-instance-status` returns `ok/ok`; the drop is above the SG and NACL layer.
+
+`run_on_ec2.py` detects BPA in the preflight and self-remediates: if `InternetGatewayBlockMode`
+is not `off` and the default VPC has no live `allow-bidirectional` exclusion, the script
+creates three temporary interface endpoints (`ssm`, `ssmmessages`, `ec2messages`) in the
+default VPC so the agent reaches the control plane over PrivateLink. The endpoints are torn
+down after the instance terminates. Nothing about the account-level BPA policy is changed.
+
+Caveat: the auto-remediation covers only the SSM control-plane path. The benchmark agent on
+the instance still reaches SageMaker, Lambda, and S3 over the IGW; if your BPA policy breaks
+those paths, add the relevant exclusion or extra PrivateLink endpoints manually.
+
+To verify BPA state or add a broader exclusion yourself:
+
+```bash
+aws ec2 describe-vpc-block-public-access-options --region REGION
+aws ec2 describe-vpc-block-public-access-exclusions --region REGION --max-results 100
+aws ec2 create-vpc-block-public-access-exclusion --region REGION \
+    --vpc-id vpc-... --internet-gateway-exclusion-mode allow-bidirectional
+```
+
 ## Baselines and artifacts
 
 The first standard run becomes the accepted baseline; later compatible runs become candidates.

@@ -41,6 +41,176 @@ def warn_on_fail(label: str) -> Iterator[None]:
         print(f"{label} cleanup warning: {error}", file=sys.stderr, flush=True)
 
 
+SSM_ENDPOINT_SERVICES = ("ssm", "ssmmessages", "ec2messages")
+
+
+def check_vpc_block_public_access(ec2: Any, region: str) -> bool:
+    """Decide whether SSM-over-PrivateLink is required to reach the control plane.
+
+    Account-level VPC Block Public Access can drop return traffic for the SSM agent's
+    outbound calls through the IGW, so the instance never registers and `send_command`
+    returns ``InvalidInstanceId``. When BPA is active and the default VPC has no
+    ``allow-bidirectional`` exclusion, the launcher provisions temporary SSM interface
+    endpoints so traffic stays on PrivateLink instead of the IGW.
+
+    Returns True when the caller must provision SSM endpoints before launch.
+    """
+    try:
+        options = ec2.describe_vpc_block_public_access_options()["VpcBlockPublicAccessOptions"]
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code", "")
+        if code in {"InvalidAction", "UnsupportedOperation"}:
+            # Older boto3 or regions without BPA: don't block on a feature probe.
+            print(f"vpc block-public-access check skipped: {error}", file=sys.stderr, flush=True)
+            return False
+        raise
+    mode = options.get("InternetGatewayBlockMode", "off")
+    if mode == "off":
+        return False
+    vpcs = ec2.describe_vpcs(Filters=[{"Name": "is-default", "Values": ["true"]}])["Vpcs"]
+    if len(vpcs) != 1:
+        # Let the launch code raise its own authoritative error.
+        return False
+    vpc_id = vpcs[0]["VpcId"]
+    exclusions: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        kwargs: dict[str, Any] = {"MaxResults": 100}
+        if next_token:
+            kwargs["NextToken"] = next_token
+        resp = ec2.describe_vpc_block_public_access_exclusions(**kwargs)
+        exclusions.extend(resp.get("VpcBlockPublicAccessExclusions", []))
+        next_token = resp.get("NextToken")
+        if not next_token:
+            break
+    allowed_modes = {"allow-bidirectional"}
+    allowed_states = {"create-complete", "update-complete"}
+    for exclusion in exclusions:
+        if exclusion.get("ResourceArn", "").endswith(f":vpc/{vpc_id}") and (
+            exclusion.get("InternetGatewayExclusionMode") in allowed_modes
+            and exclusion.get("State") in allowed_states
+        ):
+            print(
+                f"BPA mode={mode} active; default VPC {vpc_id} has a live bidirectional "
+                "exclusion, SSM will reach the control plane over the IGW.",
+                flush=True,
+            )
+            return False
+    print(
+        f"BPA mode={mode} active in {region} and default VPC {vpc_id} has no bidirectional "
+        "exclusion; provisioning temporary SSM interface endpoints so the agent stays on "
+        "PrivateLink.",
+        flush=True,
+    )
+    return True
+
+
+def provision_ssm_endpoints(
+    ec2: Any,
+    vpc_id: str,
+    subnet_id: str,
+    instance_sg_id: str,
+    region: str,
+    suffix: str,
+    delete_after: str,
+) -> tuple[list[str], str | None]:
+    """Create interface VPC endpoints for SSM so the agent can reach the control plane.
+
+    Three endpoints are needed: ``ssm``, ``ssmmessages``, and ``ec2messages``. They share a
+    dedicated security group that only allows 443/tcp from ``instance_sg_id``. Private DNS
+    is enabled so the agent's default endpoint URL resolves to the endpoint ENI.
+
+    Returns ``(endpoint_ids, endpoint_sg_id)`` for teardown. On any failure during setup,
+    the partially-created resources are rolled back and the exception re-raises.
+    """
+    tags = [
+        {"Key": "Purpose", "Value": "temporary-benchmark-client"},
+        {"Key": "DeleteAfter", "Value": delete_after},
+    ]
+    endpoint_sg_id: str | None = None
+    endpoint_ids: list[str] = []
+    try:
+        endpoint_sg_id = ec2.create_security_group(
+            GroupName=f"strands-decider-benchmark-ssm-{suffix}",
+            Description="SSM VPC-endpoint ingress for temporary benchmark client",
+            VpcId=vpc_id,
+            TagSpecifications=[{"ResourceType": "security-group", "Tags": tags}],
+        )["GroupId"]
+        ec2.authorize_security_group_ingress(
+            GroupId=endpoint_sg_id,
+            IpPermissions=[
+                {
+                    "IpProtocol": "tcp",
+                    "FromPort": 443,
+                    "ToPort": 443,
+                    "UserIdGroupPairs": [{"GroupId": instance_sg_id}],
+                }
+            ],
+        )
+        print(f"created SSM-endpoint security group {endpoint_sg_id}", flush=True)
+
+        for svc in SSM_ENDPOINT_SERVICES:
+            endpoint_id = ec2.create_vpc_endpoint(
+                VpcId=vpc_id,
+                ServiceName=f"com.amazonaws.{region}.{svc}",
+                VpcEndpointType="Interface",
+                SubnetIds=[subnet_id],
+                SecurityGroupIds=[endpoint_sg_id],
+                PrivateDnsEnabled=True,
+                TagSpecifications=[{"ResourceType": "vpc-endpoint", "Tags": tags}],
+            )["VpcEndpoint"]["VpcEndpointId"]
+            endpoint_ids.append(endpoint_id)
+            print(f"created VPC endpoint {endpoint_id} for {svc}", flush=True)
+
+        # Wait for all endpoints to be Available so the SSM agent resolves them on first boot.
+        deadline = time.monotonic() + 300
+        pending = set(endpoint_ids)
+        while pending and time.monotonic() < deadline:
+            resp = ec2.describe_vpc_endpoints(VpcEndpointIds=list(pending))
+            for ep in resp.get("VpcEndpoints", []):
+                if ep["State"] == "available":
+                    pending.discard(ep["VpcEndpointId"])
+                elif ep["State"] in {"failed", "deleting", "deleted", "rejected"}:
+                    raise RuntimeError(
+                        f"VPC endpoint {ep['VpcEndpointId']} entered state {ep['State']}"
+                    )
+            if pending:
+                time.sleep(5)
+        if pending:
+            raise RuntimeError(f"VPC endpoints not available after 5m: {sorted(pending)}")
+        print("SSM VPC endpoints available", flush=True)
+        return endpoint_ids, endpoint_sg_id
+    except Exception:
+        # Roll back whatever we created so cleanup doesn't leak on a half-built state.
+        if endpoint_ids:
+            with warn_on_fail("ssm-endpoints-rollback"):
+                ec2.delete_vpc_endpoints(VpcEndpointIds=endpoint_ids)
+        if endpoint_sg_id:
+            with warn_on_fail("ssm-endpoint-sg-rollback"):
+                ec2.delete_security_group(GroupId=endpoint_sg_id)
+        raise
+
+
+def delete_ssm_endpoints(ec2: Any, endpoint_ids: list[str]) -> None:
+    """Delete the endpoints provisioned by provision_ssm_endpoints and wait for them to go."""
+    if not endpoint_ids:
+        return
+    ec2.delete_vpc_endpoints(VpcEndpointIds=endpoint_ids)
+    deadline = time.monotonic() + 300
+    pending = set(endpoint_ids)
+    while pending and time.monotonic() < deadline:
+        resp = ec2.describe_vpc_endpoints(VpcEndpointIds=list(pending))
+        still_there = {
+            ep["VpcEndpointId"]
+            for ep in resp.get("VpcEndpoints", [])
+            if ep["State"] not in {"deleted", "failed"}
+        }
+        pending = pending & still_there
+        if pending:
+            time.sleep(5)
+    print(f"deleted SSM VPC endpoints {endpoint_ids}", flush=True)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -460,6 +630,7 @@ def main() -> int:
     lambda_client = session.client("lambda")
     s3 = session.client("s3")
     ssm = session.client("ssm")
+    needs_ssm_endpoints = check_vpc_block_public_access(ec2, region)
     suffix = uuid.uuid4().hex[:10]
     role_name = f"strands-decider-benchmark-{suffix}"
     profile_name = role_name
@@ -471,6 +642,8 @@ def main() -> int:
     delete_after = (datetime.now(UTC) + timedelta(hours=8)).isoformat(timespec="seconds")
     instance_id: str | None = None
     group_id: str | None = None
+    ssm_endpoint_ids: list[str] = []
+    ssm_endpoint_sg_id: str | None = None
     role_created = False
     profile_created = False
     bucket_created = False
@@ -655,6 +828,17 @@ def main() -> int:
             if not subnets:
                 raise RuntimeError(f"no default-VPC subnet found in {region}")
 
+            if needs_ssm_endpoints:
+                ssm_endpoint_ids, ssm_endpoint_sg_id = provision_ssm_endpoints(
+                    ec2,
+                    vpc_id=vpc_id,
+                    subnet_id=subnets[0]["SubnetId"],
+                    instance_sg_id=group_id,
+                    region=region,
+                    suffix=suffix,
+                    delete_after=delete_after,
+                )
+
             instance_type = ec2.describe_instance_types(InstanceTypes=[args.instance_type])[
                 "InstanceTypes"
             ][0]
@@ -813,6 +997,25 @@ def main() -> int:
                         WaiterConfig={"Delay": 5, "MaxAttempts": 120},
                     )
                     print(f"{instance_id} terminated", flush=True)
+
+            if ssm_endpoint_ids:
+                with warn_on_fail("ssm-endpoints"):
+                    delete_ssm_endpoints(ec2, ssm_endpoint_ids)
+
+            if ssm_endpoint_sg_id:
+                with warn_on_fail("ssm-endpoint-sg"):
+                    for _ in range(30):
+                        try:
+                            ec2.delete_security_group(GroupId=ssm_endpoint_sg_id)
+                            print(
+                                f"deleted SSM-endpoint security group {ssm_endpoint_sg_id}",
+                                flush=True,
+                            )
+                            break
+                        except ClientError as error:
+                            if error.response["Error"]["Code"] != "DependencyViolation":
+                                raise
+                            time.sleep(5)
 
             if group_id:
                 with warn_on_fail("security-group"):
