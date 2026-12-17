@@ -12,6 +12,8 @@ it. Three requests per document, each one batch of questions over one state:
 3. `choice`: which candidate substring of that line is exactly the value? This request reads
    only the chosen lines and their neighbors, every chosen line in one state.
 
+The three-request design comes from @pauldebanshu19 in #196.
+
 Candidate rules (deterministic, and bounded by the server's option limit):
 
 - **Lines.** The document split on newlines and then at sentence ends, each trimmed of
@@ -44,6 +46,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
@@ -71,6 +74,12 @@ STOPWORDS = frozenset(
     "these those which who whom whose its it their his her our your shall will may".split()
 )
 """No run of words starts or ends with one of these."""
+
+ABBREVIATIONS = frozenset("mr mrs ms dr st no nos inc ltd co corp jr sr vs etc e.g i.e u.s".split())
+"""A line is not cut after one of these, or after a single letter such as an initial.
+
+Each is compared lowercase and without its trailing period, so `No. 4471` stays one line.
+"""
 
 EXCERPT = (
     "Document excerpt (the marked line is between >>> and <<<):\n{prev}\n>>> {line} <<<\n{next}"
@@ -125,11 +134,19 @@ def normalize(text: str) -> str:
 
 
 def split_lines(document: str) -> list[Line]:
-    """The document split at `\\n`, then at sentence ends inside each line."""
+    """The document split at `\\n`, then at sentence ends inside each line.
+
+    A sentence end right after a word in `ABBREVIATIONS` or a single letter is not cut.
+    """
     lines: list[Line] = []
     offset = 0
     for raw in document.split("\n"):
-        cuts = [0, *(m.end() for m in _SENTENCE_END.finditer(raw)), len(raw)]
+        cuts = [0]
+        for m in _SENTENCE_END.finditer(raw):
+            word = raw[: m.start()].rsplit(maxsplit=1)[-1].lower().removesuffix(".")
+            if word not in ABBREVIATIONS and not (len(word) == 1 and word.isalpha()):
+                cuts.append(m.end())
+        cuts.append(len(raw))
         for a, b in pairwise(cuts):
             stripped = raw[a:b].strip()
             if stripped:
@@ -140,9 +157,11 @@ def split_lines(document: str) -> list[Line]:
 
 
 def _trim(document: str, start: int, end: int) -> tuple[int, int]:
-    """Edge punctuation off a span, except a bracket whose pair is inside the span.
+    """Edge punctuation off a span, except a bracket whose pair is inside the span, or a sign.
 
-    `(212) 555-0100` stays whole, and `Agreement).` loses its unpaired `)` and the `.`.
+    `(212) 555-0100` stays whole, and `Agreement).` loses its unpaired `)` and the `.`. A
+    leading hyphen or en dash stays before a digit or a currency sign, so `-$120.00` keeps its
+    sign and `- Widget` does not.
     """
 
     def paired_open(i: int) -> bool:
@@ -151,7 +170,12 @@ def _trim(document: str, start: int, end: int) -> tuple[int, int]:
     def paired_close(i: int) -> bool:
         return document[i] in _CLOSE and _OPEN[_CLOSE.index(document[i])] in document[start:i]
 
-    while start < end and document[start] in _EDGE and not paired_open(start):
+    def sign(i: int) -> bool:
+        if document[i] not in "-\u2013" or i + 1 == end:
+            return False
+        return document[i + 1].isdigit() or unicodedata.category(document[i + 1]) == "Sc"
+
+    while start < end and document[start] in _EDGE and not (paired_open(start) or sign(start)):
         start += 1
     while end > start and document[end - 1] in _EDGE and not paired_close(end - 1):
         end -= 1

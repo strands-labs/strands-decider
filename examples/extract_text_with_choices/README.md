@@ -46,7 +46,9 @@ needs nothing beyond the standard library.
 ## How it works
 
 Three requests per document, each one batch of questions over one `state`. The first two read
-the whole document.
+the whole document. The three-request design comes from
+[@pauldebanshu19](https://github.com/pauldebanshu19) in
+[#196](https://github.com/strands-labs/strands-decider/pull/196).
 
 1. **Is it there?** One `noul` per field. A score below `PRESENT` (0.5) ends that field with an
    empty result, and nothing more is asked about it.
@@ -65,27 +67,29 @@ on the server's `choice`.
 
 - **Lines.** The document split on newlines, and each line again at every `.`, `!`, `?` or `;`
   that is followed by whitespace and then a capital letter or a digit, optionally after an
-  opening quote or bracket. Each piece is trimmed of surrounding whitespace, and blank pieces are
-  dropped. A `choice` takes at most 255 options, so a longer document is ranked in rounds:
-  the lines are split into the fewest groups of at most 255, sizes as even as possible, a winner
-  is picked from each group, and the winners go through the same step until one line is left.
-  601 lines take two line requests: three groups of about 200, then a final of three.
+  opening quote or bracket. A line is not cut after a single letter, such as the initial in
+  `Michael A. Lynch`, or after one of the abbreviations in `ABBREVIATIONS` (`Mr.`, `No.`, `U.S.`
+  and a few more), so `Invoice No. 4471 is due.` stays one line. Each piece is trimmed of
+  surrounding whitespace, and blank pieces are dropped. A `choice` takes at most 255 options,
+  so a longer document is ranked in rounds: the lines are split into the fewest groups of at
+  most 255, sizes as even as possible, a winner is picked from each group, and the winners go
+  through the same step until one line is left. 601 lines take two line requests: three groups
+  of about 200, then a final of three.
 - **Substrings.** The candidates are the whole line, its clause pieces (the line cut at each `,`,
   `;` or `:` followed by whitespace, keeping the pieces of three words or more), and every run of
   up to 12 words that neither starts nor ends with a stopword such as "the" or "of". Each is
   trimmed of edge punctuation, except a bracket whose pair is inside it, so `(212) 555-0100`
-  stays whole. A candidate that ends with a bracketed group is also offered without the group,
-  and one that is a single bracketed group also by its inside. Inner punctuation stays, so
-  `14 March, 2026` is one candidate.
+  stays whole. A leading `-` or `–` also stays when a digit or a currency sign follows it, so
+  `-$120.00` and `-1,234.56` keep their sign, and `Item - Widget` still gives `Widget`. A
+  candidate that ends with a bracketed group is also offered without the group, and one that is
+  a single bracketed group also by its inside. Inner punctuation stays, so `14 March, 2026` is
+  one candidate.
 - **Long lines.** A line with more than 255 candidates is asked in the fewest even groups of at
   most 255, and the top two of each group go to a final round, so no candidate is left out.
 
 `MAX_NGRAM` in `extract.py` sets the longest run of words, 12 by default. A larger value offers
 longer answers and more options per line, so more lines pass 255 options and go through the
-groups and final round above. Over 766 questions from six public extraction datasets, each with
-its answer in the text, 30 instead of 12 gives the line that holds the answer 178 options on
-average instead of 108, puts 19.5% of those lines over 255 options instead of 6.5%, and offers
-the answer for two more questions, 743 instead of 741.
+groups and final round above.
 
 The model reads each candidate with its whitespace collapsed to single spaces. The returned
 `start` and `end` always point into the original document (zero-based, end-exclusive), and
@@ -95,8 +99,10 @@ double spaces even though the model saw `Northwind Paper Supply`.
 ### Known limits
 
 - A value must sit inside one line. Values that wrap across lines or cross a sentence end are
-  never offered. The sentence rule also cuts after an abbreviation followed by a capital or a digit,
-  so `Mr. Smith` and `No. 5` are split in two.
+  never offered. The sentence rule keeps `Mr. Smith` and `No. 5` whole, but it still cuts after
+  any other abbreviation followed by a capital or a digit, so `Sept. 5, 2026` is split in two.
+  It also leaves a real sentence end uncut when the sentence ends with one of those abbreviations
+  or a single letter, as in `paid by Acme Inc. The rest`.
 - A run of more than 12 words is offered only when it is the whole line or a clause piece. No
   run starts or ends with a stopword, and edge punctuation is trimmed, so `the Company` comes
   back as `Company` and `Acme Corp.` as `Acme Corp`.

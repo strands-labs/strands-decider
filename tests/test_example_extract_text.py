@@ -351,6 +351,17 @@ def test_lines_split_at_sentence_ends():
         assert len(ex.split_lines(document)) == 1
 
 
+def test_lines_are_not_cut_after_an_abbreviation_or_an_initial():
+    for document in ["Invoice No. 4471 is due.", "Paid to U.S. Bank.", "Michael A. Lynch signed."]:
+        assert [line.text for line in ex.split_lines(document)] == [document]
+    lines = ex.split_lines("Mr. Smith signed. Mrs. Jones paid.")
+    assert [line.text for line in lines] == ["Mr. Smith signed.", "Mrs. Jones paid."]
+    document = "Invoice No. 4471 is due."
+    stub = StubDecider({"number": ("Invoice No", "4471")})
+    result = ex.extract(stub, document, {"number": "invoice number"})["number"]
+    assert result.span == ex.Span(document.index("4471"), document.index("4471") + 4, "4471")
+
+
 def test_words_trim_punctuation_but_keep_it_inside_runs():
     document = "Date: (14 March, 2026)."
     line = ex.split_lines(document)[0]
@@ -365,6 +376,19 @@ def test_candidates_keep_paired_brackets_and_trim_the_rest():
     assert "now" in texts
     texts = [s.text for s in ex.span_candidates(*_one_line('the Company (the "Buyer")'))]
     assert texts[:2] == ['the Company (the "Buyer")', "the Company"]  # without the group
+
+
+def test_a_leading_minus_stays_before_a_digit_or_a_currency_sign():
+    for document, value in [
+        ("Discount: -$120.00", "-$120.00"),
+        ("Balance -1,234.56 due", "-1,234.56"),
+        ("Refund \u2013$5.00", "\u2013$5.00"),
+    ]:
+        texts = [s.text for s in ex.span_candidates(*_one_line(document))]
+        assert value in texts
+        assert value[1:] not in texts  # offered with its sign only
+    texts = [s.text for s in ex.span_candidates(*_one_line("Item - Widget"))]
+    assert texts == ["Item - Widget", "Item", "Widget"]
 
 
 def test_candidates_are_clause_pieces_and_runs_of_up_to_twelve_words():
