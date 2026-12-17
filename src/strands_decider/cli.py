@@ -209,12 +209,16 @@ def serve_vllm_cmd(
     max_length: int | None = typer.Option(None, "--max-length"),
     max_num_batched_tokens: int | None = typer.Option(None, "--max-num-batched-tokens"),
     max_num_seqs: int | None = typer.Option(None, "--max-num-seqs"),
+    max_images: int = typer.Option(
+        4, "--max-images", help="images per request (ignored if the checkpoint takes text only)"
+    ),
     gpu_memory_utilization: float = typer.Option(0.90, "--gpu-memory-utilization"),
     tensor_parallel_size: int = typer.Option(1, "--tensor-parallel-size"),
     data_parallel_size: int = typer.Option(1, "--data-parallel-size"),
     limit_concurrency: int = typer.Option(128, "--limit-concurrency"),
 ) -> None:
-    """Serve POST /v1/systemone on vLLM (text-only, needs the 'vllm' extra).
+    """Serve POST /v1/systemone on vLLM (text, and images when the checkpoint takes them; needs
+    the 'vllm' extra).
 
     Separate from `serve` because the flag surface (vLLM engine args, text-only E2B, FlashAttention
     only) does not overlap with the transformers/MLX backends. See docs/inference.md.
@@ -260,6 +264,7 @@ def serve_vllm_cmd(
             max_length=max_length,
             max_num_batched_tokens=max_num_batched_tokens,
             max_num_seqs=max_num_seqs,
+            max_images=max_images,
             gpu_memory_utilization=gpu_memory_utilization,
             tensor_parallel_size=tensor_parallel_size,
             data_parallel_size=data_parallel_size,
