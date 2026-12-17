@@ -1,0 +1,31 @@
+# Codecov project + patch targets.
+#
+# The vllm-plugin CI leg runs pytest-cov with --cov=strands_decider.vllm (dotted name). That
+# form forces coverage.py to import the package at config time to resolve its file paths,
+# which runs the package's module-level statements *before* coverage.start() — so top-level
+# constants, class defs, and import lines in `strands_decider.vllm.*` systematically report
+# as missed. Codecov's default `patch: auto` compares patch coverage to the project ratio
+# (~84%+), which no PR touching module-level vllm code can ever hit for that reason.
+#
+# Project default (auto, 1% threshold) catches any real regression in overall coverage; the
+# patch target is set to an absolute 65% so a patch is only flagged when it is meaningfully
+# less tested than the lines around it, not because of a measurement artefact.
+coverage:
+  round: nearest
+  precision: 2
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 1%
+        if_ci_failed: error
+    patch:
+      default:
+        target: 65%
+        threshold: 1%
+        if_ci_failed: error
+
+comment:
+  layout: "reach, diff, flags, files"
+  behavior: default
+  require_changes: false
