@@ -65,14 +65,23 @@ def check_vpc_block_public_access(ec2: Any, region: str) -> None:
     if len(vpcs) != 1:
         raise RuntimeError(f"expected one default VPC, found {len(vpcs)}")
     vpc_id = vpcs[0]["VpcId"]
-    exclusions = ec2.describe_vpc_block_public_access_exclusions().get(
-        "VpcBlockPublicAccessExclusions", []
-    )
-    allowed = {"allow-bidirectional"}
+    exclusions: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        kwargs: dict[str, Any] = {"MaxResults": 100}
+        if next_token:
+            kwargs["NextToken"] = next_token
+        resp = ec2.describe_vpc_block_public_access_exclusions(**kwargs)
+        exclusions.extend(resp.get("VpcBlockPublicAccessExclusions", []))
+        next_token = resp.get("NextToken")
+        if not next_token:
+            break
+    allowed_modes = {"allow-bidirectional"}
+    allowed_states = {"create-complete", "update-complete"}
     for exclusion in exclusions:
         if exclusion.get("ResourceArn", "").endswith(f":vpc/{vpc_id}") and (
-            exclusion.get("InternetGatewayExclusionMode") in allowed
-            and exclusion.get("State") == "create-complete"
+            exclusion.get("InternetGatewayExclusionMode") in allowed_modes
+            and exclusion.get("State") in allowed_states
         ):
             return
     raise RuntimeError(
