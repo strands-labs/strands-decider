@@ -113,7 +113,7 @@ phrases. Two of the five about the mug (47 of the 51 positions left out):
 ```json
 {
   "state": "",
-  "images": ["<base64 JPEG, 51,292 characters>"],
+  "images": ["<base64 JPEG, 69,708 characters>"],
   "questions": {
     "mug:xmin": {
       "type": "choice",
@@ -130,7 +130,8 @@ phrases. Two of the five about the mug (47 of the 51 positions left out):
 
 The server answers each question under the same key, in the shape of the
 [public schema](../../src/strands_decider/schema.py). This response was recorded from the pinned
-model on one H100. It shows three of the 20 answers and the four likeliest of the 51 positions:
+model on one A100 (80 GB). It shows three of the 20 answers and the four likeliest of the 51
+positions:
 
 ```json
 {
@@ -139,14 +140,14 @@ model on one H100. It shows three of the 20 answers and the four likeliest of th
     "mug:xmin": {
       "type": "choice",
       "choice": "420",
-      "probabilities": {"400": 0.1378, "420": 0.6256, "440": 0.0431, "480": 0.0145},
-      "confidence": 0.6181
+      "probabilities": {"400": 0.1011, "420": 0.7061, "440": 0.0309, "480": 0.0134},
+      "confidence": 0.7003
     },
-    "mug:present": {"type": "noul", "noul": 0.9732},
-    "laptop:present": {"type": "noul", "noul": 0.0166}
+    "mug:present": {"type": "noul", "noul": 0.9764},
+    "laptop:present": {"type": "noul", "noul": 0.0349}
   },
   "usage": {"input_tokens": 8008, "output_tokens": 20},
-  "latency_ms": 533.6
+  "latency_ms": 1061.99
 }
 ```
 
@@ -175,15 +176,15 @@ The example turns the answers into one result per phrase. The mug is drawn at
 {
   "mug": {
     "phrase": "the red mug",
-    "present": 0.9732,
+    "present": 0.9764,
     "box": [403.2, 460.8, 537.6, 576.0],
     "positions": [720, 420, 900, 560],
-    "look_score": 0.1351,
-    "pick_score": 0.9744
+    "look_score": 0.1561,
+    "pick_score": 0.973
   },
   "laptop": {
     "phrase": "the laptop",
-    "present": 0.0166,
+    "present": 0.0349,
     "box": null,
     "positions": null,
     "look_score": null,
