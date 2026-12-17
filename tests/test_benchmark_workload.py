@@ -7,7 +7,7 @@ import warnings
 
 import pytest
 
-from benchmark.runner.reporting import _throughput_subtitle
+from benchmark.runner.reporting import _shape_tokens, _throughput_subtitle
 from benchmark.runner.workload import THROUGHPUT_INPUT_TOKENS, Request, Shape, Workload
 
 
@@ -60,3 +60,12 @@ def test_throughput_subtitle_labels_server_reported_tokens():
 def test_throughput_subtitle_keeps_the_target_within_calibration_tolerance():
     summaries = {"a": _summary(256, 255), "b": _summary(256, 257)}
     assert _throughput_subtitle(summaries).startswith("Input tokens: 256 ")
+
+
+def test_latency_points_use_the_throughput_title_rule():
+    shapes = {
+        "256t": {"requested_input_tokens": 256, "input_tokens": 308, "questions": 4},
+        "1024t": {"requested_input_tokens": 1024, "input_tokens": 1025, "questions": 4},
+    }
+    point = {"repetitions": [{"shapes": shapes}, {"shapes": shapes}]}
+    assert _shape_tokens(point) == {256: 308, 1024: 1024}

@@ -8,7 +8,8 @@ Each model run directory contains:
   per-input metrics, and health metadata;
 - `summary.csv`: flattened repetition and input-length aggregates;
 - `throughput-vs-concurrency.png`: successful requests/s at every measured concurrency;
-- `latency-vs-input-length.png`: concurrency-1 p50 latency by server-reported input tokens.
+- `latency-vs-input-length.png`: concurrency-1 p50 latency by input length (the requested
+  length, or the server-reported count when the target is below the smallest request).
 
 A full multi-model environment run also writes these beside its model directories:
 
