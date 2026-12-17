@@ -23,8 +23,11 @@ RUN pip install --no-cache-dir strands-decider
 EXPOSE 8000
 CMD ["strands-decider", "serve", \
      "StrandsAgents/strands-decider-E2B-gemma4-v1-2610", \
-     "--port", "8000"]
+     "--host", "0.0.0.0", "--port", "8000"]
 ```
+
+`serve` listens on `127.0.0.1` unless you pass `--host`, and a load balancer
+or another container cannot reach that address.
 
 Build `--platform linux/amd64` for most cloud hosts; use a GPU-capable base
 and host for the Gemma 4 12B / 26B-A4B models
@@ -46,6 +49,22 @@ provider "aws" {
   region = var.aws_region
 }
 
+variable "aws_region" {
+  type = string
+}
+
+variable "decider_image" {
+  type = string
+}
+
+variable "vpc_id" {
+  type = string
+}
+
+variable "subnet_ids" {
+  type = list(string)
+}
+
 resource "aws_ecs_cluster" "decider" {
   name = "strands-decider"
 }
@@ -55,13 +74,108 @@ resource "aws_cloudwatch_log_group" "decider" {
   retention_in_days = 7
 }
 
+resource "aws_iam_role" "ecs_execution" {
+  name_prefix = "strands-decider-exec-"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      Principal = { Service = "ecs-tasks.amazonaws.com" }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "ecs_execution" {
+  role       = aws_iam_role.ecs_execution.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+resource "aws_security_group" "alb" {
+  name_prefix = "strands-decider-alb-"
+  vpc_id      = var.vpc_id
+
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_security_group" "decider" {
+  name_prefix = "strands-decider-task-"
+  vpc_id      = var.vpc_id
+
+  ingress {
+    from_port       = 8000
+    to_port         = 8000
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb.id]
+  }
+
+  # The task downloads the model from Hugging Face when it starts.
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_lb" "decider" {
+  name               = "strands-decider"
+  load_balancer_type = "application"
+  subnets            = var.subnet_ids
+  security_groups    = [aws_security_group.alb.id]
+}
+
+resource "aws_lb_target_group" "decider" {
+  name        = "strands-decider"
+  port        = 8000
+  protocol    = "HTTP"
+  target_type = "ip"
+  vpc_id      = var.vpc_id
+
+  health_check {
+    path = "/ping"
+  }
+}
+
+resource "aws_lb_listener" "http" {
+  load_balancer_arn = aws_lb.decider.arn
+  port              = 80
+  protocol          = "HTTP"
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.decider.arn
+  }
+}
+
 resource "aws_ecs_task_definition" "decider" {
   family                   = "strands-decider"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
-  cpu                      = "2048"
-  memory                   = "8192"
+  cpu                      = "8192"
+  memory                   = "32768"
   execution_role_arn       = aws_iam_role.ecs_execution.arn
+
+  runtime_platform {
+    operating_system_family = "LINUX"
+    cpu_architecture        = "X86_64"
+  }
+
+  ephemeral_storage {
+    size_in_gib = 50
+  }
 
   container_definitions = jsonencode([{
     name         = "decider"
@@ -79,24 +193,59 @@ resource "aws_ecs_task_definition" "decider" {
 }
 
 resource "aws_ecs_service" "decider" {
-  name            = "strands-decider"
-  cluster         = aws_ecs_cluster.decider.id
-  task_definition = aws_ecs_task_definition.decider.arn
-  launch_type     = "FARGATE"
-  desired_count   = 1
+  name                              = "strands-decider"
+  cluster                           = aws_ecs_cluster.decider.id
+  task_definition                   = aws_ecs_task_definition.decider.arn
+  launch_type                       = "FARGATE"
+  desired_count                     = 1
+  health_check_grace_period_seconds = 900
 
   network_configuration {
     subnets          = var.subnet_ids
     security_groups  = [aws_security_group.decider.id]
     assign_public_ip = true
   }
+
+  load_balancer {
+    target_group_arn = aws_lb_target_group.decider.arn
+    container_name   = "decider"
+    container_port   = 8000
+  }
+
+  depends_on = [aws_lb_listener.http]
+}
+
+output "url" {
+  value = "http://${aws_lb.decider.dns_name}"
 }
 ```
 
-Wire an ALB target group at port 8000 for public access, or front it with
-API Gateway + a VPC Link if you want IAM-authenticated requests. Hit
-`POST /v1/systemone` once the service is healthy — same request shape as
-[Local](local.md).
+`terraform output url` prints the ALB address. Hit `POST /v1/systemone` on
+it once the target is healthy, with the same request shape as
+[Local](local.md). The listener is plain HTTP on port 80 and open to the
+internet; add an HTTPS listener with your certificate, or front the service
+with API Gateway + a VPC Link if you want IAM-authenticated requests.
+
+### Sizing
+
+The E2B v1 model runs in float32 on CPU, about 19 GB of weights
+([deploy/sagemaker](../../deploy/sagemaker/README.md#choosing-a-model)). On
+one 8 vCPU / 32 GB task in us-east-1, with this page's image
+(`strands-decider` 0.4.0 from PyPI):
+
+- Memory peaked at about 20.3 GB, and the task's storage at about 20 GB
+  (the image plus the model download). A 2 vCPU / 8 GB task is killed with
+  `OutOfMemoryError` while it loads the weights, and Fargate's default 20 GiB
+  of ephemeral storage leaves little headroom, hence `ephemeral_storage`.
+- From task start to a healthy target took about 10 minutes, 430 s of it
+  the server's warm-up. `health_check_grace_period_seconds` keeps ECS from
+  replacing the task in that time.
+- One request with three questions took about 3.5 s end to end through the
+  ALB; four at a time took about 14.5 s each.
+
+Other models need other sizes: see the table in
+[deploy/sagemaker](../../deploy/sagemaker/README.md#choosing-a-model).
+Fargate tasks have no GPU.
 
 ### Variables
 
@@ -104,7 +253,8 @@ API Gateway + a VPC Link if you want IAM-authenticated requests. Hit
 | --- | --- |
 | `decider_image` | The image URI in ECR (or a public registry) |
 | `aws_region` | The region to deploy into |
-| `subnet_ids` | Subnets for the Fargate task (two in different AZs for the ALB) |
+| `vpc_id` | The VPC for the ALB, the task, and their security groups |
+| `subnet_ids` | Public subnets in that VPC, in at least two AZs (the ALB needs two) |
 
 ## Other targets
 
