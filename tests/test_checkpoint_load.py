@@ -45,7 +45,7 @@ def ckpt(tmp_path, monkeypatch):
     )
     loads = []
 
-    def load_torso(config, device_map, attn_implementation):
+    def load_torso(config, device_map, attn_implementation, cache_dir=None):
         loads.append(config.base_model)
         return copy.deepcopy(base)
 
@@ -141,7 +141,7 @@ def test_a_hub_repo_id_loads_from_the_downloaded_snapshot(ckpt, monkeypatch):
     path, model, loads = ckpt
     asked = []
 
-    def download(repo_id, revision=None):
+    def download(repo_id, revision=None, cache_dir=None):
         asked.append(repo_id)
         return str(path)
 
@@ -149,7 +149,7 @@ def test_a_hub_repo_id_loads_from_the_downloaded_snapshot(ckpt, monkeypatch):
     assert _same(StrandsDeciderModel.load("org/hobson-test"), model)
     assert asked == ["org/hobson-test"] and loads == ["tiny"]
 
-    def refuse(repo_id, revision=None):
+    def refuse(repo_id, revision=None, cache_dir=None):
         raise OSError("offline")
 
     monkeypatch.setattr(modeling, "snapshot_download", refuse)
@@ -171,7 +171,7 @@ def test_a_local_directory_named_like_a_repo_id_is_not_downloaded(ckpt, monkeypa
     monkeypatch.setattr(
         modeling,
         "snapshot_download",
-        lambda repo_id, revision=None: pytest.fail(f"downloaded {repo_id}"),
+        lambda repo_id, revision=None, cache_dir=None: pytest.fail(f"downloaded {repo_id}"),
     )
     monkeypatch.chdir(tmp_path)
     assert _same(StrandsDeciderModel.load("org/hobson-test"), model)
@@ -185,7 +185,9 @@ def test_hobson_info_accepts_a_repo_id(ckpt, monkeypatch):
     from strands_decider.cli import app
 
     path, _, loads = ckpt
-    monkeypatch.setattr(modeling, "snapshot_download", lambda repo_id, revision=None: str(path))
+    monkeypatch.setattr(
+        modeling, "snapshot_download", lambda repo_id, revision=None, cache_dir=None: str(path)
+    )
     res = CliRunner().invoke(app, ["info", "org/hobson-test"])
     assert res.exit_code == 0, res.output
     assert '"base_model": "tiny"' in res.output and loads == []
@@ -228,16 +230,24 @@ def test_the_base_revision_comes_from_provenance_for_the_same_base(
 
 
 def test_the_torso_config_and_weights_load_at_the_pinned_revision(monkeypatch):
+    """The base is downloaded once at the pinned revision, into the decider's cache, and the
+    torso's config and weights load from that snapshot."""
     import transformers
 
-    revisions = []
+    import strands_decider.modeling as modeling
+
+    loads = []
+
+    def download(repo_id, revision=None, cache_dir=None):
+        loads.append(("download", repo_id, revision, cache_dir))
+        return "/snapshot"
 
     def fake_config(name, **kwargs):
-        revisions.append(("config", kwargs.get("revision")))
+        loads.append(("config", name))
         return transformers.Qwen3Config()
 
     def fake_model(name, **kwargs):
-        revisions.append(("model", kwargs.get("revision")))
+        loads.append(("model", name))
         model = transformers.Qwen3Model(
             transformers.Qwen3Config(
                 vocab_size=6,
@@ -251,8 +261,13 @@ def test_the_torso_config_and_weights_load_at_the_pinned_revision(monkeypatch):
         )
         return model, {"missing_keys": []}
 
+    monkeypatch.setattr(modeling, "snapshot_download", download)
     monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", fake_config)
     monkeypatch.setattr(transformers.AutoModel, "from_pretrained", fake_model)
     config = StrandsDeciderConfig(base_model="tiny", base_revision="abc123", torch_dtype="float32")
-    StrandsDeciderModel._load_torso(config, None, None)
-    assert revisions == [("config", "abc123"), ("model", "abc123")]
+    StrandsDeciderModel._load_torso(config, None, None, "/cache")
+    assert loads == [
+        ("download", "tiny", "abc123", "/cache"),
+        ("config", "/snapshot"),
+        ("model", "/snapshot"),
+    ]

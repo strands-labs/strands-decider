@@ -240,6 +240,7 @@ def create_app(
     queue_timeout: float = 60.0,
     revision: str | None = None,
     max_length: int | None = None,
+    cache_dir: str | None = None,
 ) -> FastAPI:
     if max_concurrency is not None and max_concurrency < 1:
         raise ValueError("--max-concurrency must be at least 1")
@@ -250,7 +251,9 @@ def create_app(
 
     # A model checkpoint gets its own app; anything else takes v1's path below, unchanged.
     # Tests that inject a v1 engine (`build_engine`) skip the check.
-    if build_engine is None and is_model_checkpoint(checkpoint, revision=revision):
+    if build_engine is None and is_model_checkpoint(
+        checkpoint, revision=revision, cache_dir=cache_dir
+    ):
         if batching:
             raise ValueError("--batching is only supported for v1 model checkpoints")
         if batch_tune:
@@ -279,6 +282,7 @@ def create_app(
             queue_timeout=queue_timeout,
             revision=revision,
             device_map=device_map,
+            cache_dir=cache_dir,
         )
         if warmup:  # before uvicorn binds the listener
             _warm_up_decision(engine)
@@ -310,11 +314,16 @@ def create_app(
         if vision:
             from .vision import load_vision_engine
 
-            return load_vision_engine(checkpoint, config, attn_implementation=attn_implementation)
+            return load_vision_engine(
+                checkpoint, config, attn_implementation=attn_implementation, cache_dir=cache_dir
+            )
         if device == "mlx":
-            return load_mlx(checkpoint, config)
+            return load_mlx(checkpoint, config, cache_dir)
         model = StrandsDeciderModel.load(
-            checkpoint, device_map=device_map, attn_implementation=attn_implementation
+            checkpoint,
+            device_map=device_map,
+            attn_implementation=attn_implementation,
+            cache_dir=cache_dir,
         )
         refuse_token_readout(model.config)
         return SystemOneEngine(model, config)
