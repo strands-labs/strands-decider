@@ -4,18 +4,22 @@ on:
   push:
     branches: [main, staging]
     paths:
-      - 'vllm-plugin/**'
+      - 'src/strands_decider/vllm/**'
       - 'src/strands_decider/core/**'
       - 'src/strands_decider/refusals.py'
       - 'src/strands_decider/modeling.py'
+      - 'tests/vllm_plugin/**'
+      - 'pyproject.toml'
       - '.github/workflows/vllm-plugin.yml'
   pull_request:
     branches: [main, staging]
     paths:
-      - 'vllm-plugin/**'
+      - 'src/strands_decider/vllm/**'
       - 'src/strands_decider/core/**'
       - 'src/strands_decider/refusals.py'
       - 'src/strands_decider/modeling.py'
+      - 'tests/vllm_plugin/**'
+      - 'pyproject.toml'
       - '.github/workflows/vllm-plugin.yml'
 
 concurrency:
@@ -42,8 +46,37 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: "3.11"
+      # Install vLLM's CPU wheel first; the [vllm] extra pins >=0.34,<0.35 and the CPU wheel
+      # satisfies it without triggering a source build.
       - run: python -m pip install "vllm @ $VLLM_CPU_WHEEL" --extra-index-url "$TORCH_CPU_INDEX"
-      - run: python -m pip install . "./vllm-plugin[test]" ruff --extra-index-url "$TORCH_CPU_INDEX"
-      - run: ruff format --check vllm-plugin && ruff check vllm-plugin
-      - run: python -m pytest -q
-        working-directory: vllm-plugin
+      - run: python -m pip install ".[vllm,dev]" pytest pytest-cov httpx --extra-index-url "$TORCH_CPU_INDEX"
+      - run: ruff format --check src/strands_decider/vllm tests/vllm_plugin
+      # ANN401 is enforced only on the plugin: the rest of the repo uses typing.Any widely and
+      # cleaning it up globally is out of scope. In the plugin, parameter types match vLLM's
+      # concrete types (VllmConfig, NewRequestData, InputBatch, EngineCoreRequest, AsyncLLM, ...)
+      # so new `Any` on a parameter is a smell worth catching at review time.
+      - run: ruff check --extend-select ANN401 src/strands_decider/vllm tests/vllm_plugin
+      # Type-check the plugin here where `vllm` is actually installed. The detached lint env
+      # in tests.yml excludes `strands_decider.vllm.*` because it can't resolve vllm symbols.
+      # --follow-imports=silent keeps this run scoped to the plugin subtree; the rest of
+      # src/strands_decider is covered by the lint job in tests.yml with its own type env.
+      - run: python -m mypy --follow-imports=silent src/strands_decider/vllm
+      # --cov takes the dotted package name, not a path: this job installs the wheel
+      # non-editable, so the imported modules live in site-packages; a path-shaped --cov
+      # value would match nothing and coverage.py would warn "No data was collected".
+      # Also measure strands_decider.cli so the serve-vllm Typer command body — which is
+      # exercised in tests/vllm_plugin/test_cli_entry.py — gets credited; it isn't in the
+      # vllm subpackage. The repo-wide 50% floor from pyproject.toml applies here too.
+      - run: >-
+          python -m pytest -q tests/vllm_plugin
+          --cov=strands_decider.vllm --cov=strands_decider.cli --cov-report=xml
+      - name: Upload coverage to Codecov
+        # Flagged `vllm` so Codecov merges this with the `cpu` and `mac` uploads. The cpu/mac
+        # legs don't install the [vllm] extra, so the plugin subpackage would otherwise show
+        # 0% patch coverage on every PR that touches it.
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f  # v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage.xml
+          flags: vllm
+          fail_ci_if_error: false

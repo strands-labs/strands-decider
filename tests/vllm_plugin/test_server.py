@@ -7,8 +7,9 @@ import json
 import math
 
 import pytest
-from strands_decider import core
 from vllm.exceptions import VLLMValidationError
+
+from strands_decider import core
 
 QUESTIONS = {
     "choice": {"type": "choice", "instructions": "Which?", "criteria": {"a": None, "b": None}},

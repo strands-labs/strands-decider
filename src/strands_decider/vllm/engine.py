@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Any, NoReturn
+from typing import NoReturn
 
 import numpy as np
-from strands_decider import core
 from vllm.exceptions import VLLMValidationError
+from vllm.v1.engine import EngineCoreRequest
+
+from strands_decider import core
 
 from . import PLUGIN_ARCHITECTURE, PREFIX_END_KEY
 
@@ -55,7 +57,7 @@ def _refuse(message: str, parameter: str) -> NoReturn:
     raise VLLMValidationError(f"strands-decider: {message}", parameter=parameter)
 
 
-def _check(request: Any) -> int:
+def _check(request: EngineCoreRequest) -> int:
     params = request.sampling_params
     length = len(request.prompt_token_ids)
     boundary = (params.extra_args or {}).get(PREFIX_END_KEY)
@@ -89,7 +91,7 @@ def _check(request: Any) -> int:
     return boundary
 
 
-def _cache_keys(request: Any, boundary: int) -> tuple[int, bytes, bytes]:
+def _cache_keys(request: EngineCoreRequest, boundary: int) -> tuple[int, bytes, bytes]:
     prompt = request.prompt_token_ids
     state = hashlib.sha256(b"strands-decider/state\0")
     state.update(np.asarray(prompt[:boundary], dtype=np.uint64).tobytes())

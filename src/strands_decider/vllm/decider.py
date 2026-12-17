@@ -8,17 +8,19 @@ import uuid
 from typing import Any
 
 from pydantic import ValidationError
-from strands_decider import core
-from strands_decider.refusals import RequestRefused
 from vllm import SamplingParams
 from vllm.sampling_params import RequestOutputKind
+from vllm.v1.engine.async_llm import AsyncLLM
+
+from strands_decider import core
+from strands_decider.refusals import RequestRefused
 
 from . import PREFIX_END_KEY
 from .settings import Settings
 
 
 class Decider:
-    def __init__(self, engine: Any, settings: Settings) -> None:
+    def __init__(self, engine: AsyncLLM, settings: Settings) -> None:
         self.engine = engine
         self.settings = settings
 

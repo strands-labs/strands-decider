@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from strands_decider_vllm.model import StrandsDeciderForConditionalGeneration
+from strands_decider.vllm.model import StrandsDeciderForConditionalGeneration
 
 IDS = list(range(1000, 1255))
 

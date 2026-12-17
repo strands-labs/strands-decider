@@ -1,18 +1,37 @@
-"""A tiny text checkpoint and an async-engine stand-in for unit tests."""
+"""A tiny text checkpoint and an async-engine stand-in for unit tests.
+
+Every test module here imports `strands_decider.vllm.*`, which pulls in vLLM. The whole subtree
+is skipped at collection time when vLLM is not installed — the base `pip install strands-decider`
+path must not require the extra.
+"""
 
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
+
+# Skip the subtree when the real vllm is not installed. Require vllm.exceptions in particular,
+# because `tests/` is on pytest's pythonpath (see [tool.pytest.ini_options] in pyproject.toml),
+# so bare `import vllm` resolves to this `tests/vllm_plugin/` package's sibling if one exists and
+# importorskip would not skip. The `vllm_plugin` rename keeps this directory from shadowing the
+# real `vllm` package itself; requiring `vllm.exceptions` is defense in depth.
+pytest.importorskip("vllm.exceptions")
+
+# Set the plugin opt-in before any vllm-adjacent module import below triggers register(), and
+# before pytest first invokes the module-scoped `preprocess` fixture in test_engine.py. A
+# function-scoped autouse fixture would fire too late for that.
+os.environ["STRANDS_DECIDER_VLLM_PLUGIN"] = "1"
+
 from fastapi.testclient import TestClient
-from strands_decider import core
 from tokenizers import AddedToken, Regex, Tokenizer, models, pre_tokenizers
 
-from strands_decider_vllm.cli import parser
-from strands_decider_vllm.server import build_app
-from strands_decider_vllm.settings import settings
+from strands_decider import core
+from strands_decider.vllm.cli import parser
+from strands_decider.vllm.server import build_app
+from strands_decider.vllm.settings import settings
 
 
 def toy_tokenizer() -> Tokenizer:
