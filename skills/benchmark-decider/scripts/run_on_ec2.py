@@ -52,9 +52,12 @@ def check_vpc_block_public_access(ec2: Any, region: str) -> None:
     try:
         options = ec2.describe_vpc_block_public_access_options()["VpcBlockPublicAccessOptions"]
     except ClientError as error:
-        # Older boto3 or regions without BPA: don't block on a feature probe.
-        print(f"vpc block-public-access check skipped: {error}", file=sys.stderr, flush=True)
-        return
+        code = error.response.get("Error", {}).get("Code", "")
+        if code in {"InvalidAction", "UnsupportedOperation"}:
+            # Older boto3 or regions without BPA: don't block on a feature probe.
+            print(f"vpc block-public-access check skipped: {error}", file=sys.stderr, flush=True)
+            return
+        raise
     mode = options.get("InternetGatewayBlockMode", "off")
     if mode == "off":
         return
@@ -65,7 +68,7 @@ def check_vpc_block_public_access(ec2: Any, region: str) -> None:
     exclusions = ec2.describe_vpc_block_public_access_exclusions().get(
         "VpcBlockPublicAccessExclusions", []
     )
-    allowed = {"allow-bidirectional", "allow-egress"}
+    allowed = {"allow-bidirectional"}
     for exclusion in exclusions:
         if exclusion.get("ResourceArn", "").endswith(f":vpc/{vpc_id}") and (
             exclusion.get("InternetGatewayExclusionMode") in allowed
