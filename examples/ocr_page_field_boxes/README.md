@@ -73,9 +73,11 @@ words:
 ```
 
 A box is `[left, top, right, bottom]` in fractions of the page width and height, with
-`0 <= left < right <= 1` and `0 <= top < bottom <= 1`. `read_page` raises a `ValueError` that
-names the line or the word of any other box, such as one in pixels. `words` is optional, and a
-line without it is never narrowed. The words of a line must be in its text, in reading order.
+`0 <= left < right <= 1` and `0 <= top < bottom <= 1`. An OCR engine can return a box that
+reaches a little past the page edge, and `read_page` cuts a box that is at most `OVERSHOOT`
+(0.02) outside back to the page. It raises a `ValueError` that names the line or the word of any
+other box, such as one in pixels. `words` is optional, and a line without it is never narrowed.
+The words of a line must be in its text, in reading order.
 `read_page` raises a `ValueError` for a word that is not, so a page the example cannot use fails
 before any request goes out. `width` and `height` are the size of the page image in pixels, for
 turning a box back into pixels. The example does not read them.
@@ -97,11 +99,14 @@ Text on the page in reading order, each piece with its box [left, top, right, bo
 [3] "480 Alder Avenue" at [82, 99, 249, 111]
 ```
 
+The text of a line is written as a JSON string, so a quote or a backslash inside it is escaped.
+
 1. The first request asks two questions per field. A `noul` asks whether the page shows the
    field, and a score below `PRESENT` (0.5) ends that field with an empty result. A `choice` asks
    which OCR line is the field's value. Each option is a line as the state lists it, with its
    box, so two lines with the same text are different options.
-2. The page image, when you give one, goes with the first request.
+2. The page image, when you give one, goes with every request that picks a line: the first
+   request, and each round after it on a page of more than 255 lines.
 3. The second request asks one `choice` for each field that is present: which part of its line is
    exactly the value. The whole line is the first option, so a line that is all value stays
    whole. The other options are runs of neighboring words of the line.

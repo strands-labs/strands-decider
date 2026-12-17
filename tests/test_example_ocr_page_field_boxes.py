@@ -160,6 +160,9 @@ def test_duplicate_text_in_different_boxes(invoice):
         [70, 200, 250, 215],  # pixels
         [0.5, 0.2, 0.4, 0.3],  # the left side is right of the right side
         [0.2, 0.3, 0.4, 0.3],  # no height
+        [0.1, 0.2, 1.2, 0.3],  # too far past the page edge to be cut back to it
+        [1.001, 0.2, 1.004, 0.3],  # nothing of it is on the page
+        [0, 0, True, True],  # a boolean is not a number
         [0.1, 0.2, 0.3],
         [0.1, 0.2, 0.3, float("nan")],
         [0.1, 0.2, 0.3, "0.4"],
@@ -179,6 +182,16 @@ def test_boxes_must_be_normalized(box):
 def test_a_box_may_touch_the_page_border():
     page = {"lines": [{"text": "x", "box": [0, 0, 1, 1]}]}
     assert ff.read_page(page)[0].box == (0.0, 0.0, 1.0, 1.0)
+
+
+def test_a_box_a_hair_past_the_page_edge_is_cut_to_the_page():
+    words = [{"text": "due", "box": [0.9, 0.1, 1.0004, 0.2]}]
+    page = {"lines": [{"text": "due", "box": [-0.0003, 0.1, 1.0004, 0.2], "words": words}]}
+    (line,) = ff.read_page(page)  # as OCR engines return for text at the edge
+    assert line.box == (0.0, 0.1, 1.0, 0.2) and line.words[0].box == (0.9, 0.1, 1.0, 0.2)
+    assert ff.listed(line) == '"due" at [0, 100, 1000, 200]'
+    furthest = 1 + ff.OVERSHOOT
+    assert ff.checked([0.5, 0.5, furthest, furthest], "x") == (0.5, 0.5, 1.0, 1.0)
 
 
 def test_ties_go_to_the_earliest(invoice):
@@ -206,6 +219,15 @@ def test_lines_are_read_row_by_row_then_left_to_right():
         '[2] "left" at [100, 104, 200, 120]',
         '[3] "right" at [600, 101, 700, 120]',
     ]
+
+
+def test_a_quote_in_the_text_stays_inside_the_quotes():
+    line = words_line("He", "said", '"hi"', "C:\\tmp")
+    assert ff.listed(line).startswith('"He said \\"hi\\" C:\\\\tmp" at [')
+    question = ff.part_question("the greeting", line, ff.parts(line))
+    assert question["instructions"].endswith('The line: "He said \\"hi\\" C:\\\\tmp"')
+    assert '"hi"' in question["criteria"].values()  # an option is the text itself
+    assert ff.listed(ff.Line("Café 5 €", line.box)).startswith('"Café 5 €" at [')
 
 
 def test_a_row_keeps_its_order_when_its_pieces_differ_in_height(invoice):
@@ -241,7 +263,8 @@ def test_long_page_is_ranked_in_rounds():
     page = {"lines": [{"text": f"item {n}", "box": [0.1, n / 1000, 0.3, (n + 0.5) / 1000]} for n in rows]}  # fmt: skip
     lines = ff.read_page(page)
     stub = StubDecider({"item": (ff.listed(lines[436]), "item 437")})
-    found = ff.find_fields(stub, lines, {"item": "the item"})["item"]
+    image = base64.b64encode(ff.SAMPLE_IMAGE.read_bytes()).decode()
+    found = ff.find_fields(stub, lines, {"item": "the item"}, image)["item"]
     assert (found.text, found.line_score, found.part_score) == ("item 437", 0.8, None)
 
     first, second = stub.requests  # every request passed the server's option limit
@@ -251,6 +274,7 @@ def test_long_page_is_ranked_in_rounds():
     assert list(second["questions"]) == ["item:line:0"]
     assert list(second["questions"]["item:line:0"]["criteria"]) == ["1", "201", "437"]
     assert second["state"] == first["state"]
+    assert first["images"] == second["images"] == [image]  # every line round carries the page
 
 
 def test_groups_are_even_and_inside_the_limit():
@@ -307,7 +331,8 @@ def test_two_requests_over_the_same_state(invoice):
         "purchase_order": None,
     }
 
-    # The page image goes with the first request only, and is one the server accepts.
+    # The page image goes with the line request and not the part request, and is one the server
+    # accepts.
     assert first["images"] == [image] and "images" not in second
     sent = decode_image(image)
     page = json.loads(ff.SAMPLE.read_text())

@@ -56,6 +56,9 @@ MAX_OPTIONS = 255
 PRESENT = 0.5
 """A `noul` score at or above this counts as present. The policy knob: tune it on your data."""
 
+OVERSHOOT = 0.02
+"""A box may reach this far past the page edge, as OCR engines return, and is cut to the page."""
+
 SERVE = "strands-decider serve StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611 --port 8099"
 
 Box = tuple[float, float, float, float]
@@ -98,12 +101,20 @@ class Decider(Protocol):
 
 
 def checked(box: Any, where: str) -> Box:
-    """`box` as four fractions of the page, or a `ValueError` that says which one is wrong."""
-    numbers = isinstance(box, Sequence) and not isinstance(box, str) and len(box) == 4
-    if not numbers or not all(isinstance(v, int | float) and math.isfinite(v) for v in box):
+    """`box` as four fractions of the page, or a `ValueError` that says which one is wrong.
+
+    A box that reaches at most `OVERSHOOT` past the page edge is cut to the page.
+    """
+
+    def number(value: Any) -> bool:
+        return isinstance(value, int | float) and not isinstance(value, bool)
+
+    sized = isinstance(box, Sequence) and not isinstance(box, str) and len(box) == 4
+    if not sized or not all(number(v) and math.isfinite(v) for v in box):
         raise ValueError(f"{where}: a box is four numbers [left, top, right, bottom], got {box!r}")
-    left, top, right, bottom = (float(v) for v in box)
-    if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+    near_the_page = all(-OVERSHOOT <= v <= 1 + OVERSHOOT for v in box)
+    left, top, right, bottom = (min(max(float(v), 0.0), 1.0) for v in box)
+    if not (near_the_page and left < right and top < bottom):
         raise ValueError(
             f"{where}: a box is normalized to the page, 0 <= left < right <= 1 and "
             f"0 <= top < bottom <= 1, got {list(box)}"
@@ -170,9 +181,14 @@ def read_page(page: Mapping[str, Any]) -> list[Line]:
     return reading_order(lines)
 
 
+def quoted(text: str) -> str:
+    """`text` in double quotes, as a JSON string: a quote or a backslash inside it is escaped."""
+    return json.dumps(text, ensure_ascii=False)
+
+
 def listed(line: Line) -> str:
     """One OCR line as the model reads it: its text and where it is on the page."""
-    return f'"{line.text}" at {[round(v * 1000) for v in line.box]}'
+    return f"{quoted(line.text)} at {[round(v * 1000) for v in line.box]}"
 
 
 def page_state(lines: Sequence[Line]) -> str:
@@ -257,7 +273,7 @@ def part_question(field: str, line: Line, candidates: Sequence[Piece]) -> dict[s
         "instructions": (
             f"Which part of this line is {field}? It is the value written or filled in, never "
             "the printed label that names the field. Pick the part that gives exactly the "
-            f'value, no more and no less. The line: "{line.text}"'
+            f"value, no more and no less. The line: {quoted(line.text)}"
         ),
         "criteria": {str(n): piece.text for n, piece in enumerate(candidates, start=1)},
     }
@@ -276,7 +292,8 @@ def find_fields(
     """Find each field's value among the OCR `lines` of one page (`read_page`).
 
     `fields` maps a field name to what it describes, such as "the invoice date". `image` is the
-    page image file in base64. It is optional, and goes with the first request.
+    page image file in base64. It is optional, and goes with every request that picks a line:
+    the first request, and each round after it on a page of more than `MAX_OPTIONS` lines.
     """
     if not lines or not fields:
         return {name: Found(name, 0.0, None, None) for name in fields}
@@ -423,7 +440,9 @@ def fields_argument(text: str) -> dict[str, str]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("page", nargs="?", type=Path, help="the page's OCR lines, as JSON")
-    parser.add_argument("--image", type=Path, help="the page image, sent with the first request")
+    parser.add_argument(
+        "--image", type=Path, help="the page image, sent with every request that picks a line"
+    )
     parser.add_argument(
         "--fields",
         type=fields_argument,
