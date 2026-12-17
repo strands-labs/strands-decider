@@ -42,9 +42,7 @@ def settings(args: argparse.Namespace) -> Settings:
         engine_args = _engine_args(args, path, max_length, max_images)
     except (OSError, ValueError) as error:
         raise SystemExit(f"strands-decider serve-vllm: {args.model}: {error}") from None
-    return Settings(
-        config, tokenizer, engine_args, args.served_model_name, max_length, max_images
-    )
+    return Settings(config, tokenizer, engine_args, args.served_model_name, max_length, max_images)
 
 
 def _max_images(config: core.DecisionConfig, path: Path, requested: int) -> int:
