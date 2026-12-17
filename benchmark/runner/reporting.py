@@ -80,12 +80,17 @@ def _reference_point(summary: dict[str, Any]) -> dict[str, Any]:
 
 
 def _shape_median(point: dict[str, Any], key: str) -> dict[int, float]:
+    # Bucket by the shape's requested length, not the server-reported ``input_tokens``: the
+    # tokenizer calibrates each repetition independently so two reps of the same shape can land
+    # on e.g. 307 vs 308. Bucketing on those would split each shape into adjacent x-ticks whose
+    # labels overlap on the log-scale axis.
     values: dict[int, list[float]] = {}
     for repetition in point.get("repetitions", []):
         for shape in repetition.get("shapes", {}).values():
             value = shape.get(key)
             if value is not None:
-                values.setdefault(int(shape["input_tokens"]), []).append(float(value))
+                bucket = int(shape.get("requested_input_tokens", shape["input_tokens"]))
+                values.setdefault(bucket, []).append(float(value))
     return {shape: float(np.median(samples)) for shape, samples in values.items()}
 
 
@@ -177,7 +182,7 @@ def write_plots(
         ax.set_xscale("log", base=2)
         ticks = sorted(length_ticks)
         ax.set_xticks(ticks, ticks)
-        ax.set_xlabel("Server-reported input tokens per request")
+        ax.set_xlabel("Requested input tokens per request")
         ax.set_ylabel("p50 request latency (ms)")
         ax.set_title("Concurrency-1 latency by input length")
         if len(summaries) > 1:
