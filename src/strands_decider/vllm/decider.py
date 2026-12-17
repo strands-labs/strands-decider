@@ -8,6 +8,7 @@ import math
 import uuid
 from typing import Any
 
+from PIL.Image import Image
 from pydantic import ValidationError
 from vllm import SamplingParams
 from vllm.sampling_params import RequestOutputKind
@@ -72,7 +73,7 @@ class Decider:
             raise RequestRefused(str(error)) from error
 
     async def _ask(
-        self, question: core.RenderedQuestion, pixels: list[Any] | None
+        self, question: core.RenderedQuestion, pixels: list[Image] | None
     ) -> tuple[list[float], int]:
         params = SamplingParams(
             max_tokens=1,
@@ -108,7 +109,7 @@ class Decider:
         return probabilities, output.num_cached_tokens or 0
 
 
-def _pixels(images: tuple[core.RenderedImage, ...]) -> list[Any]:
+def _pixels(images: tuple[core.RenderedImage, ...]) -> list[Image]:
     """Each image's pixels as a resized PIL Image, so the vLLM processor builds the same encoder
     input as the transformers backend."""
     return [image_pixels(im) for im in images]
