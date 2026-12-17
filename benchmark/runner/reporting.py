@@ -12,6 +12,8 @@ from typing import Any
 
 import numpy as np
 
+from benchmark.runner.workload import calibration_tolerance
+
 ARTIFACTS = ("summary.json", "summary.csv", "manifest.json")
 
 
@@ -94,22 +96,44 @@ def _shape_median(point: dict[str, Any], key: str) -> dict[int, float]:
     return {shape: float(np.median(samples)) for shape, samples in values.items()}
 
 
+def _token_label(requested: int, measured: int) -> int:
+    """The input-token count a graph shows for a shape: its target, or the server-reported count when
+    the target is unreachable (calibration accepts every reachable target within its tolerance)."""
+    return measured if abs(measured - requested) > calibration_tolerance(requested) else requested
+
+
+def _shape_tokens(point: dict[str, Any]) -> dict[int, int]:
+    """Each shape's requested length mapped to the input-token count its graphs show."""
+    tokens: dict[int, int] = {}
+    for repetition in point.get("repetitions", []):
+        for shape in repetition.get("shapes", {}).values():
+            measured = int(shape["input_tokens"])
+            requested = int(shape.get("requested_input_tokens", measured))
+            tokens[requested] = max(tokens.get(requested, 0), _token_label(requested, measured))
+    return tokens
+
+
 def _model_label(model: str) -> str:
     return model.rsplit("/", 1)[-1].removeprefix("strands-decider-")
 
 
 def _throughput_subtitle(summaries: dict[str, dict[str, Any]]) -> str:
     input_tokens: set[int] = set()
+    requested_tokens: set[int] = set()
     questions: set[int] = set()
     for summary in summaries.values():
         for point in summary.get("closed_loop", []):
             for repetition in point.get("repetitions", []):
                 for shape in repetition.get("shapes", {}).values():
-                    input_tokens.add(
-                        int(shape.get("requested_input_tokens", shape["input_tokens"]))
-                    )
+                    measured = int(shape["input_tokens"])
+                    requested = int(shape.get("requested_input_tokens", measured))
+                    requested_tokens.add(requested)
+                    input_tokens.add(_token_label(requested, measured))
                     questions.add(int(shape["questions"]))
     tokens_label = ", ".join(f"{value:,}" for value in sorted(input_tokens)) or "unknown"
+    if requested_tokens != input_tokens:
+        targets = ", ".join(f"{value:,}" for value in sorted(requested_tokens))
+        tokens_label = f"{tokens_label} (target {targets})"
     questions_label = ", ".join(str(value) for value in sorted(questions)) or "unknown"
     return f"Input tokens: {tokens_label} · {questions_label} choices per request"
 
@@ -166,7 +190,12 @@ def write_plots(
     plotted = False
     length_ticks: set[int] = set()
     for model, summary in summaries.items():
-        shape_values = _shape_median(_reference_point(summary), "p50_ms")
+        point = _reference_point(summary)
+        tokens = _shape_tokens(point)
+        shape_values = {
+            tokens.get(requested, requested): value
+            for requested, value in _shape_median(point, "p50_ms").items()
+        }
         if not shape_values:
             continue
         lengths = sorted(shape_values)
@@ -182,7 +211,7 @@ def write_plots(
         ax.set_xscale("log", base=2)
         ticks = sorted(length_ticks)
         ax.set_xticks(ticks, ticks)
-        ax.set_xlabel("Requested input tokens per request")
+        ax.set_xlabel("Input tokens per request")
         ax.set_ylabel("p50 request latency (ms)")
         ax.set_title("Concurrency-1 latency by input length")
         if len(summaries) > 1:

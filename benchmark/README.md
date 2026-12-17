@@ -8,7 +8,7 @@ synthetic request shape and calling pattern:
 
 - a serial latency sweep using input-length targets of 256, 1,024, 2,048, and 4,096 tokens per
   request, calibrated against the server-reported token count;
-- a throughput sweep using only 1,024-token requests;
+- a throughput sweep using only 256-token requests;
 - four choice questions per request, with four options each;
 - an equal-weight mixture of the four input lengths in the latency sweep;
 - 50% repeated states and 50% unique states;
@@ -161,7 +161,7 @@ A local environment may include all five v1 models. Omit models that do not fit 
 hardware; for example, the 26B model's documented bf16 memory requirement exceeds a 48 GB Mac.
 
 The serial latency sweep warms each input length, then measures an equal mix of all four lengths.
-For throughput, the runner sends one 1,024-token warm-up request per concurrent client using the
+For throughput, the runner sends one 256-token warm-up request per concurrent client using the
 same worker pool. The standard preset measures concurrency 1, 4, 16, and 32 twice. It uses a
 minimum of 16 requests per point, increasing that to 32 and 64 requests at concurrency 16 and 32
 so every point observes at least two request waves. The smoke preset uses eight measured requests
@@ -206,13 +206,20 @@ finishes successfully. Unrelated files in the directory are left untouched.
 
 Normal request payloads and per-request measurements are never persisted. Serial latency
 repetitions contain complete eight-request workload cycles across the four input lengths.
-Throughput points use only 1,024-token requests. Both workloads contain 50% repeated states and
+Throughput points use only 256-token requests. Both workloads contain 50% repeated states and
 50% unique states.
+
+A target below the smallest request the server can render is not reachable. When the minimal
+synthetic request already reports more tokens than a target, the runner warns during calibration
+and sends the minimal request for that shape. `summary.csv` then shows the target in
+`requested_input_tokens` and the server-reported count in `input_tokens`, and the throughput graph
+title shows the server-reported count with the target in parentheses.
 
 - `manifest.json`: run, environment, model, workload, and code identity.
 - `summary.json`: canonical aggregate metrics and repetitions.
 - `summary.csv`: flattened per-shape aggregate measurements.
-- `throughput-vs-concurrency.png`: 1,024-token requests/second across concurrency levels.
+- `throughput-vs-concurrency.png`: requests/second for the throughput shape across concurrency
+  levels, titled with its server-reported input tokens.
 - `latency-vs-input-length.png`: concurrency-1 p50 latency across the four input lengths.
 
 A full environment run also writes:

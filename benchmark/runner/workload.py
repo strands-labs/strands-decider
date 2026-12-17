@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +26,11 @@ WORDS = (
     "the most appropriate route. The record contains operational notes, constraints, and prior "
     "events that may affect the decision. "
 )
+
+
+def calibration_tolerance(target: int) -> int:
+    """Largest server-reported token difference calibration accepts for a target."""
+    return max(2, int(0.005 * target))
 
 
 @dataclass(frozen=True)
@@ -157,6 +163,13 @@ class Workload:
         ratio: float | None = None
         for target in INPUT_LENGTHS:
             if target <= base:
+                if target < base:
+                    warnings.warn(
+                        f"the minimal synthetic request is {base} server-reported tokens, "
+                        f"above the {target}-token target; {target}-token requests will "
+                        f"carry {base} tokens",
+                        stacklevel=2,
+                    )
                 self._state_chars[target] = 0
                 self._token_ranges[target] = (base, base)
                 continue
@@ -165,7 +178,7 @@ class Workload:
                 self._state_chars[target] if ratio is None else max(0, int((target - base) / ratio))
             )
             best: tuple[int, int] | None = None
-            tolerance = max(2, int(0.005 * target))
+            tolerance = calibration_tolerance(target)
             for _ in range(8):
                 got = measure(
                     self._request_with_chars(
