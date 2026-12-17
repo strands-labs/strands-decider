@@ -10,7 +10,7 @@ it. Three requests per document, each one batch of questions over one state:
 1. `noul`: is each field in the document at all?
 2. `choice`: which line holds each present field?
 3. `choice`: which candidate substring of that line is exactly the value? This request reads
-   only the chosen line and its neighbors, and fields on the same line share it.
+   only the chosen lines and their neighbors, every chosen line in one state.
 
 Candidate rules (deterministic, and bounded by the server's option limit):
 
@@ -76,6 +76,9 @@ EXCERPT = (
     "Document excerpt (the marked line is between >>> and <<<):\n{prev}\n>>> {line} <<<\n{next}"
 )
 """The state of the substring request: the chosen line with the line before and after it."""
+
+EXCERPTS = "Document excerpts (in each, the marked line is between >>> and <<<):\n\n{body}"
+"""The state when the fields chose several lines: each line's `EXCERPT`, numbered in order."""
 
 _EDGE = " \t\r\n.,;:!?\"'()[]{}<>*-\u2013\u2014"  # trimmed from a candidate's ends
 _OPEN, _CLOSE = "([{<", ")]}>"
@@ -355,39 +358,43 @@ def _choose_spans(
     lines: Sequence[Line],
     chosen: Mapping[str, Line],
 ) -> dict[str, tuple[Span | None, float | None]]:
-    """Pick each field's candidate on its chosen line, reading that line and its neighbors."""
+    """Pick each field's candidate, reading every chosen line and its neighbors in one state."""
     candidates = {name: span_candidates(document, chosen[name]) for name in fields}
     picked: dict[str, tuple[Span | None, float | None]] = {}
-    by_line: dict[int, list[str]] = {}
+    asking: list[str] = []
     for name, spans in candidates.items():
         if len(spans) > 1:
-            by_line.setdefault(chosen[name].number, []).append(name)
+            asking.append(name)
         else:
             picked[name] = (spans[0] if spans else None, None)
-    for number, names in by_line.items():
-        line, state = lines[number - 1], excerpt(lines, number - 1)
-        pools = {name: list(range(len(candidates[name]))) for name in names}
-        while pools:
-            asked = {name: groups(pool) for name, pool in pools.items()}
-            questions = {
-                f"{name}:span:{g}": span_question(
-                    fields[name], line, [candidates[name][i] for i in group]
-                )
-                for name, grouped in asked.items()
-                for g, group in enumerate(grouped)
-            }
-            answers = decider.ask(state, questions)
-            pools = {}
-            for name, grouped in asked.items():
-                if len(grouped) == 1:
-                    best, score = _best(answers[f"{name}:span:0"], grouped[0])
-                    picked[name] = (candidates[name][best], score)
-                else:
-                    pools[name] = [
-                        i
-                        for g, group in enumerate(grouped)
-                        for i in _top_two(answers[f"{name}:span:{g}"], group)
-                    ]
+    numbers = sorted({chosen[name].number for name in asking})
+    if len(numbers) == 1:
+        state = excerpt(lines, numbers[0] - 1)
+    else:
+        body = (f"Excerpt {k}:\n{excerpt(lines, n - 1)}" for k, n in enumerate(numbers, 1))
+        state = EXCERPTS.format(body="\n\n".join(body))
+    pools = {name: list(range(len(candidates[name]))) for name in asking}
+    while pools:
+        asked = {name: groups(pool) for name, pool in pools.items()}
+        questions = {
+            f"{name}:span:{g}": span_question(
+                fields[name], chosen[name], [candidates[name][i] for i in group]
+            )
+            for name, grouped in asked.items()
+            for g, group in enumerate(grouped)
+        }
+        answers = decider.ask(state, questions)
+        pools = {}
+        for name, grouped in asked.items():
+            if len(grouped) == 1:
+                best, score = _best(answers[f"{name}:span:0"], grouped[0])
+                picked[name] = (candidates[name][best], score)
+            else:
+                pools[name] = [
+                    i
+                    for g, group in enumerate(grouped)
+                    for i in _top_two(answers[f"{name}:span:{g}"], group)
+                ]
     return picked
 
 

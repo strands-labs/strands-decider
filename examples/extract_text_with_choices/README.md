@@ -53,8 +53,9 @@ the whole document.
 2. **Which line?** One `choice` per present field, one option per line.
 3. **Which substring?** One `choice` per present field, one option per candidate substring of
    the chosen line, with no "none" option. Its `state` is only the chosen line, marked, with the
-   line before and the line after it, so this request is sent once per chosen line, and fields on
-   the same line share it.
+   line before and the line after it. When the fields chose several lines, the `state` holds the
+   excerpt of each, numbered in document order, and each question quotes its own line, so all the
+   fields share one request.
 
 Ties go to the earliest option offered, and in the final round of a long line to the candidate
 built first. The example reads `probabilities` and applies that rule itself, rather than relying
@@ -146,8 +147,8 @@ of ten shown):
 }
 ```
 
-The third asks which substring of the chosen line, with the chosen line and its neighbors as the
-`state`:
+The third asks which substring of the chosen line. For the invoice number asked alone, the
+`state` is the chosen line and its neighbors:
 
 ```json
 {

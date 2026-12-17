@@ -7,6 +7,7 @@ and the request shape without a model.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -152,23 +153,88 @@ def test_whitespace_is_normalized_for_the_model_but_offsets_are_not():
     assert "Northwind  Paper   Supply" in span["criteria"].values()
 
 
-def test_fields_on_one_line_share_the_substring_request():
+def test_fields_on_several_lines_share_one_substring_request():
     document = "Invoice INV-7 dated 14 March 2026\nTotal due: $5.00\n"
     targets = {
         "number": ("Invoice INV-7", "INV-7"),
-        "date": ("Invoice INV-7", "14 March 2026"),
         "total": ("Total due", "$5.00"),
+        "date": ("Invoice INV-7", "14 March 2026"),
     }
     stub = StubDecider(targets)
-    results = ex.extract(stub, document, {"number": "number", "date": "date", "total": "total"})
+    results = ex.extract(stub, document, {"number": "number", "total": "total", "date": "date"})
     assert {name: r.span.text for name, r in results.items() if r.span} == {
         name: value for name, (_, value) in targets.items()
     }
-    assert stub.kinds() == [{"present"}, {"line"}, {"span"}, {"span"}]
-    assert [sorted(r["questions"]) for r in stub.requests[2:]] == [
-        ["date:span:0", "number:span:0"],
-        ["total:span:0"],
+    assert stub.kinds() == [{"present"}, {"line"}, {"span"}]
+    request = stub.requests[2]
+    # Each chosen line once, in document order, as the excerpt a one-line request reads.
+    assert request["state"] == (
+        "Document excerpts (in each, the marked line is between >>> and <<<):\n\n"
+        "Excerpt 1:\n"
+        "Document excerpt (the marked line is between >>> and <<<):\n\n"
+        ">>> Invoice INV-7 dated 14 March 2026 <<<\nTotal due: $5.00\n\n"
+        "Excerpt 2:\n"
+        "Document excerpt (the marked line is between >>> and <<<):\n"
+        "Invoice INV-7 dated 14 March 2026\n>>> Total due: $5.00 <<<\n"
+    )
+    # The questions keep the order of the fields, and each quotes its own chosen line.
+    quoted = [
+        (key, q["instructions"].split("It appears in this line: ")[1])
+        for key, q in request["questions"].items()
     ]
+    assert quoted == [
+        ("number:span:0", "Invoice INV-7 dated 14 March 2026"),
+        ("total:span:0", "Total due: $5.00"),
+        ("date:span:0", "Invoice INV-7 dated 14 March 2026"),
+    ]
+
+
+def test_one_chosen_line_is_asked_as_for_one_line():
+    document = "Invoice INV-7 dated 14 March 2026\nTotal\n"
+    fields = {"number": "invoice number", "label": "label", "date": "invoice date"}
+    stub = StubDecider(
+        {
+            "number": ("Invoice INV-7", "INV-7"),
+            "label": ("Total", "Total"),  # its line has one candidate, so it is not asked
+            "date": ("Invoice INV-7", "14 March 2026"),
+        }
+    )
+    results = ex.extract(stub, document, fields)
+    assert [r.span.text for r in results.values() if r.span] == ["INV-7", "Total", "14 March 2026"]
+    lines = ex.split_lines(document)
+    spans = ex.span_candidates(document, lines[0])
+    assert stub.kinds() == [{"present"}, {"line"}, {"span"}]
+    assert json.dumps(stub.requests[2]) == json.dumps(
+        {
+            "state": ex.excerpt(lines, 0),
+            "questions": {
+                "number:span:0": ex.span_question("invoice number", lines[0], spans),
+                "date:span:0": ex.span_question("invoice date", lines[0], spans),
+            },
+        }
+    )
+
+
+def test_a_long_line_in_groups_shares_its_rounds_with_another_line():
+    words = " ".join(f"w{i}" for i in range(40))
+    document = f"Total due: $5.00\nReference code: ZX-91 {words}\n"
+    stub = StubDecider({"code": ("Reference code", "ZX-91"), "total": ("Total due", "$5.00")})
+    results = ex.extract(stub, document, {"code": "reference code", "total": "total amount due"})
+    assert {name: r.span.text for name, r in results.items() if r.span} == {
+        "code": "ZX-91",
+        "total": "$5.00",
+    }
+    lines = ex.split_lines(document)
+    count = len(ex.groups(ex.span_candidates(document, lines[1])))
+    assert count > 1
+    first, final = stub.requests[2:]
+    assert [list(r["questions"]) for r in (first, final)] == [
+        [*(f"code:span:{g}" for g in range(count)), "total:span:0"],
+        ["code:span:0"],
+    ]
+    assert len(final["questions"]["code:span:0"]["criteria"]) == 2 * count
+    body = f"Excerpt 1:\n{ex.excerpt(lines, 0)}\n\nExcerpt 2:\n{ex.excerpt(lines, 1)}"
+    assert first["state"] == final["state"] == ex.EXCERPTS.format(body=body)
 
 
 def test_long_line_candidates_are_asked_in_groups_then_a_final_round():
