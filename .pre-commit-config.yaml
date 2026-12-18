@@ -1,19 +1,29 @@
 # Local dev hooks. Install once per clone:
 #   pre-commit install -t pre-commit -t commit-msg
 #
-# The ruff hooks are scoped to the files you are committing (pre-commit's
-# default); they do not lint the whole tree. CI runs `ruff check .` over the
-# whole tree (CONTRIBUTING.md, Development).
+# The ruff hooks run the project's own ruff (`language: system`) so the local
+# pin always matches CI, which installs ruff from pyproject's [dev] extra. They
+# are scoped to the files you are committing (pre-commit's default); they do
+# not lint the whole tree. CI runs `ruff check .` over the whole tree
+# (CONTRIBUTING.md, Development).
 #
 # The commit-msg hook mirrors the PR-title gate in
 # .github/workflows/pr-title.yml so local commits fail fast on the same rule.
 repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.9
+  - repo: local
     hooks:
-      - id: ruff
-        args: [--fix]
+      - id: ruff-check
+        name: ruff check
+        entry: ruff check --fix --force-exclude
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
       - id: ruff-format
+        name: ruff format
+        entry: ruff format --force-exclude
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
 
   - repo: https://github.com/commitizen-tools/commitizen
     rev: v3.29.1

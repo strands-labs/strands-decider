@@ -25,6 +25,12 @@ def parser() -> argparse.ArgumentParser:
     serve.add_argument("--max-length", type=int)
     serve.add_argument("--max-num-batched-tokens", type=int)
     serve.add_argument("--max-num-seqs", type=int)
+    serve.add_argument(
+        "--max-images",
+        type=int,
+        default=4,
+        help="images per request (ignored if the checkpoint takes text only)",
+    )
     serve.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     serve.add_argument("--limit-concurrency", type=int, default=128)
     return root

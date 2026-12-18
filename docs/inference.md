@@ -169,12 +169,14 @@ The vLLM path has its own flag surface; it does not share `--device`,
   don't go to `1.0` without headroom for activation spikes.
 - `--limit-concurrency N` caps in-flight HTTP requests at the FastAPI
   layer (default 128). Returns 503 once the ceiling is hit.
+- `--max-images N` caps images per request (default 4). Ignored when the
+  checkpoint's `decision_config.inputs` does not list `image`; those
+  checkpoints refuse image requests with HTTP 422.
 
 What is not a flag yet:
 
 - No `--tensor-parallel-size` / `--data-parallel-size` (see #202).
-- No `--vision` or `--device` — vLLM picks the one CUDA device it sees,
-  and images are refused (see #203).
+- No `--device` — vLLM picks the one CUDA device it sees.
 
 ### GPUs
 

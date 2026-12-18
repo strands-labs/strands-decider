@@ -35,6 +35,8 @@ def preprocess():
         *,
         architecture=PLUGIN_ARCHITECTURE,
         image=False,
+        image_offset=4,
+        image_hash="image-a",
         cache_salt=None,
         block_hashes=None,
         **sampling,
@@ -58,8 +60,8 @@ def preprocess():
                     data=None,
                     modality="image",
                     identifier="image",
-                    mm_position=PlaceholderRange(offset=4, length=6),
-                    mm_hash="image",
+                    mm_position=PlaceholderRange(offset=image_offset, length=6),
+                    mm_hash=image_hash,
                 )
             ]
         request = EngineCoreRequest(
@@ -110,9 +112,16 @@ def test_invalid_decision_is_refused(preprocess, boundary, sampling, parameter):
     assert raised.value.parameter == parameter
 
 
-def test_images_are_refused(preprocess):
-    with pytest.raises(VLLMValidationError, match="no vision tower"):
-        preprocess(image=True)
+def test_images_pass_through(preprocess):
+    assert preprocess(image=True)
+
+
+def test_cache_key_distinguishes_images_in_the_state(preprocess):
+    # Two different images at the same placeholder span share the same <|image|> token ids;
+    # without salting the state key, the state block would false-hit between them.
+    a = preprocess(image=True, image_hash="image-a")
+    assert preprocess(image=True, image_hash="image-a") == a
+    assert shared(a, preprocess(image=True, image_hash="image-b")) == 0
 
 
 def shared(left, right):
