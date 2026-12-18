@@ -45,29 +45,51 @@ needs nothing beyond the standard library.
 
 ## How it works
 
-Three requests per document. Each is one batch of questions over the same `state`, the whole
-document, so the document is encoded once per request:
+Three requests per document, each one batch of questions over one `state`. The first two read
+the whole document. The three-request design comes from
+[@pauldebanshu19](https://github.com/pauldebanshu19) in
+[#196](https://github.com/strands-labs/strands-decider/pull/196).
 
 1. **Is it there?** One `noul` per field. A score below `PRESENT` (0.5) ends that field with an
    empty result, and nothing more is asked about it.
 2. **Which line?** One `choice` per present field, one option per line.
 3. **Which substring?** One `choice` per present field, one option per candidate substring of
-   the chosen line.
+   the chosen line, with no "none" option. Its `state` is only the chosen line, marked, with the
+   line before and the line after it. When the fields chose several lines, the `state` holds the
+   excerpt of each, numbered in document order, and each question quotes its own line, so all the
+   fields share one request.
 
-Ties go to the earliest option offered. The example reads `probabilities` and applies that rule
-itself, rather than relying on the server's `choice`.
+Ties go to the earliest option offered, and in the final round of a long line to the candidate
+built first. The example reads `probabilities` and applies that rule itself, rather than relying
+on the server's `choice`.
 
 ### Candidate rules
 
-- **Lines.** The document split on newlines, each line trimmed of surrounding whitespace, blank
-  lines dropped. A `choice` takes at most 255 options, so a longer document is ranked in rounds:
-  the lines are split into the fewest groups of at most 255, sizes as even as possible, a winner
-  is picked from each group, and the winners go through the same step until one line is left.
-  601 lines take two line requests: three groups of about 200, then a final of three.
-- **Substrings.** The chosen line is split into words on whitespace, with leading `([{"'` and
-  trailing `.,;:!?)]}"'` trimmed from each word. The candidates are the whole line first, then
-  every contiguous run of words, shortest first and left to right, until 255 are offered. Inner
-  punctuation stays: `14 March, 2026` is one candidate.
+- **Lines.** The document split on newlines, and each line again at every `.`, `!`, `?` or `;`
+  that is followed by whitespace and then a capital letter or a digit, optionally after an
+  opening quote or bracket. A line is not cut after a single letter, such as the initial in
+  `Michael A. Lynch`, or after one of the abbreviations in `ABBREVIATIONS` (`Mr.`, `No.`, `U.S.`
+  and a few more), so `Invoice No. 4471 is due.` stays one line. Each piece is trimmed of
+  surrounding whitespace, and blank pieces are dropped. A `choice` takes at most 255 options,
+  so a longer document is ranked in rounds: the lines are split into the fewest groups of at
+  most 255, sizes as even as possible, a winner is picked from each group, and the winners go
+  through the same step until one line is left. 601 lines take two line requests: three groups
+  of about 200, then a final of three.
+- **Substrings.** The candidates are the whole line, its clause pieces (the line cut at each `,`,
+  `;` or `:` followed by whitespace, keeping the pieces of three words or more), and every run of
+  up to 12 words that neither starts nor ends with a stopword such as "the" or "of". Each is
+  trimmed of edge punctuation, except a bracket whose pair is inside it, so `(212) 555-0100`
+  stays whole. A leading `-` or `–` also stays when a digit or a currency sign follows it, so
+  `-$120.00` and `-1,234.56` keep their sign, and `Item - Widget` still gives `Widget`. A
+  candidate that ends with a bracketed group is also offered without the group, and one that is
+  a single bracketed group also by its inside. Inner punctuation stays, so `14 March, 2026` is
+  one candidate.
+- **Long lines.** A line with more than 255 candidates is asked in the fewest even groups of at
+  most 255, and the top two of each group go to a final round, so no candidate is left out.
+
+`MAX_NGRAM` in `extract.py` sets the longest run of words, 12 by default. A larger value offers
+longer answers and more options per line, so more lines pass 255 options and go through the
+groups and final round above.
 
 The model reads each candidate with its whitespace collapsed to single spaces. The returned
 `start` and `end` always point into the original document (zero-based, end-exclusive), and
@@ -76,9 +98,14 @@ double spaces even though the model saw `Northwind Paper Supply`.
 
 ### Known limits
 
-- A value must sit inside one line. Values that wrap across lines are never offered.
-- A line of up to 22 words gets every run of words as a candidate. Past that, the longest runs
-  are the ones left out, so a long value on a long line may not be offered.
+- A value must sit inside one line. Values that wrap across lines or cross a sentence end are
+  never offered. The sentence rule keeps `Mr. Smith` and `No. 5` whole, but it still cuts after
+  any other abbreviation followed by a capital or a digit, so `Sept. 5, 2026` is split in two.
+  It also leaves a real sentence end uncut when the sentence ends with one of those abbreviations
+  or a single letter, as in `paid by Acme Inc. The rest`.
+- A run of more than 12 words is offered only when it is the whole line or a clause piece. No
+  run starts or ends with a stopword, and edge punctuation is trimmed, so `the Company` comes
+  back as `Company` and `Acme Corp.` as `Acme Corp`.
 - A value is made of whole words. Part of a word, such as `2026` out of `INV-2026-0042`, is
   never a candidate.
 - Two candidates with the same text on one line look identical to the model, and the earliest
@@ -110,7 +137,7 @@ first request asks one `noul` per field (one shown):
 }
 ```
 
-The second asks which line, with each line keyed by its line number in the file (the first four
+The second asks which line, with each line keyed by its number among the lines (the first four
 of ten shown):
 
 ```json
@@ -126,19 +153,25 @@ of ten shown):
 }
 ```
 
-The third asks which substring of the chosen line:
+The third asks which substring of the chosen line. For the invoice number asked alone, the
+`state` is the chosen line and its neighbors:
 
 ```json
-"invoice_number:span": {
-  "type": "choice",
-  "instructions": "Which option is exactly the invoice number, with nothing before or after it? It appears in this line: Invoice number: INV-2026-0042",
-  "criteria": {
-    "option 1": "Invoice number: INV-2026-0042",
-    "option 2": "Invoice",
-    "option 3": "number",
-    "option 4": "INV-2026-0042",
-    "option 5": "Invoice number",
-    "option 6": "number: INV-2026-0042"
+{
+  "state": "Document excerpt (the marked line is between >>> and <<<):\nNorthwind  Paper   Supply\n>>> Invoice number: INV-2026-0042 <<<\nInvoice date: 14 March 2026",
+  "questions": {
+    "invoice_number:span:0": {
+      "type": "choice",
+      "instructions": "Which option is exactly the invoice number, with nothing before or after it? It appears in this line: Invoice number: INV-2026-0042",
+      "criteria": {
+        "o0": "Invoice number: INV-2026-0042",
+        "o1": "Invoice",
+        "o2": "Invoice number",
+        "o3": "number",
+        "o4": "number: INV-2026-0042",
+        "o5": "INV-2026-0042"
+      }
+    }
   }
 }
 ```
@@ -150,10 +183,10 @@ they were not recorded from a model:
 ```json
 {
   "answers": {
-    "invoice_number:span": {
+    "invoice_number:span:0": {
       "type": "choice",
-      "choice": "option 4",
-      "probabilities": {"option 1": 0.07, "option 2": 0.01, "option 3": 0.01, "option 4": 0.88, "option 5": 0.01, "option 6": 0.02},
+      "choice": "o5",
+      "probabilities": {"o0": 0.07, "o1": 0.01, "o2": 0.01, "o3": 0.01, "o4": 0.02, "o5": 0.88},
       "confidence": 0.81
     }
   }
