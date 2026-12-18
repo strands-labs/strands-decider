@@ -9,7 +9,7 @@ import types
 
 import pytest
 
-from strands_decider.vllm import register
+from strands_decider.vllm import PLUGIN_ARCHITECTURES, register
 
 
 def fake_vllm(monkeypatch, version):
@@ -54,3 +54,17 @@ def test_the_plugins_backends_replace_vllms_flash_and_triton_attention(monkeypat
     register()
     assert AttentionBackendEnum.FLASH_ATTN.get_class() is FlashBackend
     assert AttentionBackendEnum.TRITON_ATTN.get_class() is TritonBackend
+
+
+def test_both_gemma4_layouts_register(monkeypatch):
+    """With real vLLM installed in CI, both plugin arches register and MODELS_CONFIG_MAP
+    mirrors each base entry under its plugin name so vLLM resolves the plugin arch the same
+    way as its base."""
+    monkeypatch.setenv("STRANDS_DECIDER_VLLM_PLUGIN", "1")
+    from vllm import ModelRegistry
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    register()
+    for base, plugin in PLUGIN_ARCHITECTURES.items():
+        assert plugin in ModelRegistry.get_supported_archs()
+        assert MODELS_CONFIG_MAP[plugin] is MODELS_CONFIG_MAP[base]

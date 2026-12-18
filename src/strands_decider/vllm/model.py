@@ -1,4 +1,10 @@
-"""Gemma 4 with the V2 readout and prefix-bidirectional attention."""
+"""Gemma 4 with the V2 readout and prefix-bidirectional attention.
+
+Supports any strands-decider v2 checkpoint whose base is ``Gemma4ForConditionalGeneration``
+(E2B, E4B, 26B-A4B, 31B) or ``Gemma4UnifiedForConditionalGeneration`` (12B).
+``hidden_size``, ``vocab_size``, and layer count all come from the checkpoint's own
+``hf_text_config`` rather than being hard-coded to E2B.
+"""
 
 from __future__ import annotations
 
@@ -16,6 +22,10 @@ from vllm.model_executor.models.gemma4_mm import (
     Gemma4ForConditionalGeneration,
     Gemma4MultiModalProcessor,
     Gemma4ProcessingInfo,
+)
+from vllm.model_executor.models.gemma4_unified import (
+    Gemma4UnifiedForConditionalGeneration,
+    Gemma4UnifiedProcessingInfo,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
@@ -82,7 +92,9 @@ def _check_config(config: VllmConfig) -> None:
 
 @contextmanager
 def _without_sliding_windows() -> Iterator[None]:
-    import vllm.model_executor.models.gemma4 as gemma4
+    # Only `gemma4.Attention` is patched: `gemma4_unified` has no Attention symbol in vLLM 0.34,
+    # and the 12B's text layers come from `gemma4.Gemma4ForCausalLM`, so this one patch covers it.
+    from vllm.model_executor.models import gemma4
 
     attention = gemma4.Attention
 
@@ -164,13 +176,30 @@ class _Decider:
         return loaded | {_READOUT_WEIGHT}
 
 
-_register_text_only = MULTIMODAL_REGISTRY.register_processor(
+@MULTIMODAL_REGISTRY.register_processor(
     Gemma4MultiModalProcessor,
     info=Gemma4ProcessingInfo,
     dummy_inputs=Gemma4DummyInputsBuilder,
 )
-
-
-@_register_text_only
 class StrandsDeciderForConditionalGeneration(_Decider, Gemma4ForConditionalGeneration):
-    """The E2B layout. Images are disabled in settings and refused per request."""
+    """Any Gemma4ForConditionalGeneration layout the checkpoint declares (E2B / E4B / 26B-A4B / 31B).
+
+    Images are disabled in settings and refused per request.
+    """
+
+
+# The 12B's unified layout has its own ProcessingInfo in vLLM 0.34; reusing Gemma4ProcessingInfo
+# wires the wrong `hf_text_config` into the multimodal preprocessor and keeps the model from
+# serving.
+@MULTIMODAL_REGISTRY.register_processor(
+    Gemma4MultiModalProcessor,
+    info=Gemma4UnifiedProcessingInfo,
+    dummy_inputs=Gemma4DummyInputsBuilder,
+)
+class StrandsDeciderForUnifiedConditionalGeneration(
+    _Decider, Gemma4UnifiedForConditionalGeneration
+):
+    """The unified Gemma 4 layout used by the 12B checkpoint.
+
+    Images are disabled in settings and refused per request.
+    """
