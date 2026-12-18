@@ -82,8 +82,10 @@ request the look. `--pick` adds a second request, the pick.
 
 Every question quotes the phrase as a JSON string, so a quote or a backslash inside it is escaped.
 
-The questions about one phrase cannot see the questions about another, so a phrase gets the same
-answer alone or beside others. Each phrase adds about 1,930 input tokens to the first request.
+The questions about one phrase cannot see the questions about another. The server answers the
+questions of a request in one batch, though, so a phrase's scores can differ slightly from the
+ones it gets alone, and a box that was nearly tied with another can change. Each phrase adds
+about 1,930 input tokens to the first request.
 
 ### Which model
 
