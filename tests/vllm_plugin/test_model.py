@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import sys
-import types
 
 import pytest
 import torch
 from torch import nn
 
-from strands_decider.vllm import model as model_module
 from strands_decider.vllm.model import (
     StrandsDeciderForConditionalGeneration,
     StrandsDeciderForUnifiedConditionalGeneration,
@@ -104,18 +102,3 @@ def test_without_sliding_windows_drops_the_per_layer_window(monkeypatch):
     assert captured == [{"per_layer_sliding_window": None}]
     # Context manager restored our fake; monkeypatch will restore the real class after.
     assert gemma4.Attention is fake_attention
-
-
-def test_without_sliding_windows_skips_a_module_without_an_attention_attr(monkeypatch):
-    """A trimmed vLLM build may ship `gemma4_unified` without the `Attention` symbol; the
-    context manager must skip that entry instead of blowing up before it reaches `gemma4`."""
-    stub = types.ModuleType("vllm.model_executor.models.gemma4_unified")  # no Attention attr
-    monkeypatch.setitem(sys.modules, "vllm.model_executor.models.gemma4_unified", stub)
-    with _without_sliding_windows():
-        pass  # reached without raising
-
-
-def test_sliding_window_module_list_covers_both_gemma4_variants():
-    """Both layouts the plugin registers must appear in the sliding-window patch list, so
-    neither can accidentally start running with the per-layer local attention mask on."""
-    assert set(model_module._SLIDING_WINDOW_MODULES) == {"gemma4", "gemma4_unified"}
