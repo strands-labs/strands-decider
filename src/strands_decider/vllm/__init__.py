@@ -53,9 +53,10 @@ def register() -> None:
 
     if PLUGIN_ARCHITECTURE in ModelRegistry.get_supported_archs():
         return
+    # Both bases ship in vLLM 0.34's MODELS_CONFIG_MAP and the version gate above refuses
+    # anything else, so a missing key here is a real break in vLLM, not something to paper
+    # over — let the KeyError surface.
     for base, plugin in PLUGIN_ARCHITECTURES.items():
-        if base not in MODELS_CONFIG_MAP:
-            continue
         ModelRegistry.register_model(
             plugin,
             f"strands_decider.vllm.model:{plugin}",

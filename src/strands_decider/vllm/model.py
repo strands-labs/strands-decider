@@ -25,6 +25,7 @@ from vllm.model_executor.models.gemma4_mm import (
 )
 from vllm.model_executor.models.gemma4_unified import (
     Gemma4UnifiedForConditionalGeneration,
+    Gemma4UnifiedProcessingInfo,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
@@ -89,33 +90,22 @@ def _check_config(config: VllmConfig) -> None:
         )
 
 
-_SLIDING_WINDOW_MODULES = ("gemma4", "gemma4_unified")
-
-
 @contextmanager
 def _without_sliding_windows() -> Iterator[None]:
-    import importlib
+    # Only `gemma4.Attention` is patched: `gemma4_unified` has no Attention symbol in vLLM 0.34,
+    # and the 12B's text layers come from `gemma4.Gemma4ForCausalLM`, so this one patch covers it.
+    from vllm.model_executor.models import gemma4
 
-    patched: list[tuple[object, object]] = []
-    for name in _SLIDING_WINDOW_MODULES:
-        try:
-            module = importlib.import_module(f"vllm.model_executor.models.{name}")
-        except ImportError:
-            continue
-        attention = getattr(module, "Attention", None)
-        if attention is None:
-            continue
+    attention = gemma4.Attention
 
-        def full_attention(*args, _attention=attention, **kwargs):
-            return _attention(*args, **{**kwargs, "per_layer_sliding_window": None})
+    def full_attention(*args, **kwargs):
+        return attention(*args, **{**kwargs, "per_layer_sliding_window": None})
 
-        module.Attention = full_attention
-        patched.append((module, attention))
+    gemma4.Attention = full_attention
     try:
         yield
     finally:
-        for module, attention in patched:
-            module.Attention = attention
+        gemma4.Attention = attention
 
 
 class _Decider:
@@ -186,14 +176,11 @@ class _Decider:
         return loaded | {_READOUT_WEIGHT}
 
 
-_register_text_only = MULTIMODAL_REGISTRY.register_processor(
+@MULTIMODAL_REGISTRY.register_processor(
     Gemma4MultiModalProcessor,
     info=Gemma4ProcessingInfo,
     dummy_inputs=Gemma4DummyInputsBuilder,
 )
-
-
-@_register_text_only
 class StrandsDeciderForConditionalGeneration(_Decider, Gemma4ForConditionalGeneration):
     """Any Gemma4ForConditionalGeneration layout the checkpoint declares (E2B / E4B / 26B-A4B / 31B).
 
@@ -201,7 +188,14 @@ class StrandsDeciderForConditionalGeneration(_Decider, Gemma4ForConditionalGener
     """
 
 
-@_register_text_only
+# The 12B's unified layout has its own ProcessingInfo in vLLM 0.34; reusing Gemma4ProcessingInfo
+# wires the wrong `hf_text_config` into the multimodal preprocessor and keeps the model from
+# serving.
+@MULTIMODAL_REGISTRY.register_processor(
+    Gemma4MultiModalProcessor,
+    info=Gemma4UnifiedProcessingInfo,
+    dummy_inputs=Gemma4DummyInputsBuilder,
+)
 class StrandsDeciderForUnifiedConditionalGeneration(
     _Decider, Gemma4UnifiedForConditionalGeneration
 ):
