@@ -80,6 +80,8 @@ request the look. `--pick` adds a second request, the pick.
 `box` is `[left, top, right, bottom]` in pixels of the upright image at its original size.
 `positions` is the same box as the model chose it, `[ymin, xmin, ymax, xmax]` in thousandths.
 
+Every question quotes the phrase as a JSON string, so a quote or a backslash inside it is escaped.
+
 The questions about one phrase cannot see the questions about another, so a phrase gets the same
 answer alone or beside others. Each phrase adds about 1,930 input tokens to the first request.
 

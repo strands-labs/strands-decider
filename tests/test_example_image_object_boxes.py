@@ -186,6 +186,20 @@ def test_question_wording():
     assert list(pick["criteria"]) == ["[0, 20, 500, 400]", "[0, 20, 500, 980]"]
 
 
+def test_a_quote_in_a_phrase_stays_inside_the_quotes():
+    phrase = 'the 24" monitor'
+    described = 'the object this phrase describes: "the 24\\" monitor"'
+    assert fb.describe(phrase) == described
+    questions = (
+        fb.presence_question(phrase),
+        fb.side_question(phrase, "xmin"),
+        fb.pick_question(phrase, [(0, 20, 500, 400), (0, 20, 500, 980)]),
+    )
+    assert all(described in question["instructions"] for question in questions)
+    assert fb.describe("C:\\photos") == 'the object this phrase describes: "C:\\\\photos"'
+    assert fb.describe("the café table") == 'the object this phrase describes: "the café table"'
+
+
 def test_low_side_stays_under_the_high_side():
     low = [0.0, 0.1, 0.0, 0.0, 0.9]
     high = [0.0, 0.0, 0.9, 0.0, 0.1]

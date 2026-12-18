@@ -174,8 +174,12 @@ def to_pixels(box: Box, width: int, height: int) -> tuple[float, float, float, f
 
 
 def describe(phrase: str) -> str:
-    """The object, in the words every question about it shares."""
-    return f'the object this phrase describes: "{" ".join(phrase.split())}"'
+    """The object, in the words every question about it shares.
+
+    The phrase is in double quotes, as a JSON string: a quote or a backslash inside it is escaped.
+    """
+    quoted = json.dumps(" ".join(phrase.split()), ensure_ascii=False)
+    return f"the object this phrase describes: {quoted}"
 
 
 def box_sentence(phrase: str) -> str:
