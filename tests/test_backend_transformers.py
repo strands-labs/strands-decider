@@ -5,11 +5,13 @@ STRANDS_DECIDER_TEST_CHECKPOINT, a model checkpoint."""
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import math
 import os
 import shutil
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -25,6 +27,7 @@ from strands_decider.backends.transformers import (
     load_backend,
 )
 from strands_decider.backends.transformers_attention import ATTENTION, StateCache, StateSplit
+from strands_decider.backends.transformers_kv_shared import Reads, skip_unread_tokens
 from strands_decider.core import (
     DecisionConfig,
     Request,
@@ -71,6 +74,14 @@ def e2b(tmp_path_factory):
 def _reusing(backend, **settings):
     """`backend`'s model, with the state encoded once."""
     return TransformersBackend(backend.model, image_processor=backend.image_processor, **settings)
+
+
+def _layers(backend) -> tuple[int, int]:
+    """How many decoder layers compute their own keys and values, and how many after them share
+    an earlier layer's (E2B's design)."""
+    text = backend.model.config.get_text_config()
+    shared = getattr(text, "num_kv_shared_layers", 0) or 0
+    return text.num_hidden_layers - shared, shared
 
 
 @pytest.fixture(scope="module")
@@ -233,20 +244,25 @@ def test_a_model_that_keeps_transformers_sdpa_is_refused(e2b, monkeypatch):
 def test_no_layer_gets_a_dense_mask(backends, ckpt, sdpa_calls):
     """A full pass runs the state's queries over its keys, then the question's over every key,
     unmasked. Over a reused state, a batch with padding masks key columns, a row per question.
-    No n x n mask, which is what lets a longer state fit."""
+    The KV-shared layers run each prompt's last two tokens alone, unmasked in a full pass and under
+    the batch's key mask over a reused state, and the state's own pass stops before them. No n x n
+    mask, which is what lets a longer state fit."""
     full, reuse = backends
     state, questions, _ = _prompt(ckpt, request())
-    s, layers = len(state), len(full.model.config.get_text_config().layer_types)
+    s, (own, shared) = len(state), _layers(full)
     full.forward(state, questions[:1])
     n = s + len(questions[0])
-    assert [call[1:] for call in sdpa_calls] == [(s, s, None), (n - s, n, None)] * layers
+    assert [call[1:] for call in sdpa_calls] == [(s, s, None), (n - s, n, None)] * own + [
+        (2, n, None)
+    ] * shared
     sdpa_calls.clear()
     reuse.forward(state, questions)
-    assert [call[1:] for call in sdpa_calls[:layers]] == [(s, s, None)] * layers
+    layers = own + shared
+    assert [call[1:] for call in sdpa_calls[:own]] == [(s, s, None)] * own
     for b, batch in enumerate([questions[:2], questions[2:]]):
         width = max(map(len, batch))
-        for rows, q, k, mask in sdpa_calls[layers * (b + 1) : layers * (b + 2)]:
-            assert (rows, q, k) == (len(batch), width, s + width)
+        for layer, (rows, q, k, mask) in enumerate(sdpa_calls[own + layers * b :][:layers]):
+            assert (rows, q, k) == (len(batch), width if layer < own else 2, s + width)
             sees = torch.ones(len(batch), s + width, dtype=torch.bool)
             for row, x in enumerate(batch):  # the state and its own question, never the padding
                 sees[row, s + len(x) :] = False
@@ -269,12 +285,13 @@ def test_question_batches_keep_to_their_limits(backends, ckpt, sdpa_calls):
     full, _ = backends
     state, questions, _ = _prompt(ckpt, request())
     s, width = len(state), max(map(len, questions))
-    layers = len(full.model.config.get_text_config().layer_types)
+    own, _ = _layers(full)
 
     def batches(**limits):
         sdpa_calls.clear()
         _reusing(full, **limits).forward(state, questions * 2)
-        return [rows for rows, q, k, _ in sdpa_calls if k > q][::layers]
+        # A question pass's calls in the layers with their own keys, every query over the state.
+        return [rows for rows, q, k, _ in sdpa_calls if k == s + q][::own]
 
     assert batches(max_batch=4) == [4, 2]
     assert batches(max_batch_tokens=3 * (s + width)) == [3, 3]
@@ -284,17 +301,151 @@ def test_question_batches_keep_to_their_limits(backends, ckpt, sdpa_calls):
 def test_no_pass_over_the_state_is_64k_plus_1_queries_wide(backends, ckpt, sdpa_calls):
     """The torch 2.7 CUDA workaround, where CI runs: a batch whose longest question is 65 tokens
     runs 66 wide, the extra key column masked, and a full pass takes the state's last query too.
-    This is its guard: with it removed, the CUDA tests pass on torch 2.7.1+cu126 on an H100."""
+    The KV-shared layers run two queries, never one. This is its guard: with it removed, the CUDA
+    tests pass on torch 2.7.1+cu126 on an H100."""
     full, reuse = backends
     state, _, _ = _prompt(ckpt, request())
     long, short, other = _random_ids(ckpt, 65, 40, 65)
     reuse.forward(state, [long, short])
     full.forward(state, [long])
     reuse.forward(state, [long, other])  # no shorter question: the extra column is still masked
-    assert {q for _, q, k, _ in sdpa_calls if k > q} == {66}
+    _, shared = _layers(full)
+    assert {q for _, q, k, _ in sdpa_calls if k > q} == ({66, 2} if shared else {66})
     s, mask = len(state), sdpa_calls[-1][3]
     assert mask.shape == (2, 1, 1, s + 66)
     assert mask[..., : s + 65].all() and not mask[..., s + 65 :].any()
+
+
+@pytest.fixture(scope="module")
+def two_shared(tmp_path_factory):
+    """E2B's design with a sliding and a full layer among the KV-shared ones. The last two of four
+    layers attend with the first two's keys and values."""
+    path = tmp_path_factory.mktemp("two-shared") / "ckpt"
+    return model_checkpoint(path, GEMMA4, text={"num_kv_shared_layers": 2})
+
+
+@pytest.fixture
+def layer_queries():
+    """(layer, queries) of each attention call of the decoder."""
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    calls, attention = [], ALL_ATTENTION_FUNCTIONS[ATTENTION]
+
+    def record(module, query, *args, **kwargs):
+        calls.append((module.layer_idx, query.shape[2]))
+        return attention(module, query, *args, **kwargs)
+
+    ALL_ATTENTION_FUNCTIONS[ATTENTION] = record
+    try:
+        yield calls
+    finally:
+        del ALL_ATTENTION_FUNCTIONS[ATTENTION]  # the override; the registration stays
+
+
+def _every_token(monkeypatch):
+    """Every token through every layer. The KV-shared layers never take the backend's reads, and
+    the backend takes the tokens it reads from the whole last hidden state."""
+    from strands_decider.backends import transformers as backend_module
+
+    @contextlib.contextmanager
+    def every_token(tokens):
+        yield Reads(tokens)
+
+    monkeypatch.setattr(backend_module, "reading", every_token)
+
+
+def test_the_kv_shared_layers_run_only_the_last_two_tokens(two_shared, layer_queries):
+    """In a full pass and in two question batches over a reused state, one of them padded, the
+    first two layers run every token and the two KV-shared layers each prompt's last two. The
+    state's own pass, whose final states nothing reads, stops after the first two layers."""
+    full = load_backend(str(two_shared), reuse_state=False)
+    state, questions, _ = _prompt(two_shared, request())
+    full.forward(state, questions[:1])
+    _reusing(full, max_batch=2).forward(state, questions)
+    passes = [
+        (len(state) + len(questions[0]), range(4)),  # the full pass
+        (len(state), range(2)),  # the state's pass, which stops at the first KV-shared layer
+        (max(map(len, questions[:2])), range(4)),  # the padded batch
+        (len(questions[2]), range(4)),
+    ]
+    want = [(layer, n if layer < 2 else 2) for n, layers in passes for layer in layers]
+    assert layer_queries == want
+    assert skip_unread_tokens(full.model) == 2  # hooked once, at load
+
+
+@pytest.mark.parametrize("images", [0, 2], ids=["text", "two-images"])
+def test_skipping_the_tokens_not_read_keeps_the_answers(two_shared, images, monkeypatch):
+    """float32 on CPU, in full passes and in padded question batches over a reused state. The
+    states read match every token's through every layer, to float rounding."""
+    full = load_backend(str(two_shared), reuse_state=False)
+    reuse = _reusing(full, max_batch=2)
+    state, questions, imgs = _prompt(two_shared, request(IMAGES[:images]))
+    skipped = [b.forward(state, questions, imgs) for b in (full, reuse)]
+    _every_token(monkeypatch)
+    for backend, got in zip((full, reuse), skipped, strict=True):
+        assert _rel(backend.forward(state, questions, imgs), got) < 2e-5
+
+
+def test_a_stopped_state_pass_frees_its_tensors_at_once(two_shared):
+    """The state's pass stops by raising inside the model. Its traceback would keep that pass's
+    frames and their tensors in a reference cycle until the garbage collector ran, and a GPU
+    doesn't get that memory back before then. With the collector off, three-question requests
+    leave no tensor behind."""
+
+    def live_tensors() -> int:
+        # Not isinstance, which falls back to each object's __class__, and reading that on
+        # torch.distributed.reduce_op raises a FutureWarning.
+        return sum(issubclass(type(o), torch.Tensor) for o in gc.get_objects())
+
+    backend = load_backend(str(two_shared), dtype="float32")
+    state, questions, _ = _prompt(two_shared, request())
+    backend.forward(state, questions)  # whatever the first call sets up for good
+    gc.collect()
+    gc.disable()
+    try:
+        before = live_tensors()
+        for _ in range(3):
+            backend.forward(state, questions)
+        assert live_tensors() == before
+    finally:
+        gc.enable()
+
+
+def test_passes_on_several_threads_read_their_own_tokens(two_shared):
+    """`forward` from several threads at once on CPU, on prompts of different lengths. Each
+    thread's KV-shared layers run its own tokens."""
+    backend = load_backend(str(two_shared), dtype="float32")
+    prompts = [
+        _prompt(two_shared, request(state=state))
+        for state in ("Late.", "The order shipped late, twice, and then the refund failed too.")
+    ]
+    alone = [backend.forward(*p) for p in prompts]
+    with ThreadPoolExecutor(4) as pool:
+        together = list(pool.map(lambda p: backend.forward(*p), prompts * 6))
+    for i, got in enumerate(together):
+        assert _rel(alone[i % 2], got) < 1e-6
+
+
+def test_only_a_trailing_block_of_kv_shared_layers_is_hooked(two_shared):
+    """A layer with its own keys and values after a KV-shared one would compute them from the
+    tokens read alone, so such a model keeps every token."""
+    model = transformers.Gemma4ForConditionalGeneration.from_pretrained(str(two_shared))
+    layers = [m for m in model.modules() if type(m).__name__.endswith("TextDecoderLayer")]
+    layers[0].self_attn.is_kv_shared_layer = True
+    assert skip_unread_tokens(model) == 0
+    assert not any(layer._forward_pre_hooks for layer in layers)
+
+
+@pytest.mark.parametrize("shared", [0, 2], ids=["no-kv-sharing", "kv-sharing"])
+def test_each_answer_is_its_own_questions_last_token(tmp_path, shared):
+    """Questions of one and two tokens, in one padded batch over a reused state and in full
+    passes, float32 on CPU. Each answer is read at its own question's last token, never at the
+    padding, whether or not the model has KV-shared layers."""
+    path = model_checkpoint(tmp_path / "ckpt", GEMMA4, text={"num_kv_shared_layers": shared})
+    full = load_backend(str(path), reuse_state=False)
+    state, _, _ = _prompt(path, request())
+    questions = _random_ids(path, 1, 2)
+    assert _rel(full.forward(state, questions), _reusing(full).forward(state, questions)) < 2e-5
 
 
 @pytest.mark.parametrize(
