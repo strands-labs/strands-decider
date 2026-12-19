@@ -20,7 +20,14 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from neuron_support import REAL, needs_neuron, needs_real_neuron
+from neuron_support import (
+    REAL,
+    is_loopback,
+    listeners,
+    needs_neuron,
+    needs_real_neuron,
+    process_tree,
+)
 
 from decision_support import GEMMA4_VISION, image_b64, model_checkpoint, request  # isort: skip
 
@@ -248,6 +255,17 @@ def test_the_mlp_kernel_agrees_with_the_cpu(ckpt, cpu, neuron):
     below = neuron(mlp_kernel=True).forward(state, questions)
     assert _rel(truth, kernel) < bound, ("kernel", _rel(truth, kernel), bound)
     assert _rel(truth, below) < bound, ("below the threshold", _rel(truth, below), bound)
+
+
+def test_the_ranks_listen_on_loopback_only(ckpt, neuron):
+    """After a two-rank pass (the process group joined, the runtime's collectives set up),
+    every listening TCP socket the ranks hold is on a loopback address."""
+    state, questions = _prompt(ckpt)
+    backend = neuron(tp=2)
+    backend.forward(state, questions)
+    pids = set().union(*(process_tree(p.pid) for p in backend._procs))
+    found = listeners(pids)
+    assert not [x for x in found if not is_loopback(x[0])], found
 
 
 # e ------------------------------------------------------------------------------------------

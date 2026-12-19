@@ -711,18 +711,31 @@ class Rank:
         return out
 
 
+def join_group(rank: int, world: int, store: str, backend: str = "neuron") -> None:
+    """Joins the ranks' process group through a file store at path `store`. The rendezvous
+    then opens no socket: env:// rendezvous would start a TCP store that listens on every
+    interface, whatever MASTER_ADDR says, unauthenticated, for as long as the group lives."""
+    import torch.distributed as dist
+
+    dist.init_process_group(
+        backend=backend, store=dist.FileStore(store, world), rank=rank, world_size=world
+    )
+
+
 def worker_main(
-    rank: int, world: int, port: int, path: str, opts: dict[str, Any], inbox: Any, outbox: Any
+    rank: int, world: int, store: str, path: str, opts: dict[str, Any], inbox: Any, outbox: Any
 ) -> None:
-    """A rank's process: joins the process group, loads its shard, then answers the backend's
-    messages until told to stop. Rank 0 replies with the rows; every rank reports errors."""
+    """A rank's process: joins the process group (through the file store at path `store`),
+    loads its shard, then answers the backend's messages until told to stop. Rank 0 replies
+    with the rows; every rank reports errors."""
     os.environ.update(
         RANK=str(rank),
         LOCAL_RANK=str(rank),
         WORLD_SIZE=str(world),
         LOCAL_WORLD_SIZE=str(world),
+        # torch-neuronx takes the Neuron runtime's root address (NEURON_RT_ROOT_COMM_ID, unless
+        # set) from MASTER_ADDR; the process group itself meets through the file store.
         MASTER_ADDR="127.0.0.1",
-        MASTER_PORT=str(port),
     )
     for k, v in (opts.get("env") or {}).items():
         os.environ[k] = str(v)
@@ -734,9 +747,7 @@ def worker_main(
         torch._dynamo.config.cache_size_limit = 1024  # noqa: SLF001
         torch._dynamo.config.accumulated_cache_size_limit = 4096  # noqa: SLF001
         if world > 1:
-            import torch.distributed as dist
-
-            dist.init_process_group(backend="neuron")
+            join_group(rank, world, store)
         torch.set_grad_enabled(False)
         r = Rank(path, world, rank, opts)
         outbox.put(("ready", rank))

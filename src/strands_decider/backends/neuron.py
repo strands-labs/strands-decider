@@ -10,7 +10,8 @@ what it would be alone (the `Backend` contract); the state is encoded once per p
 from __future__ import annotations
 
 import os
-import socket
+import shutil
+import tempfile
 import threading
 import time
 from collections.abc import Sequence
@@ -56,12 +57,6 @@ def _bucket(n: int, ladder: Sequence[int]) -> int:
         if n <= b:
             return b
     raise ValueError(f"{n} tokens exceed the largest bucket, {ladder[-1]}")
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def pack(
@@ -265,13 +260,16 @@ class NeuronBackend:
         ctx = mp.get_context("spawn")
         self._out = ctx.Queue()
         self._inboxes = [ctx.Queue() for _ in range(tp)]
-        port = int((opts or {}).get("port", 0)) or _free_port()
+        # The ranks meet through a file in a directory only this user can open (mkdtemp: 0700),
+        # removed by close(); no rendezvous socket.
+        self._store_dir = tempfile.mkdtemp(prefix="strands-neuron-")
+        store = os.path.join(self._store_dir, "store")
         from .neuron_model import worker_main
 
         self._procs = [
             ctx.Process(
                 target=worker_main,
-                args=(r, tp, port, path, self.opts, self._inboxes[r], self._out),
+                args=(r, tp, store, path, self.opts, self._inboxes[r], self._out),
                 daemon=True,
             )
             for r in range(tp)
@@ -449,6 +447,8 @@ class NeuronBackend:
             p.join(timeout=30)
             if p.is_alive():
                 p.terminate()
+        if d := getattr(self, "_store_dir", None):
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def _warm_shape(spec: str) -> tuple[int, int, int]:
@@ -477,8 +477,7 @@ def load_backend(
         opts["mlp_kernel_min"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_THREADS"):
         opts["threads"] = int(v)
-    if v := os.environ.get("STRANDS_NEURON_PORT"):
-        opts["port"] = int(v)
+    # STRANDS_NEURON_PORT (the old process-group port) is ignored: the ranks meet through a file.
     if os.environ.get("STRANDS_NEURON_BUCKETS", "default") == "fine":
         opts["fine_buckets"] = True
     env: dict[str, str] = {}
