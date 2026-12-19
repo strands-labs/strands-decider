@@ -1,0 +1,129 @@
+"""load_backend's STRANDS_NEURON_* variables reach the Neuron workers' options. Host-only: the backend
+class is replaced by a stub, so no NeuronCore or worker process is involved."""
+
+from __future__ import annotations
+
+import pytest
+
+from strands_decider.backends import neuron
+
+
+class _Stub:
+    def __init__(self, path, *, tp, compile, max_length, opts):
+        self.path, self.tp, self.opts = path, tp, opts
+
+
+@pytest.mark.parametrize(("value", "threads"), [(None, None), ("1", 1), ("3", 3)])
+def test_threads_reach_the_workers(monkeypatch, value, threads) -> None:
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
+    if value is None:
+        monkeypatch.delenv("STRANDS_NEURON_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("STRANDS_NEURON_THREADS", value)
+    backend = neuron.load_backend("unused", compile=False)
+    assert backend.tp == 2
+    assert backend.opts.get("threads") == threads
+
+
+def test_fine_buckets(monkeypatch) -> None:
+    """STRANDS_NEURON_BUCKETS=fine reaches the backend; the fine list pads a 5,000-token joint
+    prompt to 5,120 (as the default does) and a 6,300-token one to 6,400 (default: 7,168)."""
+    from strands_decider.backends import neuron
+
+    seen = {}
+
+    class _Stub:
+        def __init__(self, path, *, tp, compile, max_length, opts):
+            seen.update(opts)
+
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
+    monkeypatch.setenv("STRANDS_NEURON_BUCKETS", "fine")
+    neuron.load_backend("unused", compile=False)
+    assert seen.get("fine_buckets") is True
+    fine = neuron.TOKEN_BUCKETS_FINE
+    assert list(fine) == sorted(set(fine)) and fine[-1] == neuron.TOKEN_BUCKETS[-1]
+    for n, want_fine, want_default in ((5000, 5120, 5120), (6300, 6400, 7168)):
+        qs = [[1] * (n - 10)]
+        assert (
+            int(neuron.pack_joint([1] * 10, qs, pad_id=0, token_buckets=fine)["question_bucket"])
+            == want_fine
+        )
+        assert int(neuron.pack_joint([1] * 10, qs, pad_id=0)["question_bucket"]) == want_default
+
+
+@pytest.mark.parametrize(
+    ("kernel", "kernel_min", "want"),
+    [
+        (None, None, {}),
+        ("1", None, {"mlp_kernel": True}),
+        ("1", "0", {"mlp_kernel": True, "mlp_kernel_min": 0}),
+    ],
+)
+def test_mlp_kernel_reaches_the_workers(monkeypatch, kernel, kernel_min, want) -> None:
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
+    for name, value in (
+        ("STRANDS_NEURON_MLP_KERNEL", kernel),
+        ("STRANDS_NEURON_MLP_KERNEL_MIN", kernel_min),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    backend = neuron.load_backend("unused", compile=False)
+    got = {k: backend.opts[k] for k in ("mlp_kernel", "mlp_kernel_min") if k in backend.opts}
+    assert got == want
+
+
+def test_kernel_layout_weights_below_the_threshold_match_the_default_mlp() -> None:
+    """With the MLP kernel on, gate and up are stored [2, in, out]; on a bucket below the kernel's
+    threshold they run as two matmuls, which must equal the default [in, 2 * out] layout."""
+    import torch
+
+    from strands_decider.backends.neuron_model import _mlp_half
+
+    g = torch.Generator().manual_seed(0)
+    t, d, i = 7, 16, 24
+    h, attn = torch.randn(t, d, generator=g), torch.randn(t, d, generator=g)
+    w_o, w_down = torch.randn(d, d, generator=g), torch.randn(i, d, generator=g)
+    gate, up = torch.randn(d, i, generator=g), torch.randn(d, i, generator=g)
+    norms = [torch.rand(d, generator=g) for _ in range(3)]
+    scalar = torch.tensor(0.5)
+
+    def run(w_gu):
+        return _mlp_half(h, attn, w_o, w_gu, w_down, *norms, scalar, 1e-6, lambda x: x)
+
+    default = run(torch.cat([gate, up], 1))
+    stacked = run(torch.stack([gate, up]))
+    torch.testing.assert_close(stacked, default, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(("value", "port"), [(None, None), ("21100", 21100)])
+def test_a_fixed_process_group_port_reaches_the_backend(monkeypatch, value, port) -> None:
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
+    if value is None:
+        monkeypatch.delenv("STRANDS_NEURON_PORT", raising=False)
+    else:
+        monkeypatch.setenv("STRANDS_NEURON_PORT", value)
+    backend = neuron.load_backend("unused", compile=False)
+    assert backend.opts.get("port") == port
+
+
+@pytest.mark.parametrize(("value", "routed_min"), [(None, None), ("2048", 2048), ("0", 0)])
+def test_moe_routed_reaches_the_workers(monkeypatch, value, routed_min) -> None:
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
+    if value is None:
+        monkeypatch.delenv("STRANDS_NEURON_MOE_ROUTED", raising=False)
+    else:
+        monkeypatch.setenv("STRANDS_NEURON_MOE_ROUTED", value)
+    backend = neuron.load_backend("unused", compile=False)
+    assert backend.opts.get("moe_routed_min") == routed_min
