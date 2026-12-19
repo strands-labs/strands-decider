@@ -789,11 +789,17 @@ def load_engine(
     device: str = "cuda",
     use_prefix_cache: bool = True,
     attn_implementation: str | None = None,
+    cache_dir: str | None = None,
 ) -> SystemOneEngine:
-    """An engine on a torch device ("cuda", "mps", "cpu"), or on MLX with `device="mlx"`."""
+    """An engine on a torch device ("cuda", "mps", "cpu"), or on MLX with `device="mlx"`. Hub
+    checkpoints and base models are downloaded into `cache_dir` (model_cache)."""
     if device == "mlx":
-        return load_mlx(checkpoint, EngineConfig(device="mlx", use_prefix_cache=use_prefix_cache))
-    model = StrandsDeciderModel.load(checkpoint, attn_implementation=attn_implementation)
+        return load_mlx(
+            checkpoint, EngineConfig(device="mlx", use_prefix_cache=use_prefix_cache), cache_dir
+        )
+    model = StrandsDeciderModel.load(
+        checkpoint, attn_implementation=attn_implementation, cache_dir=cache_dir
+    )
     refuse_token_readout(model.config)
     return SystemOneEngine(model, EngineConfig(device=device, use_prefix_cache=use_prefix_cache))
 
@@ -820,7 +826,9 @@ def mlx_available() -> bool:
         return False
 
 
-def load_mlx(checkpoint: str, config: EngineConfig | None = None) -> SystemOneEngine:
+def load_mlx(
+    checkpoint: str, config: EngineConfig | None = None, cache_dir: str | None = None
+) -> SystemOneEngine:
     """An engine with the torso on MLX (see mlx_engine.py), configured as a torch engine is."""
     if not mlx_available():
         raise RuntimeError(
@@ -828,4 +836,4 @@ def load_mlx(checkpoint: str, config: EngineConfig | None = None) -> SystemOneEn
         )
     from .mlx_engine import load_mlx_engine
 
-    return load_mlx_engine(checkpoint, config)
+    return load_mlx_engine(checkpoint, config, cache_dir=cache_dir)

@@ -1,4 +1,4 @@
-"""The strands-decider CLI: ask and serve.
+"""The strands-decider CLI: ask, serve, and the cached models.
 
 Training, evaluation, calibration and corpus-building live outside this package.
 Run them as `python -m training.train`, `python -m training.evaluate`,
@@ -18,6 +18,7 @@ import torch
 import typer
 from rich.console import Console
 
+from .model_cache import DEFAULT_CACHE_DIR
 from .schema import ChoiceQuestion, NoulQuestion, Question, ScoreQuestion, SystemOneResponse
 
 app = typer.Typer(
@@ -28,6 +29,19 @@ app = typer.Typer(
 )
 
 console = Console()
+
+
+@app.callback()
+def main_callback(
+    ctx: typer.Context,
+    cache_dir: str = typer.Option(
+        DEFAULT_CACHE_DIR,
+        "--cache-dir",
+        help="Where Hub models are downloaded to, and what `cached-model` lists and deletes. "
+        "Kept apart from the default Hugging Face cache. Give it before the command.",
+    ),
+) -> None:
+    ctx.obj = cache_dir
 
 
 def _auto_device() -> str:
@@ -56,6 +70,7 @@ def resolve_device(device: str | None) -> str:
 
 @app.command("serve")
 def serve_cmd(
+    ctx: typer.Context,
     checkpoint: str = typer.Argument(...),
     host: str = typer.Option("127.0.0.1"),
     port: int = typer.Option(8000),
@@ -191,6 +206,7 @@ def serve_cmd(
             queue_timeout=queue_timeout,
             revision=revision,
             max_length=max_length,
+            cache_dir=ctx.obj,
         )
     except ValueError as e:
         raise typer.BadParameter(str(e)) from e
@@ -201,6 +217,7 @@ def serve_cmd(
 
 @app.command("serve-vllm")
 def serve_vllm_cmd(
+    ctx: typer.Context,
     model: str = typer.Argument(..., help="checkpoint directory or Hub repo id"),
     revision: str | None = typer.Option(None, "--revision"),
     host: str = typer.Option("127.0.0.1", "--host"),
@@ -260,12 +277,14 @@ def serve_vllm_cmd(
             max_num_seqs=max_num_seqs,
             gpu_memory_utilization=gpu_memory_utilization,
             limit_concurrency=limit_concurrency,
+            cache_dir=ctx.obj,
         )
     )
 
 
 @app.command("ask")
 def ask_cmd(
+    ctx: typer.Context,
     checkpoint: str = typer.Argument(...),
     state: str = typer.Option(..., "--state", "-s", help="The content to evaluate."),
     image: list[str] | None = typer.Option(
@@ -334,7 +353,7 @@ def ask_cmd(
     images = [base64.b64encode(Path(p).read_bytes()).decode("ascii") for p in image or []]
     from .decision import is_model_checkpoint, load_decision_engine
 
-    if is_model_checkpoint(checkpoint, revision=revision):
+    if is_model_checkpoint(checkpoint, revision=revision, cache_dir=ctx.obj):
         # Images go in the request; the checkpoint's decision_config.json says if it takes them.
         from .core import Request
 
@@ -350,6 +369,7 @@ def ask_cmd(
                 dtype=dtype,
                 quantization=quantization,
                 revision=revision,
+                cache_dir=ctx.obj,
             )
             response = engine.evaluate(Request.model_validate(request))
         except ValueError as e:  # a device, dtype or quantization, an image or a prompt it refuses
@@ -368,11 +388,13 @@ def ask_cmd(
     elif images:
         from .vision import load_vision_engine
 
-        response = load_vision_engine(checkpoint, EngineConfig(device=selected_device)).ask_images(
-            state, questions, images
-        )
+        response = load_vision_engine(
+            checkpoint, EngineConfig(device=selected_device), cache_dir=ctx.obj
+        ).ask_images(state, questions, images)
     else:
-        response = load_engine(checkpoint, device=selected_device).ask(state, questions)
+        response = load_engine(checkpoint, device=selected_device, cache_dir=ctx.obj).ask(
+            state, questions
+        )
 
     if as_json:
         console.print_json(response.model_dump_json())
@@ -403,12 +425,83 @@ def _print_answers(response: SystemOneResponse) -> None:
 
 
 @app.command("info", hidden=True)
-def info_cmd(checkpoint: str = typer.Argument(...)) -> None:
+def info_cmd(ctx: typer.Context, checkpoint: str = typer.Argument(...)) -> None:
     """Print a checkpoint's configuration."""
     from .modeling import StrandsDeciderConfig, checkpoint_dir, config_path
 
-    cfg = StrandsDeciderConfig.from_json(config_path(checkpoint_dir(checkpoint)))
+    cfg = StrandsDeciderConfig.from_json(config_path(checkpoint_dir(checkpoint, cache_dir=ctx.obj)))
     console.print_json(cfg.to_json())
+
+
+# ---------------------------------------------------------------- cached models
+
+cached_model_app = typer.Typer(
+    help="The Hub models strands-decider downloaded (into --cache-dir).", no_args_is_help=True
+)
+app.add_typer(cached_model_app, name="cached-model")
+
+
+@cached_model_app.command("list")
+def cached_model_list_cmd(ctx: typer.Context) -> None:
+    """List the cached models: repo id, size on disk, refs and when last accessed."""
+    from .model_cache import list_models
+
+    repos = list_models(ctx.obj)
+    if not repos:
+        typer.echo(f"no cached models in {ctx.obj}")
+        return
+    # A revision downloaded by commit hash (a pinned base model) has no ref: its short hash shows.
+    rows = [("REPO ID", "SIZE", "REFS", "LAST ACCESSED")] + [
+        (
+            repo.repo_id,
+            repo.size_on_disk_str,
+            ", ".join(sorted(repo.refs))
+            or ", ".join(sorted(r.commit_hash[:8] for r in repo.revisions)),
+            repo.last_accessed_str,
+        )
+        for repo in repos
+    ]
+    widths = [max(len(row[i]) for row in rows) for i in range(3)]
+    for row in rows:
+        typer.echo(
+            "  ".join(cell.ljust(w) for cell, w in zip(row[:3], widths, strict=True))
+            + "  "
+            + row[3]
+        )
+
+
+@cached_model_app.command("delete")
+def cached_model_delete_cmd(
+    ctx: typer.Context,
+    repo_id: str | None = typer.Argument(
+        None, help="The Hub repo id, as `cached-model list` shows it."
+    ),
+    all_: bool = typer.Option(False, "--all", help="Delete every cached model."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Delete without asking."),
+) -> None:
+    """Delete every cached revision of a model, or of every model with --all, after asking."""
+    from .model_cache import delete_models, list_models
+
+    if (repo_id is not None) == all_:
+        raise typer.BadParameter("give either a REPO_ID or --all", param_hint="REPO_ID")
+    if all_:
+        count = len(list_models(ctx.obj))
+        if not count:
+            typer.echo(f"no cached models in {ctx.obj}")
+            return
+        what = f"all {count} cached model{'s' if count != 1 else ''}"
+    else:
+        what = str(repo_id)
+    try:
+        plan = delete_models(repo_id, ctx.obj)
+    except KeyError as e:
+        raise typer.BadParameter(str(e.args[0]), param_hint="REPO_ID") from e
+    if not yes and not typer.confirm(
+        f"delete {what} from {ctx.obj}, freeing {plan.expected_freed_size_str}?"
+    ):
+        raise typer.Abort()
+    plan.execute()
+    typer.echo(f"deleted {what} ({plan.expected_freed_size_str} freed)")
 
 
 # Set by a command whose work is finished once it returns; read by main().

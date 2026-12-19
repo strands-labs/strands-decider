@@ -27,7 +27,7 @@ class Settings:
 
 def settings(args: argparse.Namespace) -> Settings:
     try:
-        path = Path(checkpoint_dir(args.model, args.revision))
+        path = Path(checkpoint_dir(args.model, args.revision, args.cache_dir))
         config = core.DecisionConfig.load(path)
         tokenizer = core.load_tokenizer(path)
         architecture = json.loads((path / "config.json").read_text("utf-8"))["architectures"][0]
