@@ -155,10 +155,10 @@ median of its input tokens and of the server's seconds. The median field is on a
 | 31B | 1.48 | 11,140 | 9.25 | 1.40 | 5,177 | 3.04 |
 
 **Recorded results:** [ocr-page-field-boxes-eval-2026-12-18](https://github.com/sangminwoo/strands-decider/releases/tag/ocr-page-field-boxes-eval-2026-12-18),
-made with this harness on one NVIDIA A100 80 GB per server, with the commands above. It holds
-each model's `summary.json` and `records.jsonl`, with and without the page image, and the
-data step's `summary.json`. Each summary also has the `dev` scores, the value boxed at an IoU
-of 0.75 and the share the first request boxes alone.
+made with this harness at commit `6879c28` on one NVIDIA A100 80 GB per server, with the commands
+above. It holds each model's `summary.json` and `records.jsonl`, with and without the page
+image, and the data step's `summary.json`. Each summary also has the `dev` scores, the value
+boxed at an IoU of 0.75 and the share the first request boxes alone.
 
 To score a `records.jsonl` again:
 
