@@ -89,8 +89,23 @@ about 1,930 input tokens to the first request.
 
 ### Which model
 
-Use the 26B-A4B, which the example is pinned to, or the 31B. The smaller the model, the fewer of
-its boxes land on the object.
+Use the 26B-A4B, which the example is pinned to, or the 31B. The numbers below are directional.
+They come from [evaluation/image_object_boxes](../../evaluation/image_object_boxes/README.md),
+on phrases that were not used to design the example. The first two columns are the share of 400
+phrases from the RefCOCO validation split whose box has an IoU of at least 0.5 with the
+annotated box, with a box returned for every phrase (`present=0`). The last two columns use the
+`noul` score at the default `PRESENT`. They show how many of those 400 phrases keep their box,
+and how many of 200 gRefCOCO phrases that describe nothing in their image get none.
+
+| Model | One request | With the pick | Box kept | No box when absent |
+| --- | --- | --- | --- | --- |
+| E2B | 20.2 | 14.0 | 89.0 | 79.5 |
+| E4B | 44.0 | 49.5 | 90.0 | 84.5 |
+| 12B | 69.8 | 76.0 | 93.8 | 79.0 |
+| 26B-A4B | 79.8 | 84.0 | 94.8 | 88.0 |
+| 31B | 80.2 | 83.0 | 94.5 | 86.5 |
+
+The pick raises every size but the E2B.
 
 ### Known limits
 
