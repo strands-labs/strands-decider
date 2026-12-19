@@ -135,9 +135,10 @@ the request the pick adds.
 | 31B | 2,211 | 1.10 | 564 | 0.34 |
 
 **Recorded results:** [image-object-boxes-eval-2026-12-18](https://github.com/sangminwoo/strands-decider/releases/tag/image-object-boxes-eval-2026-12-18),
-made with this harness on one NVIDIA A100 80 GB per server, with the commands above. It holds
-each model's `summary.json` and `records.jsonl`, and the data step's `summary.json`. Each
-summary also has the `dev` scores and the first two columns with the cutoff applied.
+made with this harness at commit `9bfea47` on one NVIDIA A100 80 GB per server, with the commands
+above. It holds each model's `summary.json` and `records.jsonl`, and the data step's
+`summary.json`. Each summary also has the `dev` scores and the first two columns with the
+cutoff applied.
 
 To score a `records.jsonl` again:
 
