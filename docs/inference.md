@@ -167,6 +167,42 @@ later servers reuse them from the compile cache (keep `NKI_ENABLE_TRACE_CACHE` a
 30-question request near 200 ms; 16 x 4 serves the most requests per instance, at about 320 ms.
 `STRANDS_NEURON_BUCKETS=fine` adds about 11 compiled graphs for this traffic.
 
+With the routed-experts kernel's static first chunk, three layers per graph,
+the host BLAS cap and LNC=1, on Neuron SDK 2.34.0 (DLAMI torch-neuronx venv,
+Python 3.12), one closed-loop client per copy. Each row was measured at the
+commit given (on `jimburtoft/strands-decider`, branch `trn2-opt-26b-a4b`; the
+same code as this branch) with `STRANDS_NEURON_BUCKETS=fine
+STRANDS_NEURON_THREADS=1 CKPT=<checkpoint> REQUESTS=<JevBench requests>
+OUT=<dir> tools/neuron/tput_run.sh` and the variables shown:
+
+| Copies x NeuronCores | Commit | Variables | One question: requests per second, p50 / p95 | 30 questions: requests per second, p50 / p95 |
+| --- | --- | --- | --- | --- |
+| 16 x 4 | `ca05e26` | `CORES=4 COPIES=16 STRANDS_NEURON_MOE_ROUTED=2048` | 173, 47 / 246 ms | 37.7, 319 / 941 ms |
+| 16 x 4 | `8f9c68d` | `CORES=4 COPIES=16 STRANDS_NEURON_MOE_ROUTED=768` | 177, 49 / 241 ms | 40.6, 301 / 944 ms |
+| 8 x 8 | `8f9c68d` | `CORES=8 COPIES=8 STRANDS_NEURON_MOE_ROUTED=768` | 136, 32 / 162 ms | 28.3, 206 / 757 ms |
+| 16 x 8, LNC=1 | `ca05e26` | `NEURON_LOGICAL_NC_CONFIG=1 CORES=8 COPIES=16 STRANDS_NEURON_MOE_ROUTED=2048` | 173, 46 / 222 ms | 37.9, 283 / 793 ms |
+| 16 x 8, LNC=1 | `8f9c68d` | `NEURON_LOGICAL_NC_CONFIG=1 CORES=8 COPIES=16 STRANDS_NEURON_MOE_ROUTED=512` | 198, 47 / 217 ms | 46.2, 285 / 787 ms |
+
+Without the BLAS cap (`STRANDS_NEURON_HOST_BLAS_THREADS=0`), 16 x 4 at `ca05e26`
+serves 146 one-question requests per second: numpy's BLAS pool spins a thread
+per vCPU in every copy.
+
+**LNC=1.** A trn2 NeuronCore is two physical cores run as one logical core
+(LNC=2, the default). With `NEURON_LOGICAL_NC_CONFIG=1` in the server's
+environment, each physical core is its own logical NeuronCore: a trn2 device
+has 8 instead of 4 and a `trn2.48xlarge` 128 instead of 64, and
+`STRANDS_NEURON_TP` and `STRANDS_NEURON_CORES` count those cores (copy `i` of
+8-core copies takes cores `8i` to `8i+7`, one device each). The routed-experts
+kernel and the NKI Library kernels then run on one physical core each, and each
+core has half a device's HBM bank (about 12 GB), so the 26B-A4B needs at least
+8 cores per copy at LNC=1. Run every process on a device at the same LNC. For the 26B-A4B, `STRANDS_NEURON_MOE_ROUTED=512` is fastest at LNC=1
+(`768` at LNC=2). Several copies:
+
+```bash
+export NEURON_LOGICAL_NC_CONFIG=1 STRANDS_NEURON_MOE_ROUTED=512 STRANDS_NEURON_BUCKETS=fine STRANDS_NEURON_THREADS=1
+CKPT=StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611 CORES=8 COPIES=16 OUT=out tools/neuron/serve_copies.sh
+```
+
 **Environment variables.**
 
 | Variable | Default | Effect |
