@@ -26,8 +26,6 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "numpy>=1.24",
     "safetensors>=0.4",
-    # Caps the host's BLAS threads under --device neuron (backends/neuron.py, _limit_host_blas).
-    "threadpoolctl>=3.1",
     # Imported directly by hidden_engine.py and the torch-free core (strands_decider.core),
     # not only through transformers.
     "tokenizers>=0.22",
@@ -59,6 +57,9 @@ cuda = ["flash-linear-attention>=0.5; sys_platform == 'linux'"]
 # every device installs the same way.
 mps = []
 cpu = []
+# `--device neuron`: threadpoolctl caps the host's BLAS threads (backends/neuron.py,
+# _limit_host_blas). torch and torch-neuronx come from the Neuron SDK's environment, not from here.
+neuron = ["threadpoolctl>=3.1"]
 # `--quantization 4bit` or `8bit` on `--device cuda`: a model checkpoint's linear layers in 4 or
 # 8 bits (src/strands_decider/backends/transformers.py). 0.50 is the version tested.
 quantization = ["bitsandbytes>=0.50"]
@@ -162,6 +163,8 @@ module = [
     "mlx_lm.*",
     "PIL.*",
     "tokenizers",
+    # Only in the neuron extra; backends/neuron.py imports it optionally.
+    "threadpoolctl",
 ]
 ignore_missing_imports = true
 

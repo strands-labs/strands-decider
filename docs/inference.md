@@ -98,7 +98,7 @@ container's packages, with the Neuron stack pinned:
 ```bash
 python3 -m venv --system-site-packages .venv && source .venv/bin/activate
 pip list | awk '$1 ~ /^(torch|torch-neuronx|neuronx-cc|nki|numpy)$/ {print $1"=="$2}' > neuron.txt
-pip install -c neuron.txt strands-decider
+pip install -c neuron.txt "strands-decider[neuron]"
 strands-decider serve "$CHECKPOINT" --device neuron --port 8000   # a checked checkpoint
 ```
 
@@ -184,6 +184,7 @@ later servers reuse them from the compile cache (keep `NKI_ENABLE_TRACE_CACHE` a
 | `STRANDS_NEURON_BUCKETS` | `default` | `fine`: joint-packing buckets in 256-token steps from 2,048 to 8,192 tokens and 1,024-token steps up to 16,384 (default: 256-token steps from 2,048 to 4,096, then coarser; both 128-token steps below 2,048), for less padding on many-question prompts at the cost of more compiled graphs. |
 | `STRANDS_NEURON_MLP_KERNEL` | `0` | `1` runs each layer's MLP in the NKI Library's `mlp` kernel on buckets of at least `STRANDS_NEURON_MLP_KERNEL_MIN` tokens. It is faster on long prompts and slower on short ones. A mixture of experts ignores it. |
 | `STRANDS_NEURON_MLP_KERNEL_MIN` | `2048` | Smallest bucket, in tokens, that uses the MLP kernel when it is on. Shorter buckets keep the PyTorch MLP. |
+| `STRANDS_NEURON_HOST_BLAS_THREADS` | `1` | BLAS threads of the server process (the readout runs on the host). `0` leaves numpy's default (one per vCPU), which slows several copies on one instance. Needs `threadpoolctl` (the `neuron` extra); without it the pool is left as is. |
 | `STRANDS_NEURON_MOE_ROUTED` | `0` (off) | For a mixture of experts: packed prompts of at least this many tokens run each local expert on its routed tokens only, with an NKI kernel, instead of every expert on every token. With the routed kernel's static first chunk, `768` is fastest on one trn2 device at LNC=2: the dense path wins only on shorter prompts. |
 
 ## Flags worth knowing
