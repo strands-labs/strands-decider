@@ -1,8 +1,8 @@
 """Images for the decider without torch: decoding, sizing, and where they go in the prompt.
 
 vision.py (the torch engine) and hidden_engine.py (any backend that returns hidden states)
-read images through these functions, so both prepare the same pixels and the same prompt.
-Pillow is imported on first use.
+read images through these functions, so both prepare the same pixels and the same prompt. The
+backends in backends/ decode images with decode_image. Pillow is imported on first use.
 """
 
 from __future__ import annotations

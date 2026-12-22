@@ -40,8 +40,9 @@ _MODEL_DIR = os.environ.get("DECIDER_MODEL_DIR", "/opt/model")  # the Dockerfile
 _LIBRARY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libdecider.so")
 _ROUTES = {"/health": "GET", "/v1/systemone": "POST"}
 # The most tokens a request may forward, the state once plus every question, unless
-# DECIDER_MAX_REQUEST_TOKENS sets it (0: no limit). The slowest request measured at this limit,
-# 4 images and an 8,000-token state, took 549 s of Lambda's 900 s on Graviton2.
+# DECIDER_MAX_REQUEST_TOKENS sets it (0: no limit). The slowest request measured under it, 4 images
+# and an 8,000-token state followed by 137 questions (16,366 tokens), took 546 to 557 s of
+# Lambda's 900 s on Graviton2 (README.md, Limits).
 _DEFAULT_MAX_REQUEST_TOKENS = 16384
 _READ_CHUNK = 16 << 20
 _WARM_UP = {"state": "Warm up.", "questions": {"q": {"type": "noul", "instructions": "?"}}}
@@ -144,7 +145,7 @@ def _drop_from_page_cache(path: str, offset: int = 0, length: int = 0) -> None:
 
 
 def _load() -> _Model:
-    raw = os.environ.get("DECIDER_MAX_REQUEST_TOKENS", "").strip()
+    raw = os.environ.get("DECIDER_MAX_REQUEST_TOKENS", "")
     limit = int(raw) if raw else _DEFAULT_MAX_REQUEST_TOKENS
     return _Model(_MODEL_DIR, limit or None)
 

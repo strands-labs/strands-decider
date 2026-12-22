@@ -7,9 +7,10 @@ SRC is the patched llama.cpp source (its convert_hf_to_gguf.py and gguf-py), LIB
 Pillow, and no GPU or download, and takes about a minute. The Lambda image build runs it on the
 image's own library; tests/test_llama_cpp_shim.py runs it too.
 
-The checkpoint (tiny_checkpoint.py) is converted as the image build converts it, and the
-conversion checked (conversion_check.py). Then LlamaCppBackend runs it, against transformers in
-float32 on the same prompts:
+The checkpoint (tiny_checkpoint.py) is converted with the image build's converter and its
+vision-only mmproj step, in f32 where the build writes Q8_0, and the conversion checked
+(conversion_check.py). Then LlamaCppBackend runs it, against transformers in float32 on the same
+prompts:
 
   mask      the shim matches the prefix_bidir reference, and for each question is several times
             further from the reference under each other mask (tiny_checkpoint.MASKS);

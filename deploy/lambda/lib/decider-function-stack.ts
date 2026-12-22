@@ -92,7 +92,7 @@ export class DeciderFunctionStack extends Stack {
     const model = String(ctx("model") ?? "");
     if (!model) throw new Error(MODEL_NEEDED);
     const s3 = parseS3Checkpoint(model);
-    const digest = String(ctx("model_digest") ?? "");
+    const digest = String(ctx("model_digest"));
     if (digest && !/^[0-9a-f]{64}$/.test(digest)) throw new Error(`model_digest must be a sha256, not ${digest}`);
     // Keeps every request inside the function's 15-minute timeout on Graviton2, the slowest host
     // Lambda gives: a larger one gets a 422 naming its size before any work, not a timeout after 15
@@ -145,8 +145,8 @@ export class DeciderFunctionStack extends Stack {
     );
     if (projects.length !== 1) throw new Error(`expected deploy-time-build's arm64 project, found ${projects.length}`);
     const project = projects[0].node.defaultChild as codebuild.CfnProject;
-    const projectName = `${this.stackName}-image-build`.slice(0, 150);
-    project.addPropertyOverride("Environment.ComputeType", "BUILD_GENERAL1_XLARGE");
+    const projectName = `${this.stackName}-image-build`;
+    project.addPropertyOverride("Environment.ComputeType", codebuild.ComputeType.X_LARGE);
     project.addPropertyOverride("Name", projectName);
     const buildLogs = new logs.LogGroup(this, "BuildLogs", {
       logGroupName: `/aws/codebuild/${projectName}`,

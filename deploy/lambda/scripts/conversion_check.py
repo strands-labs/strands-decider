@@ -1,8 +1,8 @@
-"""The tiny checkpoint converted as the image build converts it, and the conversion checked: the
-converter's pplx-decider loader claims a Qwen3.5 pplx-decider directory and none of the others
-(ggml-org/llama.cpp#32156); the vision-only mmproj is the converter's vision tower byte for byte,
-without the audio tower or its keys, and preprocesses as the image processor does; lazy_ranges
-finds the per-layer embedding table.
+"""The tiny checkpoint converted with the image build's converter and vision-only mmproj step, in
+f32, and the conversion checked: the converter's pplx-decider loader claims a Qwen3.5 pplx-decider
+directory and none of the others (ggml-org/llama.cpp#32156); the vision-only mmproj is the
+converter's vision tower byte for byte, without the audio tower or its keys, and preprocesses as
+the image processor does; lazy_ranges finds the per-layer embedding table.
 """
 
 from __future__ import annotations

@@ -3,9 +3,10 @@
 This guide deploys a strands-decider model as an AWS Lambda function in your AWS account, on arm64
 CPUs, with no GPU and no instance to reserve. Lambda starts execution environments as requests
 arrive, runs as many side by side as the traffic needs, and bills per request. One AWS CDK stack
-builds the image and creates the function. The function serves `strands-decider serve`'s
-`POST /v1/systemone` and `GET /health` ([designs/inference.md, Serve](../../designs/inference.md#serve))
-behind an IAM-authenticated Function URL, and takes the same request as a direct invocation.
+builds the image and creates the function. The function answers `POST /v1/systemone` as
+`strands-decider serve` does ([designs/inference.md, Serve](../../designs/inference.md#serve)), and
+`GET /health`, behind an IAM-authenticated Function URL, and takes the same request as a direct
+invocation.
 
 The function serves model checkpoints with a `decision_config.json`, which hold a Gemma 4 model in
 its base's multimodal layout and a token readout
@@ -22,8 +23,9 @@ checks and reads each request. The decoder and the base model's vision tower run
 [llama.cpp](https://github.com/ggml-org/llama.cpp), quantized to Q8_0, through
 `strands_decider.backends.llama_cpp`. llama.cpp decodes the state, its text tokens and image rows
 together, once, as one non-causal batch, and then each question on top of it under the
-`prefix_bidir` mask, with no sliding window. A request with one question about a 250-token state
-takes 1.5 to 2.3 s, and one about a 4,100-token state 48 to 65 s ([Measurements](#measurements)).
+`prefix_bidir` mask, with no sliding window. On a pre-release E2B checkpoint, a one-question
+request of 250 tokens took 1.5 to 2.3 s, and one of 4,100 tokens 48 to 65 s
+([Measurements](#measurements)).
 That suits decisions that can wait seconds, at volumes where a GPU would sit idle, such as
 triaging tickets or documents as they arrive, moderation and routing queues, batch scoring, or a
 check before an agent's consequential action. For a guard on every tool call of an agent loop,
@@ -156,27 +158,35 @@ applies the patch in `patches/`, which lets the shim make Gemma 4's full-attenti
 non-causal. It checks the patch first and stops if it does not apply. It then builds llama.cpp and
 `function/shim.c` into one library for Graviton2 and later, and fails if the library is not arm64
 or holds an instruction Graviton2 lacks (i8mm, bf16, SVE). `scripts/shim_check.py` then converts a
-tiny random Gemma 4 checkpoint as the build converts a real one and runs it in that library against
-transformers (tests/test_llama_cpp_shim.py runs the same check). The build fails unless the
-conversion, the `prefix_bidir` mask, state reuse, the image rows and the answers are the
-reference's.
+tiny random Gemma 4 checkpoint with the build's converter and vision-only mmproj step, in f32, and
+runs it in that library against transformers (tests/test_llama_cpp_shim.py runs the same check).
+The build fails unless the conversion, the `prefix_bidir` mask, state reuse, the image rows and the
+answers are the reference's.
 
 The build then reads the checkpoint. A Hub checkpoint is read at the commit `model_revision`
 resolves to, with each LFS file checked against the sha256 the Hub records. An `s3://` checkpoint
 is read with the CodeBuild project's role, which the stack grants read access to that prefix only.
-The build records the checkpoint's manifest digest, the sha256 of the lines `<sha256>  <file>` for
-its files sorted by name (in the checkpoint's directory, `sha256sum * | sort -k 2 | sha256sum`),
-and with `model_digest` refuses any other. `scripts/build_artifact.py` checks the checkpoint as the
-function will, so a checkpoint without a `decision_config.json` fails the build before anything is
-converted. It then converts the checkpoint with llama.cpp's own `convert_hf_to_gguf.py`, in two
-parts:
+The build records the checkpoint's manifest digest, the sha256 of the lines `<sha256>  <file>`, one
+for each of its files, dotfiles such as the Hub's `.gitattributes` included, in code-point order of
+the names. With `model_digest` it refuses any other. The build log prints the digest
+(`checkpoint manifest digest <sha256>`), and on Linux this command computes it in the checkpoint's
+directory:
+
+```bash
+find -L . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum
+```
+
+`scripts/build_artifact.py` checks the checkpoint as the function will, so a checkpoint without a
+`decision_config.json` fails the build before anything is converted. It then converts the
+checkpoint with llama.cpp's own `convert_hf_to_gguf.py`, in two parts:
 
 - the decoder to BF16, then to Q8_0 with `llama-quantize`, the lowest-precision type that keeps
   the reference's answers (4.95 GB for E2B);
-- the vision tower and its projection with `--mmproj`, at Q8_0, without the audio tower, which
-  would not fit beside them (0.23 GB). The build fails if its pixel normalization or patch size is
-  not the image processor's. On Graviton the Q8_0 tower encodes an image about three times as
-  fast as the f16 one (8.7 s against 25 s on Graviton2), and answers as closely to the reference.
+- the vision tower and its projection with `--mmproj`, at Q8_0 (0.23 GB), without the audio
+  tower, which would not fit beside them. The build fails if its pixel normalization or patch size
+  is not the image processor's. On Graviton the Q8_0 tower encodes an image about three times as
+  fast as the f16 one (about 9 s against 25 s on Graviton2), and answers as closely to the
+  reference.
 
 The arm64 build's files are byte-identical to an x86 build's. `artifact.json` in the image records
 each file's size and sha256, the checkpoint and its manifest digest, and the llama.cpp commit.
@@ -184,7 +194,7 @@ each file's size and sha256, the checkpoint and its manifest digest, and the lla
 ## What it costs
 
 At us-east-1 prices, a request costs $0.000133 for each second it runs (10 GB of arm64 at
-$0.0000133334 per GB-second), so one question about a 250-token state costs $0.0003 on Graviton2.
+$0.0000133334 per GB-second), so a one-question request of 250 tokens costs $0.0003 on Graviton2.
 CloudWatch Logs adds $0.50 per GB ingested, and a request writes a few hundred bytes. While nobody
 calls the function, the stack is billed only for the image's storage in ECR, at $0.10 per
 GB-month; the model files in it are 5.2 GB.
@@ -192,8 +202,8 @@ GB-month; the model files in it are 5.2 GB.
 ## Measurements
 
 The table below gives the server-side median latency of warm requests, measured in us-east-1 on a
-Gemma 4 E2B model checkpoint with a `decision_config.json` (prompt `strands-chat`), with the Q8_0
-decoder and Q8_0 vision tower the build makes.
+pre-release Gemma 4 E2B model checkpoint with a `decision_config.json` (prompt `strands-chat`),
+with the Q8_0 decoder and Q8_0 vision tower the build makes.
 
 | Request | Graviton2 | Graviton3 | Cost on Graviton2 |
 | --- | --- | --- | --- |
@@ -236,18 +246,18 @@ with a mean absolute probability difference of 0.0104.
 
 - A prompt, the state with its image placeholders plus one question, may be at most the
   checkpoint's `max_length_validated` tokens, 32,768 for the default model; a longer one gets a
-  422.
-- Images are PNG, JPEG, WebP or GIF, each at most 4096 x 4096 pixels. They go first in the state,
-  each as up to 280 tokens. Their number is not limited, but the prompt's length bounds how many
-  fit.
+  422. The request limit below is lower by default, so it bounds a prompt first.
+- Images are PNG, JPEG, WebP or GIF, each of at most 16,777,216 pixels (4096 x 4096). They go
+  first in the state, each as up to 280 tokens. Their number is not limited, but the prompt's
+  length bounds how many fit.
 - A request may forward at most `max_request_tokens` tokens, the state once plus every question,
   16,384 by default; the function applies the same limit when `DECIDER_MAX_REQUEST_TOKENS` is
   unset, and `0` lifts it. The limit keeps the slowest request measured inside the 15-minute
   timeout on Graviton2, the slowest host Lambda gives. That request, 4 images and an 8,000-token
-  state followed by 137 questions up to the limit, took 549 to 557 s there; with the shortest
-  questions, 121 of them, it took 499 s on Graviton3, about 640 s on Graviton2. A question after
-  a long state takes about as long as 50 state tokens, and at 24,540 tokens the same request ran
-  past the timeout on Graviton2.
+  state followed by 137 questions (16,366 tokens), took 546 to 557 s there. The same state with
+  121 questions of another type (16,327 tokens) took 499 s on Graviton3. A 24,576-token version of
+  the 137-question request, in a build with the f16 vision tower, ran past the timeout on
+  Graviton2. No request with a state longer than about 8,000 tokens has been timed.
 - Every limit is checked before any image is decoded or any token is run. A request that breaks
   one, or carries an image that cannot be read, gets a 422 that says why; anything else is a 500.
 - A Function URL request is at most 6 MB, base64 images included.
@@ -267,3 +277,6 @@ Pass the same `-c stack_name=...` if you named the stack. This deletes everythin
 ECR repository with the image, the CodeBuild project and the roles. deploy-time-build's trigger
 function can write to its log group once more while it handles its own deletion, which leaves that
 group behind (`/aws/lambda/*-DeployTimeBuildCustomRes-*`, at most a few hundred KB).
+
+A stack that an earlier version of this app deployed for a v1 model checkpoint is deleted the same
+way, for example with `npx cdk destroy -c model=StrandsAgents/strands-decider-2B-qwen3.5-v1-2610`.

@@ -61,8 +61,8 @@ Set in `cdk.json`, or pass `-c key=value` to `cdk deploy`:
 ## Delete it
 
 ```bash
-npx cdk destroy                    # the default model
-npx cdk destroy -c model=<Hub id>  # any other deployed model
+npx cdk destroy                       # the default model
+npx cdk destroy -c model=<the model>  # any other deployed model
 ```
 
 Removes the function, its versions, the log groups, ECR repo, CodeBuild

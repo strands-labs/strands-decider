@@ -12,7 +12,7 @@
 #
 # --lambda builds for every Graviton Lambda runs (armv8.2-a+fp16+dotprod) and checks the library:
 # it must be arm64 and hold none of the instructions Graviton2 lacks (i8mm, bf16, SVE), which kill
-# the process there. Without it the build is native, for the machine it runs on (tests, the cluster).
+# the process there. Without it the build is native, for the machine it runs on (the tests).
 set -eu
 
 LAMBDA_DIR=$(cd "$(dirname "$0")/.." && pwd)

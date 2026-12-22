@@ -77,14 +77,19 @@ def test_a_hub_checkpoint_is_pinned_to_its_commit_and_checked_against_its_hashes
 def test_a_checkpoint_with_another_digest_is_refused_before_conversion(
     build_artifact, tmp_path, monkeypatch
 ):
-    """The digest is `sha256sum * | sort -k 2 | sha256sum` in the checkpoint's directory."""
+    """The digest covers every file, dotfiles included, in code-point order of the names."""
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
-    for name, data in {"b.json": b"{}", "a.safetensors": b"weights"}.items():
+    files = {
+        "b.json": b"{}",
+        "a.safetensors": b"weights",
+        "README.md": b"#",
+        ".gitattributes": b"*",
+    }
+    for name, data in files.items():
         (ckpt / name).write_bytes(data)
-    lines = "".join(
-        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in sorted(ckpt.iterdir())
-    )
+    order = [".gitattributes", "README.md", "a.safetensors", "b.json"]
+    lines = "".join(f"{hashlib.sha256(files[n]).hexdigest()}  {n}\n" for n in order)
     assert build_artifact.manifest_digest(ckpt) == hashlib.sha256(lines.encode()).hexdigest()
     llama = tmp_path / "llama"
     llama.mkdir()

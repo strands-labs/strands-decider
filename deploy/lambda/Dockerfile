@@ -3,7 +3,8 @@
 # the torch-free core (strands_decider.core) and its llama.cpp backend
 # (strands_decider.backends.llama_cpp). `cdk deploy` builds it; by hand, from the repository root:
 #   docker build --platform linux/arm64 -f deploy/lambda/Dockerfile \
-#     --build-arg MODEL=<Hub id, or s3:// URI with --secret for its credentials> .
+#     --build-arg MODEL=<Hub id> .
+# An s3:// checkpoint builds only in CodeBuild, whose credentials endpoint the build secret names.
 # Every stage is the Lambda base image, pinned by digest, so what is built links against the
 # libraries it runs on.
 ARG BASE=public.ecr.aws/lambda/python:3.12@sha256:21c21867e3c999a5b9471c16e089bb44a4da0e4e4104a26056799dacadeac278
