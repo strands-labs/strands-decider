@@ -1,18 +1,21 @@
-// DecisionFunctionStack, synthesized: its Function URL's auth, the build role's S3 grant,
-// the request limit, and the refusals (README.md, Model checkpoints with a decision_config.json).
+// DeciderFunctionStack, synthesized with cdk.json's settings: its Function URL's auth, the build
+// role's S3 grant, the request limit, the stack name, and the settings it refuses (README.md).
 // Run: npm test.
 import { strict as assert } from "node:assert";
+import { readFileSync } from "node:fs";
+import * as path from "node:path";
 import { test } from "node:test";
 import { App } from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
-import { DeciderFunctionStack } from "../lib/decider-function-stack";
-import { DecisionFunctionStack, decisionStackName, parseS3Checkpoint } from "../lib/decision-function-stack";
+import { DeciderFunctionStack, parseS3Checkpoint, stackNameFor } from "../lib/decider-function-stack";
 
 const ENV = { account: "123456789012", region: "us-east-1" };
+const CDK_JSON = JSON.parse(readFileSync(path.join(__dirname, "..", "cdk.json"), "utf8")).context;
 
+/** The stack, with `context` over cdk.json's. */
 function synth(context: Record<string, unknown>): Template {
-  const app = new App({ context });
-  return Template.fromStack(new DecisionFunctionStack(app, "decision-test", { env: ENV }));
+  const app = new App({ context: { ...CDK_JSON, ...context } });
+  return Template.fromStack(new DeciderFunctionStack(app, "decider-test", { env: ENV }));
 }
 
 const S3 = { model: "s3://my-bucket/models/e2b/" };
@@ -57,20 +60,27 @@ test("the build pushes only to the stack's own repository", () => {
   }
 });
 
-test("a Hub checkpoint's build gets no credentials and no S3 grant", () => {
-  const t = synth({ model: "StrandsAgents/example-e2b" });
+test("the default model is a Hub checkpoint, whose build gets no credentials and no S3 grant", () => {
+  const t = synth({});
   const build = Object.values(t.findResources("Custom::CDKContainerImageBuild"))[0] as any;
+  assert.match(build.Properties.buildCommand, /MODEL=StrandsAgents\/strands-decider-E2B-gemma4-v2-2611 /);
+  assert.match(build.Properties.buildCommand, /MODEL_REVISION=main /);
   assert.doesNotMatch(build.Properties.buildCommand, /--secret/);
   assert.doesNotMatch(JSON.stringify(t.findResources("AWS::IAM::Policy")), /StrandsAgents/);
 });
 
-test("the request limit is 16,384 by default, and set by max_request_tokens", () => {
-  synth(S3).hasResourceProperties("AWS::Lambda::Function", {
+test("the request limit is cdk.json's 16,384, set by max_request_tokens, and a whole number", () => {
+  synth({}).hasResourceProperties("AWS::Lambda::Function", {
     Environment: { Variables: { DECIDER_MAX_REQUEST_TOKENS: "16384" } },
   });
-  synth({ ...S3, max_request_tokens: 8192 }).hasResourceProperties("AWS::Lambda::Function", {
-    Environment: { Variables: { DECIDER_MAX_REQUEST_TOKENS: "8192" } },
-  });
+  for (const value of [8192, "8192", 0]) {
+    synth({ max_request_tokens: value }).hasResourceProperties("AWS::Lambda::Function", {
+      Environment: { Variables: { DECIDER_MAX_REQUEST_TOKENS: String(value) } },
+    });
+  }
+  for (const value of ["", " ", "-1", "1.5", "1e4", "many"]) {
+    assert.throws(() => synth({ max_request_tokens: value }), /max_request_tokens must be a whole number/, value);
+  }
 });
 
 test("the checkpoint digest goes to the build", () => {
@@ -81,45 +91,21 @@ test("the checkpoint digest goes to the build", () => {
   assert.throws(() => synth({ ...S3, model_digest: "abc" }), /model_digest must be a sha256/);
 });
 
-test("v1's settings are refused, whatever their value", () => {
-  for (const [key, value] of Object.entries({
-    snapstart: false,
-    vision: false,
-    image_long_side: 448,
-    decoder_precision: "q8_0",
-    vision_precision: "f16",
-  })) {
-    assert.throws(() => synth({ ...S3, [key]: value }), new RegExp(`${key} is only supported for v1 model checkpoints`));
-  }
-});
-
 test("an s3:// checkpoint needs a real bucket and prefix", () => {
   assert.deepEqual(parseS3Checkpoint("s3://my-bucket/a/b"), { bucket: "my-bucket", prefix: "a/b/" });
   assert.equal(parseS3Checkpoint("StrandsAgents/x"), undefined);
   for (const bad of ["s3://my-bucket", "s3://my-bucket/", "s3://my-bucket//", "s3://my-bucket/a*", "s3://my-bucket/a?b", "s3://My_Bucket/a", "s3://b/a"]) {
     assert.throws(() => parseS3Checkpoint(bad), Error, bad);
   }
-  assert.throws(() => synth({}), /set the model/);
+  assert.throws(() => synth({ model: "" }), /set the model/);
 });
 
-test("checkpoints of one name in different places get different stacks", () => {
-  const a = decisionStackName("s3://b1/teamA/e2b/");
-  const b = decisionStackName("s3://b1/teamB/e2b/");
+test("a stack is named after its model, and checkpoints of one name in different places get different stacks", () => {
+  assert.equal(stackNameFor("StrandsAgents/strands-decider-E2B-gemma4-v2-2611"), "strands-decider-e2b-gemma4-v2-2611-lambda");
+  const a = stackNameFor("s3://b1/teamA/e2b/");
+  const b = stackNameFor("s3://b1/teamB/e2b/");
   assert.notEqual(a, b);
   assert.match(a, /^e2b-[0-9a-f]{8}-lambda$/);
-  assert.equal(decisionStackName("s3://b1/teamA/e2b"), a);
-  assert.equal(decisionStackName("StrandsAgents/strands-decider-E2B-gemma4-v2"), "strands-decider-e2b-gemma4-v2-lambda");
-});
-
-test("v1's stack keeps its defaults, and refuses model_digest", () => {
-  const v1 = (context: Record<string, unknown>) =>
-    Template.fromStack(new DeciderFunctionStack(new App({ context }), "v1-test", { env: ENV }));
-  const model = "StrandsAgents/strands-decider-2B-qwen3.5-v1-2610";
-  assert.throws(() => v1({ model, model_digest: "a".repeat(64) }), /model_digest is not supported for v1 model checkpoints/);
-  const t = v1({ model });
-  t.hasResourceProperties("Custom::CDKContainerImageBuild", {
-    buildCommand: Match.stringLikeRegexp("VISION=false.*DECODER_PRECISION=q8_0.*VISION_PRECISION=f16"),
-  });
-  t.hasResourceProperties("AWS::Lambda::Function", { Environment: { Variables: { DECIDER_MAX_REQUEST_TOKENS: "24576" } } });
-  t.hasResourceProperties("AWS::Lambda::Url", { AuthType: "AWS_IAM" });
+  assert.equal(stackNameFor("s3://b1/teamA/e2b"), a);
+  assert.throws(() => stackNameFor(""), /set the model/);
 });

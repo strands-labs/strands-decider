@@ -1,8 +1,8 @@
-# AWS Lambda image for a model checkpoint with a decision_config.json (../README.md, Model
-# checkpoints): the decoder as a Q8_0 GGUF and the vision tower as an mmproj GGUF that llama.cpp runs, behind the torch-free core
-# (strands_decider.core) and its llama.cpp backend (strands_decider.backends.llama_cpp).
-# `cdk deploy` builds it for such a checkpoint; by hand, from the repository root:
-#   docker build --platform linux/arm64 -f deploy/lambda/decision/Dockerfile \
+# AWS Lambda image for strands-decider (README.md): a model checkpoint with a decision_config.json,
+# its decoder as a Q8_0 GGUF and its vision tower as an mmproj GGUF that llama.cpp runs, behind
+# the torch-free core (strands_decider.core) and its llama.cpp backend
+# (strands_decider.backends.llama_cpp). `cdk deploy` builds it; by hand, from the repository root:
+#   docker build --platform linux/arm64 -f deploy/lambda/Dockerfile \
 #     --build-arg MODEL=<Hub id, or s3:// URI with --secret for its credentials> .
 # Every stage is the Lambda base image, pinned by digest, so what is built links against the
 # libraries it runs on.
@@ -15,8 +15,11 @@ ARG BASE=public.ecr.aws/lambda/python:3.12@sha256:21c21867e3c999a5b9471c16e089bb
 # instruction Graviton2 lacks (scripts/build_native.sh).
 FROM ${BASE} AS llama
 RUN dnf -y install cmake gcc gcc-c++ git binutils && dnf clean all
-COPY deploy/lambda/decision/ /opt/decision/
-RUN sh /opt/decision/scripts/build_native.sh /llama /build --lambda && rm -rf /llama/.git
+COPY deploy/lambda/LLAMA_CPP_REV /opt/lambda/
+COPY deploy/lambda/patches /opt/lambda/patches
+COPY deploy/lambda/function/shim.c /opt/lambda/function/
+COPY deploy/lambda/scripts/build_native.sh /opt/lambda/scripts/
+RUN sh /opt/lambda/scripts/build_native.sh /llama /build --lambda && rm -rf /llama/.git
 
 # The model: the checkpoint converted by llama.cpp's own converter (scripts/build_artifact.py),
 # which needs torch, on CPU. Before it, scripts/shim_check.py converts a tiny random checkpoint and
@@ -33,11 +36,11 @@ RUN pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu \
       pydantic==2.14.3 boto3==1.43.127
 COPY --from=llama /llama /llama
 COPY --from=llama /build/bin/llama-quantize /usr/local/bin/
-COPY --from=llama /build/libdecision.so /opt/libdecision.so
+COPY --from=llama /build/libdecider.so /opt/libdecider.so
 COPY src /opt/strands-decider/src
-COPY deploy/lambda/decision/scripts /opt/scripts
+COPY deploy/lambda/scripts /opt/scripts
 ENV PYTHONPATH=/opt/strands-decider/src
-RUN python /opt/scripts/shim_check.py --llama-cpp /llama --lib /opt/libdecision.so
+RUN python /opt/scripts/shim_check.py --llama-cpp /llama --lib /opt/libdecider.so
 ARG MODEL
 ARG MODEL_REVISION=main
 # The sha256 of the checkpoint's manifest (README.md, What the build does), to refuse any other.
@@ -69,8 +72,8 @@ RUN pip install --target "${LAMBDA_TASK_ROOT}" numpy==2.5.4 tokenizers==0.23.2 p
     && SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0+lambda pip install --target "${LAMBDA_TASK_ROOT}" \
       --no-deps /tmp/strands-decider \
     && rm -rf /tmp/strands-decider
-COPY --from=llama /build/libdecision.so ${LAMBDA_TASK_ROOT}/
-COPY deploy/lambda/decision/handler.py ${LAMBDA_TASK_ROOT}/
+COPY --from=llama /build/libdecider.so ${LAMBDA_TASK_ROOT}/
+COPY deploy/lambda/function/handler.py ${LAMBDA_TASK_ROOT}/
 # numpy's OpenBLAS would start a thread per core beside llama's OpenMP threads.
 ENV OPENBLAS_NUM_THREADS=1
 CMD ["handler.handler"]

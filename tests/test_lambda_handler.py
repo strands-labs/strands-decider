@@ -19,7 +19,7 @@ from core_support import decision_config_fixture, image_b64
 
 from strands_decider.core import CODE_TOKEN_IDS, CODES, CONTROL_TOKEN_IDS
 
-DECISION = Path(__file__).resolve().parents[1] / "deploy" / "lambda" / "decision"
+FUNCTION = Path(__file__).resolve().parents[1] / "deploy" / "lambda" / "function"
 HIDDEN_SIZE = 8
 REQUEST = {
     "state": "My renewal failed and I leave on Friday!",
@@ -106,7 +106,7 @@ def load(tmp_path, monkeypatch):
     fake = types.ModuleType("strands_decider.backends.llama_cpp")
     fake.LlamaCppBackend = backend  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "strands_decider.backends.llama_cpp", fake)
-    monkeypatch.syspath_prepend(str(DECISION))
+    monkeypatch.syspath_prepend(str(FUNCTION))
 
     def load(directory: Path | None = None, **env: str):
         directory = directory or write_checkpoint(tmp_path / "model")
@@ -157,7 +157,7 @@ def test_the_load_warms_up_then_drops_the_pages_it_is_done_with(
     handler = load(d)
     backend = load.backends[-1]
     assert backend.args == (
-        str(DECISION / "libdecision.so"), str(d / "model.gguf"), mmproj and str(d / mmproj)
+        str(FUNCTION / "libdecider.so"), str(d / "model.gguf"), mmproj and str(d / mmproj)
     )  # fmt: skip
     # A text warm-up, then for a checkpoint that takes images an image one.
     assert [len(images) for _, _, images in backend.calls] == warm_ups

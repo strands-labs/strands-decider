@@ -1,11 +1,11 @@
-"""The llama.cpp shim, compiled and run, held to transformers (deploy/lambda/decision/scripts/shim_check.py).
+"""The llama.cpp shim, compiled and run, held to transformers (deploy/lambda/scripts/shim_check.py).
 
-It needs a llama.cpp tree built by deploy/lambda/decision/scripts/build_native.sh, and torch,
+It needs a llama.cpp tree built by deploy/lambda/scripts/build_native.sh, and torch,
 transformers, safetensors, sentencepiece and Pillow; no GPU, no download. Without them it skips,
 unless STRANDS_DECIDER_REQUIRE_SHIM=1 (CI) makes that a failure:
 
-    sh deploy/lambda/decision/scripts/build_native.sh /tmp/llama.cpp /tmp/llama-build
-    STRANDS_DECIDER_LLAMA_CPP=/tmp/llama.cpp STRANDS_DECIDER_LLAMA_LIB=/tmp/llama-build/libdecision.so \\
+    sh deploy/lambda/scripts/build_native.sh /tmp/llama.cpp /tmp/llama-build
+    STRANDS_DECIDER_LLAMA_CPP=/tmp/llama.cpp STRANDS_DECIDER_LLAMA_LIB=/tmp/llama-build/libdecider.so \\
         python -m pytest tests/test_llama_cpp_shim.py
 """
 
@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "deploy" / "lambda" / "decision" / "scripts"
+SCRIPTS = Path(__file__).resolve().parents[1] / "deploy" / "lambda" / "scripts"
 SRC = os.environ.get("STRANDS_DECIDER_LLAMA_CPP")
 LIB = os.environ.get("STRANDS_DECIDER_LLAMA_LIB")
 REQUIRED = os.environ.get("STRANDS_DECIDER_REQUIRE_SHIM") == "1"

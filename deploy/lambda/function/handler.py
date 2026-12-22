@@ -1,5 +1,5 @@
 """The System One API of a model checkpoint with a decision_config.json, as an AWS Lambda function
-(README.md, Model checkpoints with a decision_config.json).
+(README.md).
 
 A Function URL request gets GET /health and POST /v1/systemone. A direct invocation passes a System
 One request as the event and gets the response back. The core renders and reads each request; the
@@ -37,7 +37,7 @@ _log = logging.getLogger("decider")
 _log.setLevel(logging.INFO)
 
 _MODEL_DIR = os.environ.get("DECIDER_MODEL_DIR", "/opt/model")  # the Dockerfile's, unless set
-_LIBRARY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libdecision.so")
+_LIBRARY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libdecider.so")
 _ROUTES = {"/health": "GET", "/v1/systemone": "POST"}
 # The most tokens a request may forward, the state once plus every question, unless
 # DECIDER_MAX_REQUEST_TOKENS sets it (0: no limit). The slowest request measured at this limit,

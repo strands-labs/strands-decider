@@ -1,10 +1,10 @@
 name: llama.cpp shim
 
 # The llama.cpp backend's native library, built and run on CPU: llama.cpp at the pinned commit with
-# deploy/lambda/decision/patches, the shim against it, and tests/test_llama_cpp_shim.py, which holds
-# it to transformers on a tiny random Gemma 4 model checkpoint (deploy/lambda/decision/scripts/
-# shim_check.py). Also the Lambda stacks' CDK assertions. Optional: it runs on pull requests that
-# touch these paths and by hand, and no other check waits for it. No GPU and no secrets.
+# deploy/lambda/patches, the shim against it, and tests/test_llama_cpp_shim.py, which holds it to
+# transformers on a tiny random Gemma 4 model checkpoint (deploy/lambda/scripts/shim_check.py).
+# Also the Lambda stack's CDK assertions. Optional: it runs on pull requests that touch these paths
+# and by hand, and no other check waits for it. No GPU and no secrets.
 
 on:
   workflow_dispatch:
@@ -46,17 +46,17 @@ jobs:
           sentencepiece==0.2.1 "protobuf>=4.21,<5" pyyaml==6.0.3 tqdm==4.70.1 tokenizers==0.23.2
           pillow==13.0.0 pydantic==2.14.3 pytest
       - name: Build llama.cpp and the shim
-        run: sh deploy/lambda/decision/scripts/build_native.sh "$RUNNER_TEMP/llama.cpp" "$RUNNER_TEMP/llama-build"
+        run: sh deploy/lambda/scripts/build_native.sh "$RUNNER_TEMP/llama.cpp" "$RUNNER_TEMP/llama-build"
       - name: Run the shim against transformers
         env:
           PYTHONPATH: src
           STRANDS_DECIDER_LLAMA_CPP: ${{ runner.temp }}/llama.cpp
-          STRANDS_DECIDER_LLAMA_LIB: ${{ runner.temp }}/llama-build/libdecision.so
+          STRANDS_DECIDER_LLAMA_LIB: ${{ runner.temp }}/llama-build/libdecider.so
           STRANDS_DECIDER_REQUIRE_SHIM: "1"
         run: python -m pytest -q -rs -s tests/test_llama_cpp_shim.py
 
   cdk:
-    name: lambda stacks (cdk assertions)
+    name: lambda stack (cdk assertions)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:

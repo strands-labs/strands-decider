@@ -1,5 +1,5 @@
-"""The Lambda image build for a model checkpoint with a decision_config.json
-(deploy/lambda/decision/scripts/build_artifact.py): what it fetches, and the checkpoints it refuses before converting anything."""
+"""The Lambda image build (deploy/lambda/scripts/build_artifact.py): what it fetches, and the
+checkpoints it refuses before converting anything."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "deploy" / "lambda" / "decision" / "scripts"
+SCRIPTS = Path(__file__).resolve().parents[1] / "deploy" / "lambda" / "scripts"
 
 
 @pytest.fixture

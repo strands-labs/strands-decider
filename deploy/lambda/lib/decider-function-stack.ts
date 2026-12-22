@@ -17,43 +17,40 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import { Construct } from "constructs";
 import { ContainerImageBuild } from "@cdklabs/deploy-time-build";
 import { createHash } from "crypto";
-import { stackNameFor } from "./decider-function-stack";
-
-const REPO_ROOT = path.join(__dirname, "..", "..", "..");
-
-// The build uploads this directory to S3; keep only what the image needs, as
-// decision/Dockerfile.dockerignore does for a plain docker build.
-const ASSET_EXCLUDE = [
-  "*",
-  "!pyproject.toml",
-  "!README.md",
-  "!LICENSE",
-  "!src/",
-  "!deploy/lambda/decision/",
-  "**/__pycache__",
-  "**/*.egg-info",
-];
-
-/**
- * The most tokens a request may forward by default, the state once plus every question: the
- * slowest request measured under it stays inside the 15-minute timeout on Graviton2, and one at
- * 24,576 does not (README.md, Model checkpoints with a decision_config.json, Limits).
- */
-const DECISION_MAX_REQUEST_TOKENS = 16384;
 
 const MODEL_NEEDED = "set the model: -c model=<Hub id, or s3://bucket/prefix/>";
-// The settings only v1's stack reads.
-const V1_SETTINGS = ["snapstart", "vision", "image_long_side", "decoder_precision", "vision_precision"];
+
+/**
+ * The stack name for a model: its name, lowercased, with every character other than a letter,
+ * digit or hyphen replaced by a hyphen, and `-lambda` after it.
+ * StrandsAgents/strands-decider-E2B-gemma4-v2-2611 -> strands-decider-e2b-gemma4-v2-2611-lambda.
+ * An s3:// checkpoint's name is its last path part with 8 hex digits of the URI's sha256, so that
+ * checkpoints of one name under different prefixes or buckets get stacks of their own.
+ */
+export function stackNameFor(model: string): string {
+  if (!model) throw new Error(MODEL_NEEDED);
+  const trimmed = model.replace(/\/+$/, "");
+  let base = trimmed.split("/").pop() ?? "";
+  if (trimmed.startsWith("s3://")) base += `-${createHash("sha256").update(trimmed).digest("hex").slice(0, 8)}`;
+  const name = base
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (!/^[a-z][a-z0-9-]{0,120}$/.test(name)) {
+    throw new Error(`${model}: cannot make a CloudFormation stack name (a letter, then letters, digits, hyphens) from it`);
+  }
+  return `${name}-lambda`;
+}
 
 /**
  * An s3:// checkpoint's bucket and its key prefix, ending in "/", or undefined for a Hub id. The
  * build role's grant is scoped to the prefix, so it must be a real one: a bucket name S3 allows, a
  * prefix that is not empty, and no wildcard (`*`, `?`) in either.
  */
-export function parseS3Checkpoint(checkpoint: string): { bucket: string; prefix: string } | undefined {
-  if (!checkpoint.startsWith("s3://")) return undefined;
-  const m = /^s3:\/\/([^/]+)\/(.+)$/.exec(checkpoint);
-  if (!m) throw new Error(`an s3:// checkpoint needs a bucket and a prefix: ${checkpoint}`);
+export function parseS3Checkpoint(model: string): { bucket: string; prefix: string } | undefined {
+  if (!model.startsWith("s3://")) return undefined;
+  const m = /^s3:\/\/([^/]+)\/(.+)$/.exec(model);
+  if (!m) throw new Error(`an s3:// checkpoint needs a bucket and a prefix: ${model}`);
   const bucket = m[1];
   const prefix = m[2].replace(/\/*$/, "/");
   if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)) throw new Error(`not an S3 bucket name: ${bucket}`);
@@ -61,62 +58,61 @@ export function parseS3Checkpoint(checkpoint: string): { bucket: string; prefix:
   return { bucket, prefix };
 }
 
-/**
- * The stack name for a model checkpoint with a decision_config.json: a Hub id's, as for a v1 one
- * (stackNameFor); an s3:// checkpoint's last path part with 8 hex digits of the full URI's sha256,
- * so that checkpoints of the same name under different prefixes or buckets get stacks of their own.
- */
-export function decisionStackName(checkpoint: string): string {
-  if (!checkpoint) throw new Error(MODEL_NEEDED);
-  const trimmed = checkpoint.replace(/\/+$/, "");
-  if (!trimmed.startsWith("s3://")) return stackNameFor(trimmed);
-  const hash = createHash("sha256").update(trimmed).digest("hex").slice(0, 8);
-  return stackNameFor(`${trimmed.split("/").pop()}-${hash}`);
-}
+const REPO_ROOT = path.join(__dirname, "..", "..", "..");
+
+// The build uploads this directory to S3; keep only what the image needs, as
+// Dockerfile.dockerignore does for a plain docker build.
+const ASSET_EXCLUDE = [
+  "*",
+  "!pyproject.toml",
+  "!README.md",
+  "!LICENSE",
+  "!src/",
+  "!deploy/lambda/Dockerfile",
+  "!deploy/lambda/LLAMA_CPP_REV",
+  "!deploy/lambda/patches/",
+  "!deploy/lambda/function/",
+  "!deploy/lambda/scripts/",
+  "**/__pycache__",
+  "**/*.egg-info",
+];
 
 /**
- * A model checkpoint with a decision_config.json as a Lambda function (README.md, Model
- * checkpoints): the image, built from the checkpoint with its decoder and vision tower converted
+ * The strands-decider Lambda function for a model checkpoint with a decision_config.json
+ * (README.md): the image, built from the checkpoint with its decoder and vision tower converted
  * for llama.cpp, the function, its `live` alias and that alias's IAM-authenticated Function URL.
  * Settings are CDK context values (cdk.json, or -c key=value): `model`, a Hugging Face Hub id or an
  * s3:// URI of a checkpoint directory; `model_revision`; `model_digest`, the checkpoint's manifest
- * digest, to refuse any other; and `max_request_tokens`, the most tokens one request may forward
- * (DECISION_MAX_REQUEST_TOKENS by default). v1's settings are refused, SnapStart among them: it
- * was not measured for these checkpoints, whose load reads 5 GB from a lazily loaded image.
+ * digest, to refuse any other; and `max_request_tokens`, the most tokens one request may forward.
  */
-export class DecisionFunctionStack extends Stack {
+export class DeciderFunctionStack extends Stack {
   constructor(scope: Construct, id: string, props?: StackProps) {
     super(scope, id, props);
     const ctx = (key: string) => this.node.tryGetContext(key);
-    const checkpoint = String(ctx("model") ?? "");
-    if (!checkpoint) throw new Error(MODEL_NEEDED);
-    for (const key of V1_SETTINGS) {
-      if (ctx(key) !== undefined) throw new Error(`${key} is only supported for v1 model checkpoints`);
-    }
+    const model = String(ctx("model") ?? "");
+    if (!model) throw new Error(MODEL_NEEDED);
+    const s3 = parseS3Checkpoint(model);
     const digest = String(ctx("model_digest") ?? "");
     if (digest && !/^[0-9a-f]{64}$/.test(digest)) throw new Error(`model_digest must be a sha256, not ${digest}`);
-    const s3 = parseS3Checkpoint(checkpoint);
-    // An empty value is a mistake, not "no limit": Number("") is 0, which would lift the limit.
-    const rawMaxRequestTokens = ctx("max_request_tokens") ?? DECISION_MAX_REQUEST_TOKENS;
-    if (String(rawMaxRequestTokens).trim() === "") {
-      throw new Error("max_request_tokens is empty: give a whole number, or 0 for no limit");
-    }
-    const maxRequestTokens = Number(rawMaxRequestTokens);
-    if (!Number.isInteger(maxRequestTokens) || maxRequestTokens < 0) {
-      throw new Error(`max_request_tokens must be a whole number, 0 for no limit, not ${ctx("max_request_tokens")}`);
+    // Keeps every request inside the function's 15-minute timeout on Graviton2, the slowest host
+    // Lambda gives: a larger one gets a 422 naming its size before any work, not a timeout after 15
+    // billed minutes (README.md, Limits). Digits only, since Number("") is 0, which lifts the limit.
+    const maxRequestTokens = String(ctx("max_request_tokens"));
+    if (!/^\d+$/.test(maxRequestTokens)) {
+      throw new Error(`max_request_tokens must be a whole number, 0 for no limit, not ${JSON.stringify(maxRequestTokens)}`);
     }
 
     // Builds the image in AWS CodeBuild during `cdk deploy` (deploy-time-build) and publishes it to
     // an ECR repository that belongs to the stack. The build downloads the checkpoint and converts
     // it with llama.cpp's own converter, so the image holds the model.
     const buildArgs = {
-      MODEL: checkpoint,
-      MODEL_REVISION: String(ctx("model_revision") ?? "main"),
+      MODEL: model,
+      MODEL_REVISION: ctx("model_revision"),
       MODEL_DIGEST: digest,
     };
     const image = new ContainerImageBuild(this, "Image", {
       directory: REPO_ROOT,
-      file: "deploy/lambda/decision/Dockerfile",
+      file: "deploy/lambda/Dockerfile",
       exclude: ASSET_EXCLUDE,
       ignoreMode: IgnoreMode.DOCKER,
       buildArgs,
@@ -182,13 +178,16 @@ export class DecisionFunctionStack extends Stack {
       memorySize: 10240,
       timeout: Duration.minutes(15),
       logGroup,
-      environment: { DECIDER_MAX_REQUEST_TOKENS: String(maxRequestTokens) },
+      environment: { DECIDER_MAX_REQUEST_TOKENS: maxRequestTokens },
       // Each deploy that changes the function publishes a version, and CloudFormation deletes the
       // one it replaces.
       currentVersionOptions: { removalPolicy: RemovalPolicy.DESTROY },
     });
-    // The image is built during the deploy, so its tag is not known when CDK hashes the function's
-    // settings; hashing what the build reads publishes a new version whenever the image can differ.
+    // CDK publishes a new version, which the `live` alias then serves, only when the hash of the
+    // function's settings changes. The image is built during the deploy, so its tag is not known
+    // when CDK computes that hash: a new image alone would leave `live` on the old version.
+    // Hashing what the build reads, the source files and the build arguments, publishes a new
+    // version whenever the image can differ.
     fn.invalidateVersionBasedOn(
       FileSystem.fingerprint(REPO_ROOT, { exclude: ASSET_EXCLUDE, ignoreMode: IgnoreMode.DOCKER }) +
         JSON.stringify(buildArgs),

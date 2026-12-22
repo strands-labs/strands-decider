@@ -1,11 +1,11 @@
-"""llama.cpp as a decision backend, through the C shim in deploy/lambda/decision/shim.c.
+"""llama.cpp as a decision backend, through the C shim in deploy/lambda/function/shim.c.
 
 The decoder is a GGUF and, for images, the vision tower an mmproj GGUF. The shim decodes the
 state once, its text and image rows as one non-causal batch, then each question on top of it
 under prefix_bidir with no sliding window, and returns each question's final-norm hidden state at
 its last token for the core's readout:
 
-    backend = LlamaCppBackend("libdecision.so", "model.gguf", mmproj="mmproj.gguf")
+    backend = LlamaCppBackend("libdecider.so", "model.gguf", mmproj="mmproj.gguf")
     evaluate(request, load_tokenizer(ckpt), load_readout(ckpt), DecisionConfig.load(ckpt), backend)
 
 Torch-free: numpy and, for images, Pillow.

@@ -1,7 +1,9 @@
 {
   "app": "npx tsx bin/cdk-app.ts",
   "context": {
-    "model": "StrandsAgents/strands-decider-2B-qwen3.5-v1-2610",
-    "model_revision": "main"
+    "model": "StrandsAgents/strands-decider-E2B-gemma4-v2-2611",
+    "model_revision": "main",
+    "model_digest": "",
+    "max_request_tokens": 16384
   }
 }
