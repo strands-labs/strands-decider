@@ -105,13 +105,7 @@ This step alters how vLLM keys those blocks. Our `engine.install()` patch comput
 
 Effect: every question of the same request produces an identical state digest, so their state blocks collide on the hash and vLLM returns a cache hit — the vision tower runs once, the state K/V is computed once, and questions 1..N just prefill their own tails. (As a free bonus, two separate incoming requests that happen to share the same state + same images also share cache blocks; two that share text but differ in images do not false-share, because the salt keeps the digests distinct.)
 
-## 5. Scheduling and paged KV cache (vLLM)
-
-vLLM's continuous scheduler batches these requests across clients. Each question runs as a single step because chunked prefill is refused, and the paged KV cache + prefix caching handle state reuse automatically: the first question for a given state populates the blocks; every subsequent question (same request or another client) reuses them.
-
-`model._check_config` refuses every knob that could break this: chunked prefill, non-bf16 weights or KV cache, quantization, speculative decoding, KV connectors, pipeline or context parallelism, non-sha256 prefix hashing, FULL cudagraphs, and prompt embeds.
-
-## 6. Decoder forward pass with the prefix_bidir split
+## 5. Decoder forward pass with the prefix_bidir split
 
 `StrandsDeciderForConditionalGeneration` loads any checkpoint whose base architecture is `Gemma4ForConditionalGeneration` — shape is read from `hf_text_config` at load time, not hard-coded to E2B, so E2B, E4B, 26B-A4B, and 31B all work. It registers Gemma 4's multimodal processor (`Gemma4MultiModalProcessor`), so vLLM knows how to turn `multi_modal_data["image"]` into vision-tower inputs; the vision tower and multi-modal projector weights flow through `super().load_weights` alongside the text weights. Sliding windows are stripped (`_without_sliding_windows`), then it declares `PrefixBidirModelState` as its model state class. The 12B v2 checkpoint uses `Gemma4UnifiedForConditionalGeneration`, a distinct vLLM class not yet subclassed by this plugin; `settings.py` refuses it with a clear message, and the transformers backend is the current path for 12B.
 
@@ -122,7 +116,7 @@ For each step, `PrefixBidirModelState.prepare_attn` looks up each batch row's S,
 
 The split is attached to every attention metadata object in the step. `_FlashImpl.forward` (on Hopper) and `_TritonImpl.forward` (on Ampere / Ada, or when `--attention-backend TRITON_ATTN` is set on Hopper) then run the backend's kernel twice per layer over the same paged KV cache — once non-causal with the bidir segments, once causal with the causal segments — slicing `query`/`output` by row indices and stitching results back. Both backends set `forward_includes_kv_cache_update = False`: keys and values are written in a separate op before attention reads them, so two reads on one cache are correct. The split logic is backend-agnostic; only the metadata dataclass and the kernel vLLM dispatches to differ. Any other backend (xFormers, FlashInfer, …) is refused at state init.
 
-## 7. Readout (model, not core)
+## 6. Readout (model, not core)
 
 Unlike the transformers backend, the readout lives inside the vLLM model class. `_Decider.compute_logits` replaces the base LM head:
 
@@ -132,7 +126,7 @@ Unlike the transformers backend, the readout lives inside the vLLM model class. 
 
 vLLM then applies `allowed_token_ids` and returns processed logprobs for only those codes.
 
-## 8. Decoding the answer (core)
+## 7. Decoding the answer (core)
 
 `Decider._ask` reads `output.outputs[0].logprobs[0]` and exponentiates the logprob of each `code_token_ids` entry into a probability vector. `Decider.answer` gathers all per-question vectors and calls `core.read`, which runs the usual answer decoding and confidence calibration.
 
