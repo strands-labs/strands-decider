@@ -3,8 +3,9 @@
 A Function URL request gets GET /health and POST /v1/systemone. A direct invocation passes a System
 One request as the event and gets the response back. model.py loads the checkpoint into llama.cpp.
 
-A ValueError is the request's fault and gets a 422: an invalid request, an image that can't be
-read, or a request over a limit, each refused before any token runs. Anything else is a 500.
+A ValueError is the request's fault: an invalid request, an image that can't be read, or a request
+over a limit, each refused before any token runs. Through the Function URL it gets a 422 and
+anything else a 500; a direct invocation raises it, and Lambda reports a function error.
 """
 
 from __future__ import annotations
@@ -111,7 +112,6 @@ def _http(event: dict[str, Any]) -> dict[str, Any]:
             body = base64.b64decode(body)
         return _response(200, _evaluate(Request.model_validate_json(body)))
     except ValueError as e:  # pydantic's ValidationError is one
-        _log.info("refused: %s", e)
         return _response(422, {"detail": str(e)})
     except Exception:
         _log.exception("request failed")

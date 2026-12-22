@@ -19,7 +19,7 @@
 //
 // Two load-time metadata overrides make every layer of the stock GGUF follow the mask:
 //   gemma4.attention.non_causal_type = 0 (LLAMA_NON_CAUSAL_TYPE_ALL). Gemma 4's default,
-//     SWA_ONLY, keeps the full-attention layers causal under llama_set_causal_attn(ctx, false).
+//     SWA_ONLY, keeps the full-attention layers causal in a non-causal context.
 //     The key comes from patches/0001 (stock llama.cpp has no way to change it).
 //   gemma4.attention.sliding_window = 1 << 20, so no sliding-window layer cuts a key.
 //
@@ -61,12 +61,11 @@ typedef struct {
 // CONT record continues the line before it, so it is shown at that line's level. ggml can log from
 // its worker threads, so the level is atomic.
 static _Atomic int sd_log_level = GGML_LOG_LEVEL_NONE;
-static int         sd_verbose   = 0;
 
 static void sd_log(enum ggml_log_level level, const char * text, void * user_data) {
     (void) user_data;
     const int shown = level == GGML_LOG_LEVEL_CONT ? sd_log_level : (sd_log_level = level);
-    if (sd_verbose || shown >= GGML_LOG_LEVEL_WARN) fputs(text, stderr);
+    if (shown >= GGML_LOG_LEVEL_WARN) fputs(text, stderr);
 }
 
 // Observe only "result_norm", the final-norm hidden state of the output rows.
@@ -100,7 +99,6 @@ static void sd_override_int(struct llama_model_kv_override * o, const char * key
 // the whole table. NULL on failure, and for a GGUF whose general.architecture is not gemma4: the
 // overrides name gemma4's keys, and another architecture would ignore them and run causally.
 void * sd_load(const char * path, int n_threads, int * n_embd, int * n_embd_inp) {
-    sd_verbose = getenv("STRANDS_DECIDER_LLAMA_VERBOSE") != NULL;
     llama_log_set(sd_log, NULL);
     llama_backend_init();
     sd_handle * h = (sd_handle *) calloc(1, sizeof(sd_handle));
@@ -128,7 +126,7 @@ void * sd_load(const char * path, int n_threads, int * n_embd, int * n_embd_inp)
     }
     h->n_embd     = llama_model_n_embd_out(h->model);
     h->n_embd_inp = llama_model_n_embd_inp(h->model);
-    h->n_threads  = n_threads > 0 ? n_threads : 1;
+    h->n_threads  = n_threads;
     *n_embd       = h->n_embd;
     *n_embd_inp   = h->n_embd_inp;
     return h;
@@ -146,7 +144,6 @@ void sd_free(void * handle) {
 // tokens (280 for Gemma 4).
 const char * sd_load_vision(void * handle, const char * mmproj_path, int image_max_tokens) {
     sd_handle * h = (sd_handle *) handle;
-    if (h->mtmd) return "a vision tower is already loaded";
     mtmd_log_set(sd_log, NULL);
     struct mtmd_context_params p = mtmd_context_params_default();
     p.use_gpu          = false;
@@ -246,10 +243,8 @@ static const char * sd_decode_mixed_state(sd_handle * h, struct llama_context * 
 const char * sd_forward(void * handle, const int * state_ids, int n_state, int image_token, const float * embd,
                         int n_rows, const int * q_ids, const int * q_lens, int n_q, float * out, double * ms) {
     sd_handle * h = (sd_handle *) handle;
-    if (n_state <= 0 || n_q <= 0) return "an empty state, or no questions";
     int longest = 0;
     for (int i = 0; i < n_q; i++) {
-        if (q_lens[i] <= 0) return "an empty question";
         if (q_lens[i] > longest) longest = q_lens[i];
     }
     // A non-causal decode must fit one ubatch, so the ubatch holds the whole state.
@@ -274,7 +269,6 @@ const char * sd_forward(void * handle, const int * state_ids, int n_state, int i
     cp.cb_eval_user_data = &cap;
     struct llama_context * ctx = llama_init_from_model(h->model, cp);
     if (!ctx) return "could not create a llama.cpp context";
-    llama_set_causal_attn(ctx, false);
     struct llama_batch b   = llama_batch_init(n_batch, 0, 1);
     llama_memory_t     mem = llama_get_memory(ctx);
     double             t1  = sd_ms();

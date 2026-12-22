@@ -36,7 +36,8 @@ import numpy as np
 from conversion_check import check_conversion, convert
 from tiny_checkpoint import MASKS, SEED, VOCAB, Reference, make_checkpoint
 
-from strands_decider.backends.llama_cpp import LlamaCppBackend, image_pixels
+from strands_decider.backends.images import image_pixels
+from strands_decider.backends.llama_cpp import LlamaCppBackend
 from strands_decider.core import (
     DecisionConfig,
     Request,
@@ -48,9 +49,8 @@ from strands_decider.core import (
 )
 
 # A relative error of the shim's hidden state against the prefix_bidir reference within which
-# the two agree (the KV cache is f16: 0.007 to 0.026 here), and the factor by which, for each
-# question, every other mask's reference must be further away (18 to 41 times for swa_only, the
-# nearest; a build without patches/0001 is 27 to 35 times nearer swa_only than prefix_bidir).
+# the two agree (the KV cache is f16), and the factor by which, for each question, every other
+# mask's reference must be further away; a build without patches/0001 is nearer swa_only.
 _AGREE = 0.05
 _MISS_FACTOR = 5.0
 _GOLDEN_DP = 0.01

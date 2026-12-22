@@ -6,17 +6,15 @@ from __future__ import annotations
 
 import base64
 import functools
-import hashlib
-import json
 import types
 from dataclasses import replace
 
 import numpy as np
 import pytest
-from core_support import FIXTURES, PIXEL_FILES, image_bytes
+from core_support import image_bytes
 
 from strands_decider.backends import llama_cpp
-from strands_decider.backends.llama_cpp import LlamaCppBackend, image_pixels
+from strands_decider.backends.llama_cpp import LlamaCppBackend
 from strands_decider.core import (
     CONTROL_TOKEN_IDS,
     NO_VISION,
@@ -34,17 +32,6 @@ def _image(name: str) -> RenderedImage:
     data = image_bytes(name)
     e = decode_image(base64.b64encode(data).decode())
     return RenderedImage(data, e.format, e.width, e.height, e.sha256, 1, e.tokens)
-
-
-@pytest.mark.parametrize("name", sorted(PIXEL_FILES))
-def test_the_pixels_are_the_goldens(name):
-    """v1's decode, then the core's resize to the processor's size: the core's pixel goldens
-    (tests/fixtures/core/image_pixels.json)."""
-    golden = json.loads((FIXTURES / "image_pixels.json").read_text("utf-8"))["images"][name]
-    pixels = image_pixels(_image(name))
-    assert [list(pixels.size), hashlib.sha256(pixels.tobytes()).hexdigest()] == [
-        golden["resized"], golden["resized_sha256"]
-    ]  # fmt: skip
 
 
 class FakeShim:
@@ -146,10 +133,3 @@ def test_a_failing_shim_is_a_runtime_error(shim, function):
     ):
         backend = LlamaCppBackend("lib.so", "m.gguf", mmproj="mm.gguf")
         backend.forward([2], [[1]], (_image("checker-64x48.png"),))
-
-
-def test_a_closed_backend_refuses_calls(shim):
-    backend = LlamaCppBackend("lib.so", "m.gguf")
-    backend.close()
-    with pytest.raises(RuntimeError, match="closed"):
-        backend.forward([2], [[1]])

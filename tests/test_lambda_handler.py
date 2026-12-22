@@ -116,7 +116,7 @@ def load(tmp_path, monkeypatch):
         for key, value in env.items():
             monkeypatch.setenv(key, value)
         for name in ("handler", "model"):
-            monkeypatch.delitem(sys.modules, name, raising=False)
+            sys.modules.pop(name, None)
         dropped.clear()
         return importlib.import_module("handler")
 
@@ -152,7 +152,7 @@ def call(handler, event):
         (["text"], None, [0], [(100, 800)]),
     ],
 )
-def test_the_load_warms_up_then_drops_the_pages_it_is_done_with(
+def test_the_load_warms_up_and_drops_the_pages_it_is_done_with(
     load, tmp_path, inputs, mmproj, warm_ups, dropped
 ):
     d = write_checkpoint(tmp_path / "ckpt", inputs=inputs, lazy_ranges=[[100, 900]])
@@ -220,6 +220,12 @@ def test_a_backend_error_is_the_requests_only_if_a_value_error(load, error, stat
         status,
         {"detail": detail},
     )
+
+
+def test_a_direct_invocation_raises_what_a_url_request_gets_a_422_for(load):
+    handler = load()
+    with pytest.raises(ValueError, match="questions"):
+        handler.handler({"questions": {}}, None)
 
 
 @pytest.mark.parametrize(

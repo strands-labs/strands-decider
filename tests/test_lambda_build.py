@@ -27,12 +27,18 @@ def test_an_s3_checkpoint_is_the_files_directly_under_its_prefix(
         "ckpt/e2b/config.json": b"{}",
         "ckpt/e2b/model.safetensors": b"w",
         "ckpt/e2b/sub/x": b"no",
+        "ckpt/other/model.safetensors": b"no",
     }
 
     class Client:
         def get_paginator(self, name):
-            listing = [{"Key": k, "Size": len(v)} for k, v in objects.items()]
-            return types.SimpleNamespace(paginate=lambda Bucket, Prefix: [{"Contents": listing}])
+            def paginate(Bucket, Prefix):
+                listing = [
+                    {"Key": k, "Size": len(v)} for k, v in objects.items() if k.startswith(Prefix)
+                ]
+                return [{"Contents": listing}]
+
+            return types.SimpleNamespace(paginate=paginate)
 
         def download_file(self, bucket, key, dest, Config):
             Path(dest).write_bytes(objects[key])
@@ -103,7 +109,9 @@ def test_a_checkpoint_with_another_digest_is_refused_before_conversion(
     assert not (tmp_path / "out").exists()  # refused before anything was converted
 
 
-def test_a_v1_model_checkpoint_is_refused_before_conversion(build_artifact, tmp_path, monkeypatch):
+def test_a_checkpoint_without_a_decision_config_is_refused_before_conversion(
+    build_artifact, tmp_path, monkeypatch
+):
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     (ckpt / "strands_decider_config.json").write_text("{}")
@@ -113,6 +121,6 @@ def test_a_v1_model_checkpoint_is_refused_before_conversion(build_artifact, tmp_
     argv = ["build_artifact.py", str(ckpt), str(tmp_path / "out"), "--llama-cpp", str(llama),
             "--quantize", "/bin/false", "--work", str(tmp_path)]  # fmt: skip
     monkeypatch.setattr(sys, "argv", argv)
-    with pytest.raises(SystemExit, match=r"has no readout\.safetensors, decision_config\.json"):
+    with pytest.raises(FileNotFoundError, match=r"decision_config\.json"):
         build_artifact.main()
     assert not (tmp_path / "out").exists()  # refused before anything was converted

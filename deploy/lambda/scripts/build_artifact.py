@@ -15,7 +15,7 @@ The checkpoint is then loaded as the function loads it, before anything is conve
                     bf16 checkpoint), then llama-quantize to Q8_0
     mmproj.gguf     for a checkpoint whose inputs hold "image": the vision tower and its
                     projection, convert_hf_to_gguf.py --mmproj at q8_0, without the audio tower
-    readout.safetensors, decision_config.json, tokenizer.json, processor_config.json
+    readout.safetensors, decision_config.json, tokenizer.json
                     the checkpoint's own
     artifact.json   the model's name; the checkpoint, its Hub commit and its manifest digest; the
                     llama.cpp commit; each file's size and sha256; model.gguf's lazy byte ranges
@@ -42,7 +42,7 @@ _QUANT = "Q8_0"
 # The decoder and the vision tower must leave the function room for llama.cpp's buffers, Python and
 # a request's state within Lambda's 10,240 MB.
 _MAX_BYTES = 6_000_000_000
-_FILES = ("readout.safetensors", "decision_config.json", "tokenizer.json", "processor_config.json")
+_FILES = ("readout.safetensors", "decision_config.json", "tokenizer.json")
 
 
 def fetch(checkpoint: str, revision: str | None, work: Path) -> tuple[Path, str | None]:
@@ -113,9 +113,6 @@ def manifest_digest(ckpt: Path) -> str:
 
 def _check(ckpt: Path) -> DecisionConfig:
     """The checkpoint's decision config, with its other files loaded as the function loads them."""
-    missing = [name for name in _FILES if not (ckpt / name).is_file()]
-    if missing:
-        raise SystemExit(f"{ckpt} has no {', '.join(missing)}")
     config = DecisionConfig.load(ckpt)
     load_readout(ckpt)
     load_tokenizer(ckpt)

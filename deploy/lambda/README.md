@@ -88,7 +88,7 @@ awscurl --service lambda --region <region> -X POST -H 'content-type: application
 ```
 
 `<FunctionUrl>` is in `cdk deploy`'s outputs. The URL accepts only SigV4-signed requests from
-principals with `lambda:InvokeFunctionUrl` on the function. A direct invocation, for Step
+principals with `lambda:InvokeFunctionUrl` and `lambda:InvokeFunction` on the function. A direct invocation, for Step
 Functions, EventBridge targets and other AWS callers, takes the request as the event and returns
 the response:
 
@@ -151,11 +151,13 @@ Every setting is a CDK context value. Change it in `cdk.json`, or pass `-c key=v
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `model` | `StrandsAgents/strands-decider-E2B-gemma4-v2-2611` | A model checkpoint with a `decision_config.json`: a Hugging Face Hub id, or an `s3://bucket/prefix/` URI of a checkpoint directory in the same account. It names the stack. |
+| `model` | `StrandsAgents/strands-decider-E2B-gemma4-v2-2611` | A model checkpoint with a `decision_config.json`: a Hugging Face Hub id, or an `s3://bucket/prefix/` URI of a checkpoint directory in the same account, whose objects are not encrypted with a customer-managed KMS key. It names the stack. |
 | `model_revision` | `main` | A Hub checkpoint's revision: a branch, a tag or a commit. A commit pins the deploy. |
 | `model_digest` | empty | The checkpoint's manifest digest ([What the build does](#what-the-build-does)). The build refuses a checkpoint with another. |
 | `max_request_tokens` | `16384` | The most tokens one request may forward, the state once plus every question; `0` for no limit ([Limits](#limits)). |
-| `stack_name` | from `model` | The stack's name, instead of one made from `model`. |
+
+`cdk deploy` rebuilds the image only when a setting changes, so to serve new files under the same
+branch or `s3://` prefix, deploy with their commit as `model_revision` or their `model_digest`.
 
 ## What the build does
 
@@ -266,8 +268,10 @@ with a mean absolute probability difference of 0.0104.
   121 questions of another type (16,327 tokens) took 499 s on Graviton3. A 24,576-token version of
   the 137-question request, in a build with the f16 vision tower, ran past the timeout on
   Graviton2. No request with a state longer than about 8,000 tokens has been timed.
-- Every limit is checked before any image is decoded or any token is run. A request that breaks
-  one, or carries an image that cannot be read, gets a 422 that says why; anything else is a 500.
+- Every limit is checked before any image is decoded or any token is run. Through the Function
+  URL, a request that breaks one, or carries an image that cannot be read, gets a 422 that says
+  why, and anything else is a 500. A direct invocation of such a request fails with a function
+  error that says why.
 - A Function URL request is at most 6 MB, base64 images included.
 - An execution environment serves one request at a time. Lambda scales by adding environments.
 - SnapStart is not offered. It has not been measured with a load that reads 5 GB from a lazily
@@ -280,7 +284,7 @@ npx cdk destroy                      # the default model
 npx cdk destroy -c model=<the model>  # any other model you deployed
 ```
 
-Pass the same `-c stack_name=...` if you named the stack. This deletes everything that model's
+This deletes everything that model's
 `cdk deploy` created: the function, its versions, the alias and Function URL, the log groups, the
 ECR repository with the image, the CodeBuild project and the roles. deploy-time-build's trigger
 function can write to its log group once more while it handles its own deletion, which leaves that

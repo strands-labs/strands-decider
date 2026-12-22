@@ -48,7 +48,7 @@ awscurl --service lambda --region <region> -X POST -H 'content-type: application
 ```
 
 The URL only accepts SigV4-signed requests from principals with
-`lambda:InvokeFunctionUrl`. Direct `aws lambda invoke` works too, with the
+`lambda:InvokeFunctionUrl` and `lambda:InvokeFunction`. Direct `aws lambda invoke` works too, with the
 request as the event payload.
 
 ## CDK context knobs
@@ -61,7 +61,6 @@ Set in `cdk.json`, or pass `-c key=value` to `cdk deploy`:
 | `model_revision` | `main` | The Hub revision; a commit pins the deploy. |
 | `model_digest` | empty | The checkpoint's manifest digest; the build refuses any other. |
 | `max_request_tokens` | `16384` | Cap on one request's state-plus-questions tokens; `0` for no limit. |
-| `stack_name` | from `model` | The stack's name, instead of one made from `model`. |
 
 ## Delete it
 

@@ -8,12 +8,11 @@ its last token for the core's readout:
     backend = LlamaCppBackend("libdecider.so", "model.gguf", mmproj="mmproj.gguf")
     evaluate(request, load_tokenizer(ckpt), load_readout(ckpt), DecisionConfig.load(ckpt), backend)
 
-Torch-free: numpy and, for images, Pillow.
+Torch-free: numpy and Pillow.
 """
 
 from __future__ import annotations
 
-import base64
 import ctypes
 import os
 import threading
@@ -23,13 +22,11 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from ..core.codes import CONTROL_TOKEN_IDS
-from ..core.images import IMAGE_SOFT, MAX_SOFT_TOKENS, check_decoded_size, resize_image
+from ..core.images import IMAGE_SOFT, MAX_SOFT_TOKENS
 from ..core.runtime import NO_VISION
-from ..images import decode_image
+from .images import image_pixels
 
 if TYPE_CHECKING:
-    from PIL import Image
-
     from ..core.prompt import RenderedImage
 
 _P, _S, _N = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int
@@ -42,14 +39,6 @@ _SHIM = {
     "sd_encode_image": ([_P, _S, _N, _N, _N, _F], _S),
     "sd_forward": ([_P, _I, _N, _N, _F, _N, _I, _I, _N, _F, _D], _S),
 }
-
-
-def image_pixels(image: RenderedImage) -> Image.Image:
-    """What the vision tower reads: the file decoded by v1's decoder, so it gives the same pixels
-    as on v1, then resized with the core's `resize_image`. Pixels that don't decode are a
-    ValueError, the request's fault."""
-    img = decode_image(base64.b64encode(image.data).decode("ascii"))
-    return resize_image(img, *check_decoded_size(image, *img.size))
 
 
 def _ints(xs: list[int]) -> Any:
@@ -116,8 +105,6 @@ class LlamaCppBackend:
         if images and not self._vision:
             raise ValueError(NO_VISION)
         with self._lock:
-            if not self._handle:
-                raise RuntimeError("the backend is closed")
             self.last_timings = {"images": []}
             embd = self._image_rows(images)
             out = np.empty((len(questions), self._n_embd), dtype=np.float32)
