@@ -88,9 +88,9 @@ awscurl --service lambda --region <region> -X POST -H 'content-type: application
 ```
 
 `<FunctionUrl>` is in `cdk deploy`'s outputs. The URL accepts only SigV4-signed requests from
-principals with `lambda:InvokeFunctionUrl` and `lambda:InvokeFunction` on the function. A direct invocation, for Step
-Functions, EventBridge targets and other AWS callers, takes the request as the event and returns
-the response:
+principals with `lambda:InvokeFunctionUrl` and `lambda:InvokeFunction` on the function. A direct
+invocation, for Step Functions and other AWS callers that invoke it synchronously, takes the
+request as the event and returns the response:
 
 ```bash
 aws lambda invoke --function-name <FunctionArn> --cli-binary-format raw-in-base64-out \
@@ -131,8 +131,8 @@ fails, the rollback deletes the log with the rest of the stack. To keep it, depl
 `cdk deploy` creates one CloudFormation stack per model, named after it
 (`strands-decider-e2b-gemma4-v2-2611-lambda` for the default). An `s3://` checkpoint's stack is
 named after the last part of its prefix with 8 hex digits of the URI's sha256 after it, so that
-checkpoints of one name in different places get stacks of their own. The stack holds the following
-resources:
+checkpoints of one name in different places get stacks of their own, and with `model-` before it
+if it starts with a digit. The stack holds the following resources:
 
 1. The image, built from `Dockerfile` for `linux/arm64` by a CodeBuild project
    ([deploy-time-build](https://github.com/cdklabs/deploy-time-build)) on its `XLARGE` instance,
@@ -156,8 +156,9 @@ Every setting is a CDK context value. Change it in `cdk.json`, or pass `-c key=v
 | `model_digest` | empty | The checkpoint's manifest digest ([What the build does](#what-the-build-does)). The build refuses a checkpoint with another. |
 | `max_request_tokens` | `16384` | The most tokens one request may forward, the state once plus every question; `0` for no limit ([Limits](#limits)). |
 
-`cdk deploy` rebuilds the image only when a setting changes, so to serve new files under the same
-branch or `s3://` prefix, deploy with their commit as `model_revision` or their `model_digest`.
+`cdk deploy` rebuilds the image when the source or the `model`, `model_revision` or `model_digest`
+setting changes, not when the files behind a branch or an `s3://` prefix do. To serve new files
+there, set `model_revision` to their commit or `model_digest` to their digest.
 
 ## What the build does
 
@@ -269,9 +270,9 @@ with a mean absolute probability difference of 0.0104.
   the 137-question request, in a build with the f16 vision tower, ran past the timeout on
   Graviton2. No request with a state longer than about 8,000 tokens has been timed.
 - Every limit is checked before any image is decoded or any token is run. Through the Function
-  URL, a request that breaks one, or carries an image that cannot be read, gets a 422 that says
-  why, and anything else is a 500. A direct invocation of such a request fails with a function
-  error that says why.
+  URL, an invalid request, one over a limit, or one with an image that cannot be read gets a 422
+  that says why, and a failure in the function gets a 500. A direct invocation fails with a
+  function error in each case.
 - A Function URL request is at most 6 MB, base64 images included.
 - An execution environment serves one request at a time. Lambda scales by adding environments.
 - SnapStart is not offered. It has not been measured with a load that reads 5 GB from a lazily
@@ -284,10 +285,10 @@ npx cdk destroy                      # the default model
 npx cdk destroy -c model=<the model>  # any other model you deployed
 ```
 
-This deletes everything that model's
-`cdk deploy` created: the function, its versions, the alias and Function URL, the log groups, the
-ECR repository with the image, the CodeBuild project and the roles. deploy-time-build's trigger
-function can write to its log group once more while it handles its own deletion, which leaves that
+This deletes everything that model's `cdk deploy` created: the function, its versions, the alias
+and Function URL, the log groups, the ECR repository with the image, the CodeBuild project and the
+roles. deploy-time-build's trigger function can write to its log group once more while it handles
+its own deletion, which leaves that
 group behind (`/aws/lambda/*-DeployTimeBuildCustomRes-*`, at most a few hundred KB).
 
 A stack that an earlier version of this app deployed for a v1 model checkpoint is deleted the same

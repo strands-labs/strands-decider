@@ -111,5 +111,6 @@ test("a stack is named after its model, and checkpoints of one name in different
   assert.notEqual(a, b);
   assert.match(a, /^e2b-[0-9a-f]{8}-lambda$/);
   assert.equal(stackNameFor("s3://b1/teamA/e2b"), a);
+  assert.match(stackNameFor("s3://b1/ckpts/20261101/"), /^model-20261101-[0-9a-f]{8}-lambda$/);
   assert.throws(() => stackNameFor(""), /set the model/);
 });

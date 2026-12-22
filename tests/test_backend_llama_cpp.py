@@ -1,5 +1,5 @@
-"""The llama.cpp backend without llama.cpp: its pixels against the core's pixel goldens, and what
-reaches a stand-in for the shim's C API. tests/test_llama_cpp_shim.py runs the real library.
+"""The llama.cpp backend without llama.cpp: what reaches a stand-in for the shim's C API.
+tests/test_llama_cpp_shim.py runs the real library.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ from strands_decider.core import (
     resized_size,
 )
 
-pytest.importorskip("PIL.Image")
 SOFT = CONTROL_TOKEN_IDS["<|image|>"]
 N_EMBD, N_EMBD_INP = 6, 4
 

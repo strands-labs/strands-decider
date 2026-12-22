@@ -48,8 +48,8 @@ awscurl --service lambda --region <region> -X POST -H 'content-type: application
 ```
 
 The URL only accepts SigV4-signed requests from principals with
-`lambda:InvokeFunctionUrl` and `lambda:InvokeFunction`. Direct `aws lambda invoke` works too, with the
-request as the event payload.
+`lambda:InvokeFunctionUrl` and `lambda:InvokeFunction`. Direct `aws lambda invoke`
+works too, with the request as the event payload.
 
 ## CDK context knobs
 

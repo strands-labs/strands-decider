@@ -25,17 +25,19 @@ const MODEL_NEEDED = "set the model: -c model=<Hub id, or s3://bucket/prefix/>";
  * digit or hyphen replaced by a hyphen, and `-lambda` after it.
  * StrandsAgents/strands-decider-E2B-gemma4-v2-2611 -> strands-decider-e2b-gemma4-v2-2611-lambda.
  * An s3:// checkpoint's name is its last path part with 8 hex digits of the URI's sha256, so that
- * checkpoints of one name under different prefixes or buckets get stacks of their own.
+ * checkpoints of one name under different prefixes or buckets get stacks of their own. A name that
+ * would start with a digit, such as a dated directory's, gets `model-` before it.
  */
 export function stackNameFor(model: string): string {
   if (!model) throw new Error(MODEL_NEEDED);
   const trimmed = model.replace(/\/+$/, "");
   let base = trimmed.split("/").pop() ?? "";
   if (trimmed.startsWith("s3://")) base += `-${createHash("sha256").update(trimmed).digest("hex").slice(0, 8)}`;
-  const name = base
+  const slug = base
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "");
+  const name = /^[0-9]/.test(slug) ? `model-${slug}` : slug;
   if (!/^[a-z][a-z0-9-]{0,120}$/.test(name)) {
     throw new Error(`${model}: cannot make a CloudFormation stack name (a letter, then letters, digits, hyphens) from it`);
   }

@@ -27,7 +27,7 @@ def test_an_s3_checkpoint_is_the_files_directly_under_its_prefix(
         "ckpt/e2b/config.json": b"{}",
         "ckpt/e2b/model.safetensors": b"w",
         "ckpt/e2b/sub/x": b"no",
-        "ckpt/other/model.safetensors": b"no",
+        "ckpt/e4b/extra.json": b"no",
     }
 
     class Client:
