@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 # The tensors llama.cpp reads lazily, a few rows per batch: Gemma 4 E2B's and E4B's per-layer
-# embedding table, half of E2B's file.
+# embedding table.
 _LAZY_TENSORS = ("per_layer_token_embd.weight",)
 
 
@@ -26,8 +26,8 @@ def is_audio_key(key: str) -> bool:
 def vision_only(src: Path, dst: Path) -> None:
     """The converter's mmproj without its audio tower: the vision tower and its projection byte
     for byte, and every key but the audio ones, `general.size_label` recomputed from the tensors
-    left, as the converter computes it. mtmd loads every encoder in the file, and E2B's 0.6 GB
-    audio tower does not fit beside the vision tower on Lambda."""
+    left, as the converter computes it. mtmd loads every encoder in the file, and the audio tower
+    does not fit beside the vision tower on Lambda."""
     import gguf
 
     reader = gguf.GGUFReader(src)

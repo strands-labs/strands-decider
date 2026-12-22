@@ -40,7 +40,7 @@ from strands_decider.core.config import IMAGE
 
 _QUANT = "Q8_0"
 # The decoder and the vision tower must leave the function room for llama.cpp's buffers, Python and
-# a request's state within Lambda's 10,240 MB: E2B's are 4.95 GB and, at q8_0, 0.23 GB.
+# a request's state within Lambda's 10,240 MB.
 _MAX_BYTES = 6_000_000_000
 _FILES = ("readout.safetensors", "decision_config.json", "tokenizer.json", "processor_config.json")
 

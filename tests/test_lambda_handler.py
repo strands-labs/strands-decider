@@ -115,14 +115,16 @@ def load(tmp_path, monkeypatch):
             monkeypatch.delenv(key, raising=False)
         for key, value in env.items():
             monkeypatch.setenv(key, value)
-        monkeypatch.delitem(sys.modules, "handler", raising=False)
+        for name in ("handler", "model"):
+            monkeypatch.delitem(sys.modules, name, raising=False)
         dropped.clear()
         return importlib.import_module("handler")
 
     load.backends = backends  # type: ignore[attr-defined]
     load.dropped = dropped  # type: ignore[attr-defined]
     yield load
-    sys.modules.pop("handler", None)
+    for name in ("handler", "model"):
+        sys.modules.pop(name, None)
 
 
 def url_event(method: str, path: str, body=None, *, raw: str | None = None, b64: bool = False):

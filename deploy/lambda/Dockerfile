@@ -74,7 +74,7 @@ RUN pip install --target "${LAMBDA_TASK_ROOT}" numpy==2.5.4 tokenizers==0.23.2 p
       --no-deps /tmp/strands-decider \
     && rm -rf /tmp/strands-decider
 COPY --from=llama /build/libdecider.so ${LAMBDA_TASK_ROOT}/
-COPY deploy/lambda/function/handler.py ${LAMBDA_TASK_ROOT}/
+COPY deploy/lambda/function/handler.py deploy/lambda/function/model.py ${LAMBDA_TASK_ROOT}/
 # numpy's OpenBLAS would start a thread per core beside llama's OpenMP threads.
 ENV OPENBLAS_NUM_THREADS=1
 CMD ["handler.handler"]

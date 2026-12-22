@@ -94,9 +94,9 @@ export class DeciderFunctionStack extends Stack {
     const s3 = parseS3Checkpoint(model);
     const digest = String(ctx("model_digest"));
     if (digest && !/^[0-9a-f]{64}$/.test(digest)) throw new Error(`model_digest must be a sha256, not ${digest}`);
-    // The slowest request measured under the default finished inside the function's 15-minute
-    // timeout on Graviton2, the slowest host Lambda gives; a larger one gets a 422 naming its size
-    // before any work (README.md, Limits). Digits only, since Number("") is 0, which lifts the limit.
+    // The default keeps the slowest request measured within the function's timeout, and a larger
+    // one gets a 422 naming its size before any work (README.md, Limits). Digits only, since
+    // Number("") is 0, which lifts the limit.
     const maxRequestTokens = String(ctx("max_request_tokens"));
     if (!/^\d+$/.test(maxRequestTokens)) {
       throw new Error(`max_request_tokens must be a whole number, 0 for no limit, not ${JSON.stringify(maxRequestTokens)}`);
@@ -137,7 +137,7 @@ export class DeciderFunctionStack extends Stack {
       );
     }
     // deploy-time-build builds on a SMALL instance. The conversion holds the checkpoint on disk and
-    // its BF16 GGUF in memory (9.3 GB at E2B), so its project gets an XLARGE one, with a name that
+    // its BF16 GGUF in memory, so its project gets an XLARGE one, with a name that
     // starts with the stack's, and its log group belongs to the stack, as does the build trigger's,
     // so that `cdk destroy` deletes them.
     const projects = this.node.children.filter(

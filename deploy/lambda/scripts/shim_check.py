@@ -4,7 +4,7 @@
 
 SRC is the patched llama.cpp source (its convert_hf_to_gguf.py and gguf-py), LIB the shim
 (`libdecider.so`) built against it. It needs torch, transformers, safetensors, sentencepiece and
-Pillow, and no GPU or download, and takes about a minute. The Lambda image build runs it on the
+Pillow, and no GPU or download. The Lambda image build runs it on the
 image's own library; tests/test_llama_cpp_shim.py runs it too.
 
 The checkpoint (tiny_checkpoint.py) is converted with the image build's converter and its

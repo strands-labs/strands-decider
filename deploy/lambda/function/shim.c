@@ -95,7 +95,7 @@ static void sd_override_int(struct llama_model_kv_override * o, const char * key
 }
 
 // Load a Gemma 4 GGUF, mapped, and give its hidden size and its input embedding size (an image
-// row's). The per-layer embedding table, half of E2B's weights, is read lazily
+// row's). The per-layer embedding table is read lazily
 // (LLAMA_LAZY_MODE_ON): only the rows of a batch's tokens, from the mapped file, never a copy of
 // the whole table. NULL on failure, and for a GGUF whose general.architecture is not gemma4: the
 // overrides name gemma4's keys, and another architecture would ignore them and run causally.

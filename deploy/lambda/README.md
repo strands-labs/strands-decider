@@ -228,7 +228,7 @@ in one request takes much less time than asking them in separate requests.
 Max Memory Used, which counts the page cache, was 8,388 MB on every one of 75 requests, the
 16,384-token ones and those with four images included, 1.8 GB under the 10,240 MB limit. That
 figure is the environment's peak while it loads, when it reads the whole model file. Afterwards
-the handler drops the per-layer embedding table, 2.5 GB of the decoder's file of which a request
+the function drops the per-layer embedding table, 2.5 GB of the decoder's file of which a request
 reads a few rows, from the page cache. With the table kept, and the f16 vision tower, a prompt of
 8,131 tokens with four images reached 10,077 MB, and requests were no faster (2.9 s at 250 tokens
 on Graviton2, against 2.3 s with the table dropped).
@@ -271,7 +271,7 @@ with a mean absolute probability difference of 0.0104.
 - A Function URL request is at most 6 MB, base64 images included.
 - An execution environment serves one request at a time. Lambda scales by adding environments.
 - SnapStart is not offered. It has not been measured with a load that reads 5 GB from a lazily
-  loaded image, and the handler's page-cache drop assumes the environment read the files itself.
+  loaded image, and the function's page-cache drop assumes the environment read the files itself.
 
 ## Deleting it
 
