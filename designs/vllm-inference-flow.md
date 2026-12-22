@@ -107,14 +107,9 @@ Effect: every question of the same request produces an identical state digest, s
 
 ## 5. Decoder forward pass with the prefix_bidir split
 
-`StrandsDeciderForConditionalGeneration` registers Gemma 4's multimodal processor (`Gemma4MultiModalProcessor`), so vLLM knows how to turn `multi_modal_data["image"]` into vision-tower inputs; the vision tower and multi-modal projector weights flow through `super().load_weights` alongside the text weights. Sliding windows are stripped (`_without_sliding_windows`), then it declares `PrefixBidirModelState` as its model state class. The 12B v2 checkpoint uses `Gemma4UnifiedForConditionalGeneration`, a distinct vLLM class not yet subclassed by this plugin; `settings.py` refuses it with a clear message, and the transformers backend is the current path for 12B.
+`StrandsDeciderForConditionalGeneration` subclasses Gemma 4's vLLM model with a few swaps: it opts into Gemma's image processor (so vLLM can turn image inputs into vision-tower inputs), loads the vision + projector weights alongside text, and strips Gemma's sliding-window attention so attention is full over the whole sequence. 12B uses a different Gemma class we haven't subclassed, so `settings.py` refuses it at startup; use the transformers backend for 12B.
 
-For each step, `PrefixBidirModelState.prepare_attn` looks up each batch row's S, and `planning.plan_segments` splits the step's query rows into:
-
-- `bidir` segments: state queries `[c, S)` attending to keys `[0, S)`, and question queries `[max(c, S), L)` attending to keys `[0, L)`. Both run non-causally. Image `<|image|>` placeholder spans live in the prefix, so they are covered by the bidir segment without any extra plumbing.
-- `causal` segments: any row without an S, or a row that only computes the final token (an exact cache-hit repeat whose mask is already causal).
-
-The split is attached to every attention metadata object in the step. `_FlashImpl.forward` (on Hopper) and `_TritonImpl.forward` (on Ampere / Ada, or when `--attention-backend TRITON_ATTN` is set on Hopper) then run the backend's kernel twice per layer over the same paged KV cache — once non-causal with the bidir segments, once causal with the causal segments — slicing `query`/`output` by row indices and stitching results back. Both backends set `forward_includes_kv_cache_update = False`: keys and values are written in a separate op before attention reads them, so two reads on one cache are correct. The split logic is backend-agnostic; only the metadata dataclass and the kernel vLLM dispatches to differ. Any other backend (xFormers, FlashInfer, …) is refused at state init.
+The model installs a custom attention plan ("prefix-bidir split"). Normal decoders do causal attention everywhere — every position only sees the past. We need the state + image rows to attend bidirectionally (every state token sees every other state token), and the question/answer rows to stay causal. So for each step, we tag each row as `bidir` or `causal`, and the attention kernel runs twice per layer — once non-causally over the bidir rows, once causally over the causal rows — stitched back together. Same logic on FlashAttention (H100) and Triton (A100 / L4 / L40S); only the kernel vLLM dispatches to differs.
 
 ## 6. Readout (model, not core)
 
