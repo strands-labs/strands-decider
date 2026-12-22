@@ -65,7 +65,7 @@ flowchart LR
 
 ## 0. Plugin opt-in
 
-The `vllm.general_plugins` entry point that points at `strands_decider.vllm:register` ships on the base distribution, so vLLM would otherwise auto-run `register()` for any process that has vLLM installed — even one that never touches strands-decider. `register()` is therefore gated on `STRANDS_DECIDER_VLLM_PLUGIN=1` and is a no-op otherwise. The `serve-vllm` Typer command and `python -m strands_decider.vllm` both set that var before importing vLLM; env vars inherit into vLLM's worker subprocesses, so the engine and every worker install the monkey-patches together. Callers using `strands_decider.vllm` as a library have to set the var themselves before importing `vllm`.
+We gate vLLM plugin registration behind `STRANDS_DECIDER_VLLM_PLUGIN=1` so `register()` is a no-op for any process that has vLLM installed but doesn't want our patches. `strands-decider serve-vllm` and `python -m strands_decider.vllm` set it for you before importing vLLM — the env var inherits into every worker subprocess, so the engine and workers install the two plugin hooks (the `EngineCore` validation patch and the prefix-bidir model state) together. Library callers using `strands_decider.vllm` directly have to set the var themselves before importing `vllm`.
 
 ## 1. Routing
 
