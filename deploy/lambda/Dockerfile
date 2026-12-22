@@ -1,78 +1,62 @@
-# AWS Lambda image for strands-decider (README.md): the torso as a GGUF that llama.cpp runs,
-# and the rest in the package's torch-free HiddenStateEngine. `cdk deploy` builds it; by hand, from
-# the repository root:
-#   docker build --platform linux/arm64 -f deploy/lambda/Dockerfile --build-arg MODEL=<Hub id> .
-# Every stage is the Lambda base image, so what is built links against the libraries it runs on.
-ARG BASE=public.ecr.aws/lambda/python:3.12
+# AWS Lambda image for strands-decider (README.md): a model checkpoint with a decision_config.json,
+# its decoder as a Q8_0 GGUF and its vision tower as an mmproj GGUF that llama.cpp runs, behind
+# the torch-free core (strands_decider.core) and its llama.cpp backend
+# (strands_decider.backends.llama_cpp). `cdk deploy` builds it; by hand, from the repository root:
+#   docker build --platform linux/arm64 -f deploy/lambda/Dockerfile \
+#     --build-arg MODEL=<Hub id> .
+# An s3:// checkpoint builds only in CodeBuild, whose credentials endpoint the build secret names.
+# Every stage is the Lambda base image, pinned by digest, so what is built links against the
+# libraries it runs on.
+ARG BASE=public.ecr.aws/lambda/python:3.12@sha256:21c21867e3c999a5b9471c16e089bb44a4da0e4e4104a26056799dacadeac278
 
-# llama.cpp, static, and the shim linked against it into one library, with mtmd, llama.cpp's
-# multimodal library, for an image built with vision on.
+# llama.cpp at the commit in LLAMA_CPP_REV, fetched by its hash, which git checks the source
+# against, with patches/ applied, each checked first, so the build fails at a patch that does not
+# apply; static, with mtmd, its multimodal library; and the shim linked against it into one
+# library, for every Graviton Lambda runs: the build fails if the library is not arm64 or holds an
+# instruction Graviton2 lacks (scripts/build_native.sh).
 FROM ${BASE} AS llama
-RUN dnf -y install cmake gcc gcc-c++ git && dnf clean all
-# The llama.cpp commit this image was tested with, fetched by its hash, which git checks the
-# source against.
-ARG LLAMA_CPP_REV=6184e92c57dcd34de8a3e381d7641a5e75250d5f
-WORKDIR /llama
-RUN git init -q . && git fetch -q --depth 1 https://github.com/ggml-org/llama.cpp "${LLAMA_CPP_REV}" \
-    && git checkout -q FETCH_HEAD && test "$(git rev-parse HEAD)" = "${LLAMA_CPP_REV}" && rm -rf .git
-# armv8.2-a+fp16+dotprod, without i8mm: Lambda runs arm64 functions on Graviton2, 3 and 4, a
-# SnapStart snapshot taken on one restores on any, and an i8mm instruction kills the process on
-# Graviton2. The build fails if the library has one.
-RUN cmake -S . -B /build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-      -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DGGML_NATIVE=OFF \
-      -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod -DLLAMA_CURL=OFF \
-    && cmake --build /build --target llama llama-quantize mtmd -j"$(nproc)"
-COPY deploy/lambda/function/shim.c /build/
-# --no-undefined: a symbol no archive defines fails the build, not the function's first load.
-RUN gcc -O3 -fPIC -shared -o /build/libdecider.so /build/shim.c \
-      -Iinclude -Iggml/include -Itools/mtmd -Wl,--no-undefined \
-      -Wl,--start-group /build/tools/mtmd/libmtmd.a /build/vendor/hash/libvendor-hash.a \
-      /build/src/libllama.a /build/ggml/src/libggml*.a -Wl,--end-group \
-      -fopenmp -lstdc++ -lm \
-    && objdump -d /build/libdecider.so > /build/libdecider.s \
-    && if grep -q smmla /build/libdecider.s; then echo "i8mm in libdecider.so" >&2; exit 1; fi
+RUN dnf -y install cmake gcc gcc-c++ git binutils && dnf clean all
+COPY deploy/lambda/LLAMA_CPP_REV /opt/lambda/
+COPY deploy/lambda/patches /opt/lambda/patches
+COPY deploy/lambda/function/shim.c /opt/lambda/function/
+COPY deploy/lambda/scripts/build_native.sh /opt/lambda/scripts/
+RUN sh /opt/lambda/scripts/build_native.sh /llama /build --lambda && rm -rf /llama/.git
 
-# The model: the LoRA folded into the torso (torch, on CPU), converted to GGUF and quantized.
+# The model: the checkpoint converted by llama.cpp's own converter (scripts/build_artifact.py),
+# which needs torch, on CPU. Before it, scripts/shim_check.py converts a tiny random checkpoint and
+# runs it in the image's own library against transformers: the build fails if the conversion, the
+# mask, state reuse, image rows or answers are not the reference's.
 FROM ${BASE} AS model
 # llama-quantize, like ggml's CPU backend everywhere, uses OpenMP; the base image has no libgomp.
 RUN dnf -y install libgomp && dnf clean all
 ENV PIP_NO_CACHE_DIR=1 HF_HOME=/tmp/hf
-WORKDIR /opt/strands-decider
-COPY pyproject.toml README.md LICENSE ./
-COPY src ./src
-# The versions this image was tested with; torch and torchvision from the CPU index, which has no
-# CUDA libraries.
-RUN pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cpu \
-    && SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0+lambda pip install . transformers==5.20.2
-# llama.cpp's source, for its converter, and its quantizer.
+# The versions this image was tested with; torch from its CPU index, which has no CUDA libraries.
+RUN pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu \
+    && pip install numpy==2.5.4 safetensors==0.8.0 sentencepiece==0.2.1 transformers==5.20.2 \
+      "protobuf>=4.21,<5" pyyaml==6.0.3 tqdm==4.70.1 tokenizers==0.23.2 pillow==13.0.0 \
+      pydantic==2.14.3 boto3==1.43.127
 COPY --from=llama /llama /llama
 COPY --from=llama /build/bin/llama-quantize /usr/local/bin/
-COPY deploy/lambda/scripts/prepare_model.py ./
+COPY --from=llama /build/libdecider.so /opt/libdecider.so
+COPY src /opt/strands-decider/src
+COPY deploy/lambda/scripts /opt/scripts
+ENV PYTHONPATH=/opt/strands-decider/src
+RUN python /opt/scripts/shim_check.py --llama-cpp /llama --lib /opt/libdecider.so
 ARG MODEL
 ARG MODEL_REVISION=main
-# true adds the base model's vision tower, as an mmproj GGUF, for requests with images.
-ARG VISION=false
-# The weights' precision (README.md, Precision): the decoder q8_0 or f16, the vision tower f16 or f32.
-ARG DECODER_PRECISION=q8_0
-ARG VISION_PRECISION=f16
-# Each step deletes what the next does not read: the downloads and the merged torso are about
-# 4.5 and 3.8 GB. The GGUFs are written to memory (/tmp/gguf): written to Docker's storage in
-# CodeBuild, the converter's write fails with "Not enough free space" with hundreds of GB free.
-RUN --mount=type=tmpfs,target=/tmp/gguf \
-    case "${DECODER_PRECISION}/${VISION_PRECISION}" in q8_0/f16|q8_0/f32|f16/f16|f16/f32) ;; \
-      *) echo "DECODER_PRECISION q8_0 or f16, VISION_PRECISION f16 or f32" >&2; exit 1;; esac \
-    && python prepare_model.py "${MODEL}" "${MODEL_REVISION}" /tmp/out "${VISION}" "${DECODER_PRECISION}" \
-    && mkdir /model \
-    && if [ "${VISION}" = true ]; then \
-      python /llama/convert_hf_to_gguf.py /tmp/out/vision --mmproj --outtype "${VISION_PRECISION}" \
-        --outfile /tmp/gguf/vision.gguf && mv /tmp/gguf/vision.gguf /model/; fi \
-    && rm -rf /tmp/hf \
-    && python /llama/convert_hf_to_gguf.py /tmp/out/torso --outtype f16 --outfile /tmp/gguf/torso.gguf \
-    && rm -rf /tmp/out/torso && mv /tmp/out/assets /model/ \
-    && if [ "${DECODER_PRECISION}" = q8_0 ]; then \
-      llama-quantize /tmp/gguf/torso.gguf /model/decider.gguf Q8_0; \
-    else mv /tmp/gguf/torso.gguf /model/decider.gguf; fi \
-    && rm -rf /tmp/out \
+# The sha256 of the checkpoint's manifest (README.md, What the build does), to refuse any other.
+ARG MODEL_DIGEST=
+# The checkpoint goes to the container's disk and the BF16 GGUF to memory (/tmp/gguf): written to
+# Docker's storage in CodeBuild, the converter's write fails with "Not enough free space" with
+# hundreds of GB free. Both are gone when the step ends. An s3:// checkpoint is read with the
+# credentials the secret's endpoint gives (the CodeBuild project's role), so no layer holds them.
+RUN --mount=type=secret,id=aws_container_credentials_uri --mount=type=tmpfs,target=/tmp/gguf \
+    if [ -s /run/secrets/aws_container_credentials_uri ]; then \
+      export AWS_CONTAINER_CREDENTIALS_RELATIVE_URI="$(cat /run/secrets/aws_container_credentials_uri)"; fi \
+    && python /opt/scripts/build_artifact.py "${MODEL}" /model \
+      --revision "${MODEL_REVISION}" --expect-digest "${MODEL_DIGEST}" --llama-cpp /llama \
+      --quantize /usr/local/bin/llama-quantize --work /tmp/build --gguf-tmp /tmp/gguf \
+    && rm -rf /tmp/build /tmp/hf \
     && chmod -R a+rX /model  # Lambda runs the function as a user other than root
 
 FROM ${BASE}
@@ -80,16 +64,17 @@ RUN dnf -y install libgomp && dnf clean all
 COPY --from=model /model /opt/model
 COPY pyproject.toml README.md LICENSE /tmp/strands-decider/
 COPY src /tmp/strands-decider/src
-# What HiddenStateEngine imports (Pillow decodes images), then the package without its
-# dependencies, which include torch.
+# What the core and the backend import (pydantic checks requests, Pillow reads and decodes
+# images, safetensors reads the readout), then the package without its dependencies, which
+# include torch.
 ENV PIP_NO_CACHE_DIR=1
-RUN pip install --target "${LAMBDA_TASK_ROOT}" \
-      pydantic==2.14.0 numpy==2.5.3 tokenizers==0.23.2 safetensors==0.8.0 pillow==12.0.0 \
+RUN pip install --target "${LAMBDA_TASK_ROOT}" numpy==2.5.4 tokenizers==0.23.2 pillow==13.0.0 \
+      pydantic==2.14.3 safetensors==0.8.0 \
     && SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0+lambda pip install --target "${LAMBDA_TASK_ROOT}" \
       --no-deps /tmp/strands-decider \
     && rm -rf /tmp/strands-decider
 COPY --from=llama /build/libdecider.so ${LAMBDA_TASK_ROOT}/
-COPY deploy/lambda/function/handler.py deploy/lambda/function/backend.py ${LAMBDA_TASK_ROOT}/
+COPY deploy/lambda/function/handler.py deploy/lambda/function/model.py ${LAMBDA_TASK_ROOT}/
 # numpy's OpenBLAS would start a thread per core beside llama's OpenMP threads.
 ENV OPENBLAS_NUM_THREADS=1
 CMD ["handler.handler"]

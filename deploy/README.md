@@ -18,10 +18,11 @@ removes it. See
 
 ## AWS Lambda
 
-Serverless, on arm64 CPUs: no GPU, no instance to reserve, nothing standing between requests.
-One CDK stack builds an image with the 2B Qwen3.5 model in it, quantized for llama.cpp, in AWS
-CodeBuild, and creates a function behind an IAM-authenticated Function URL; requests take
-seconds. With `-c vision=true`, it answers over images too. See [lambda/README.md](lambda/README.md).
+Serverless, on arm64 CPUs, with no GPU and no instance to reserve. One CDK stack converts a model
+checkpoint with a `decision_config.json`, by default the Gemma 4 E2B model, for llama.cpp in AWS
+CodeBuild, builds an image with it, and creates a function behind an IAM-authenticated Function
+URL. It answers over text and images, and requests take seconds. v1 model checkpoints are not
+supported. See [lambda/README.md](lambda/README.md).
 
 ## AWS Lambda Managed Instances GPU (preview)
 

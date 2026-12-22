@@ -1,10 +1,11 @@
 # Lambda
 
 Serverless: no GPU, no instance to reserve, nothing standing between requests.
-The SDK's [`deploy/lambda/`](https://github.com/strands-labs/strands-decider/tree/main/deploy/lambda) CDK stack builds an arm64 image with the 2B Qwen3.5
-Decider baked in (LoRA merged into the torso, quantized to Q8_0 for
-[llama.cpp](https://github.com/ggml-org/llama.cpp)) and creates one Lambda
-function behind an IAM-authenticated Function URL. Requests take seconds.
+The SDK's [`deploy/lambda/`](https://github.com/strands-labs/strands-decider/tree/main/deploy/lambda) CDK stack builds an arm64 image with the Gemma 4 E2B
+Decider (`StrandsAgents/strands-decider-E2B-gemma4-v2-2611`) baked in, its decoder and vision
+tower quantized to Q8_0 for [llama.cpp](https://github.com/ggml-org/llama.cpp), and creates one
+Lambda function behind an IAM-authenticated Function URL. Requests take seconds. The stack serves
+model checkpoints with a `decision_config.json`; v1 model checkpoints are not supported.
 
 - **When to pick it:** triage, moderation, routing queues, batch scoring,
   pre-action checks — decisions that can wait seconds, at volumes where a
@@ -24,7 +25,9 @@ npx cdk deploy
 ```
 
 CDK builds the image in CodeBuild (~10 min) and publishes the function. The
-Function URL is in `cdk deploy`'s outputs.
+Function URL is in `cdk deploy`'s outputs. The first requests after a deploy
+can take minutes while the function reads its 5.2 GB of model files, so call
+`GET /health` until it answers before you send traffic.
 
 ## Call it
 
@@ -36,15 +39,17 @@ awscurl --service lambda --region <region> -X POST -H 'content-type: application
 ```
 
 ```json
-{"model": "strands-decider-2B-qwen3.5-v1-2610-q8_0",
- "answers": {"is_urgent": {"type": "noul", "noul": 0.8634}},
- "usage": {"input_tokens": 86, "output_tokens": 1},
- "latency_ms": 1033.72}
+{
+  "model": "strands-decider-E2B-gemma4-v2-2611-q8_0",
+  "answers": {"is_urgent": {"type": "noul", "noul": 0.9266}},
+  "usage": {"input_tokens": 100, "output_tokens": 1},
+  "latency_ms": 993.18
+}
 ```
 
 The URL only accepts SigV4-signed requests from principals with
-`lambda:InvokeFunctionUrl`. Direct `aws lambda invoke` works too, with the
-request as the event payload.
+`lambda:InvokeFunctionUrl` and `lambda:InvokeFunction`. Direct `aws lambda invoke`
+works too, with the request as the event payload.
 
 ## CDK context knobs
 
@@ -52,22 +57,19 @@ Set in `cdk.json`, or pass `-c key=value` to `cdk deploy`:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `model` | `StrandsAgents/strands-decider-2B-qwen3.5-v1-2610` | Any Qwen3.5 Decider Hub id; names the stack. |
-| `model_revision` | `main` | Pin to a release tag (`YYMMDD`) for reproducibility. |
-| `snapstart` | `false` | `true` → ~6 s cold starts instead of up to 30 s; ~$39.50/month for the snapshot cache. |
-| `vision` | `false` | `true` adds the base model's vision tower so requests may carry `images`. |
-| `image_long_side` | `448` | Longest side an image is scaled to before token-gridding. |
-| `decoder_precision` / `vision_precision` | `q8_0` / `f16` | `f16` / `f32` is closer to torch fp32, slower. |
-| `max_request_tokens` | `24576` | Cap on one request's state-plus-questions tokens. |
+| `model` | `StrandsAgents/strands-decider-E2B-gemma4-v2-2611` | A model checkpoint with a `decision_config.json`: a Hub id, or an `s3://bucket/prefix/` URI; names the stack. |
+| `model_revision` | `main` | The Hub revision; a commit pins the deploy. |
+| `model_digest` | empty | The checkpoint's manifest digest; the build refuses any other. |
+| `max_request_tokens` | `16384` | Cap on one request's state-plus-questions tokens; `0` for no limit. |
 
 ## Delete it
 
 ```bash
-npx cdk destroy                    # the default model
-npx cdk destroy -c model=<Hub id>  # any other deployed model
+npx cdk destroy                       # the default model
+npx cdk destroy -c model=<the model>  # any other deployed model
 ```
 
-Removes the function, versions, snapshots, log group, ECR repo, CodeBuild
+Removes the function, its versions, the log groups, ECR repo, CodeBuild
 project, and IAM roles.
 
 ## Lambda Managed Instances (GPU)
@@ -132,5 +134,5 @@ to drop their retained cost.
 
 ## See also
 
-- **CPU stack:** [`deploy/lambda/`](https://github.com/strands-labs/strands-decider/tree/main/deploy/lambda) — [full README](https://github.com/strands-labs/strands-decider/blob/main/deploy/lambda/README.md). Exhaustive measurements, precision notes, image-size tradeoffs, cost breakdown, and debugging.
+- **CPU stack:** [`deploy/lambda/`](https://github.com/strands-labs/strands-decider/tree/main/deploy/lambda) — [full README](https://github.com/strands-labs/strands-decider/blob/main/deploy/lambda/README.md). Measurements, limits, cost, the image build's checks, and debugging.
 - **GPU stack:** [`deploy/lambda-gpu/`](https://github.com/strands-labs/strands-decider/tree/main/deploy/lambda-gpu) — [full README](https://github.com/strands-labs/strands-decider/blob/main/deploy/lambda-gpu/README.md). CDK context knobs, capacity-provider wiring, image-build caveats.
