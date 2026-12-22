@@ -287,7 +287,6 @@ function can write to its log group once more while it handles its own deletion,
 group behind (`/aws/lambda/*-DeployTimeBuildCustomRes-*`, at most a few hundred KB).
 
 A stack that an earlier version of this app deployed for a v1 model checkpoint is deleted the same
-way, for example with `npx cdk destroy -c model=StrandsAgents/strands-decider-2B-qwen3.5-v1-2610`.
-That stack did not own the log groups CodeBuild and the trigger function write to, so they stay:
-`/aws/codebuild/ContainerImageBuildArm64*` and `/aws/lambda/*-DeployTimeBuildCustomRes-*`, at most a
-few hundred KB each.
+way, with `npx cdk destroy -c model=<its model>`. That stack did not own the log groups CodeBuild
+and the trigger function write to, so they stay: `/aws/codebuild/ContainerImageBuildArm64*` and
+`/aws/lambda/*-DeployTimeBuildCustomRes-*`, at most a few hundred KB each.
