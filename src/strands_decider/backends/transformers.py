@@ -28,8 +28,9 @@ _ARCHITECTURES = {
     "gemma4": "Gemma4ForConditionalGeneration",
     "gemma4_unified": "Gemma4UnifiedForConditionalGeneration",
 }
-# CPU runs float32: bf16 is 3 to 4 times slower on CPUs without bf16 instructions (E2B with an
-# image on 16 EPYC 7R13 cores: 1.8 s against 6.5 s). CUDA runs bf16, the reference precision.
+# CPU runs float32 unless _cpu_has_bf16: without bf16 instructions, bf16 is 3 to 4 times slower
+# (E2B with an image on 16 EPYC 7R13 cores: 1.8 s against 6.5 s). CUDA runs bf16, the reference
+# precision.
 _DEVICE_DTYPES = {"cpu": torch.float32, "cuda": torch.bfloat16, "mps": torch.bfloat16}
 # The most tokens one question batch may hold, rows x (S + the longest question): each row
 # carries its own copy of the state's keys and values through every layer.
@@ -81,7 +82,13 @@ def load_backend(
     config.audio_config = None
     if processor is None:
         config.vision_config = None
-    torch_dtype = getattr(torch, dtype) if dtype else _DEVICE_DTYPES[torch.device(device).type]
+    device_type = torch.device(device).type
+    if dtype:
+        torch_dtype = getattr(torch, dtype)
+    elif device_type == "cpu" and _cpu_has_bf16():
+        torch_dtype = torch.bfloat16
+    else:
+        torch_dtype = _DEVICE_DTYPES[device_type]
     model = _from_pretrained(
         _ARCHITECTURES[config.model_type],
         path,
@@ -125,6 +132,11 @@ def _image_processor(path: str, model_type: str) -> Any:
     if model_type == "gemma4_unified":
         return transformers.Gemma4UnifiedImageProcessor.from_pretrained(path)
     return transformers.Gemma4ImageProcessorPil.from_pretrained(path)
+
+
+def _cpu_has_bf16() -> bool:
+    amx = torch.cpu._is_amx_tile_supported()  # noqa: SLF001
+    return amx or torch.cpu._is_avx512_bf16_supported()  # noqa: SLF001
 
 
 # Kept in the model's own dtype under `quantization`: the LM head, which shares its weight with

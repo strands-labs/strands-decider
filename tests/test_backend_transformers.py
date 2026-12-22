@@ -206,6 +206,24 @@ def test_a_checkpoint_the_backend_cannot_run_is_refused(tmp_path):
         load_backend(str(short))
 
 
+@pytest.mark.parametrize(
+    ("amx", "avx512_bf16", "dtype", "want"),
+    [
+        (False, False, None, torch.float32),
+        (True, False, None, torch.bfloat16),
+        (False, True, None, torch.bfloat16),
+        (True, True, "float32", torch.float32),
+        (False, False, "bfloat16", torch.bfloat16),
+    ],
+)
+def test_the_cpu_default_follows_bf16_instructions(e2b, monkeypatch, amx, avx512_bf16, dtype, want):
+    monkeypatch.setattr(torch.cpu, "_is_amx_tile_supported", lambda: amx)
+    monkeypatch.setattr(torch.cpu, "_is_avx512_bf16_supported", lambda: avx512_bf16)
+    backend = load_backend(str(e2b), dtype=dtype)
+    assert backend.model.dtype == want
+    assert backend.describe()["dtype"] == str(want).removeprefix("torch.")
+
+
 def test_a_state_split_and_cache_keep_the_whole_state():
     """transformers 5.23 slices each layer's mask whole, and a slice that dropped tokens would
     shift the split; the cache serves the state's keys and values ahead of each question batch."""
