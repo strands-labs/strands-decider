@@ -55,6 +55,50 @@ cutover behaviour).
   already installed (DLAMI ships them; stock AL2023 does not). The script passes `--device cuda`
   when `--device cuda` is requested and refuses to continue if `nvidia-smi` is missing.
 
+## Find capacity before you launch an instance
+
+Scarce GPU types (`p5.48xlarge`, `p4de.24xlarge`, sometimes `g6.48xlarge` /
+`g6e.48xlarge`) frequently come back `InsufficientInstanceCapacity` in the region the operator
+wants. [`scripts/reserve_capacity.py`](scripts/reserve_capacity.py) polls every region/AZ that
+offers the instance type by **attempting an On-Demand Capacity Reservation** — a dry-run only
+validates permissions, the real call is the only reliable capacity probe AWS offers — and the
+first success **holds** the capacity for you to launch into.
+
+Typical usage:
+
+```bash
+# wiring sanity: no capacity check, no billing
+uv run --project benchmark python skills/deploy-decider/scripts/reserve_capacity.py g6.48xlarge
+
+# live probe — stops on the first AZ with capacity and hands you the reservation id
+uv run --project benchmark python skills/deploy-decider/scripts/reserve_capacity.py p5.48xlarge \
+  --reserve --stop-on-first
+
+# narrower search (only these regions) and tighter poll interval
+uv run --project benchmark python skills/deploy-decider/scripts/reserve_capacity.py g6e.48xlarge \
+  --reserve --regions us-east-1 us-west-2 eu-central-1 --interval 30
+```
+
+Flags: `--reserve` (actually create reservations — **billable**), `--stop-on-first` (exit after
+one hit), `--interval` (seconds between rounds, default 60), `--count` (instances per
+reservation), `--regions` (override auto-detected list), `--workers` (parallel AZ probes).
+
+Billing and cleanup:
+
+- The moment a reservation becomes `active` it is **billed at the On-Demand rate**, whether you
+  launch into it or not. The script prints the cancel command for every held reservation on
+  exit; run it as soon as you've launched (or decided not to). The reservation will keep
+  billing silently otherwise.
+- Launching an instance into a held reservation: pass
+  `--capacity-reservation-specification 'CapacityReservationTarget={CapacityReservationId=cr-…}'`
+  to `aws ec2 run-instances` (or the equivalent to your launch tool), then cancel the
+  reservation once the instance is `running`.
+- IAM: the script needs `ec2:DescribeRegions`, `ec2:DescribeInstanceTypeOfferings`, and
+  `ec2:CreateCapacityReservation`; cancellation needs `ec2:CancelCapacityReservation`.
+
+Only use this when the normal `run-instances` path keeps failing on capacity. For an
+unconstrained region/AZ, just launch directly.
+
 ## Check whether an instance is already serving
 
 Run this first when you're not sure whether an instance already has strands-decider on it.
