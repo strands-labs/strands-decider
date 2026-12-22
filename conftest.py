@@ -25,3 +25,16 @@ def _deterministic():
         return
     torch.manual_seed(0)
     yield
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _cpu_without_bf16():
+    try:
+        import torch
+    except ModuleNotFoundError:
+        yield
+        return
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(torch.cpu, "_is_amx_tile_supported", lambda: False)
+        mp.setattr(torch.cpu, "_is_avx512_bf16_supported", lambda: False)
+        yield
