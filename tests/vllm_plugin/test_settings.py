@@ -1,4 +1,4 @@
-"""Text-only engine arguments, checkpoint refusals, and loopback defaults."""
+"""Engine arguments, checkpoint refusals, and loopback defaults."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ def test_engine_arguments_are_minimal_and_text_only(checkpoint):
         "text_config": {"use_bidirectional_attention": None},
     }
     assert engine.limit_mm_per_prompt == {"image": 0, "video": 0, "audio": 0}
+    assert config.max_images == 0
     assert (engine.dtype, engine.enable_chunked_prefill, engine.enable_prefix_caching) == (
         "bfloat16",
         False,
@@ -29,6 +30,41 @@ def test_engine_arguments_are_minimal_and_text_only(checkpoint):
     )
     assert (engine.logprobs_mode, engine.max_logprobs) == ("processed_logprobs", 255)
     assert engine.prefix_caching_hash_algo == "sha256"
+
+
+def test_image_checkpoint_raises_the_mm_cap(image_checkpoint):
+    config = settings(parser().parse_args(["serve", image_checkpoint]))
+    assert config.engine_args.limit_mm_per_prompt == {"image": 4, "video": 0, "audio": 0}
+    assert config.max_images == 4
+
+
+def test_image_checkpoint_honours_max_images(image_checkpoint):
+    config = settings(parser().parse_args(["serve", image_checkpoint, "--max-images", "1"]))
+    assert config.engine_args.limit_mm_per_prompt["image"] == 1
+    assert config.max_images == 1
+
+
+def test_text_checkpoint_ignores_max_images(checkpoint):
+    config = settings(parser().parse_args(["serve", checkpoint, "--max-images", "4"]))
+    assert config.max_images == 0
+    assert config.engine_args.limit_mm_per_prompt["image"] == 0
+
+
+def test_bad_image_processor_stops_the_server(image_checkpoint):
+    path = Path(image_checkpoint)
+    (path / "processor_config.json").write_text(
+        json.dumps(
+            {
+                "image_processor": {
+                    "patch_size": 14,
+                    "pooling_kernel_size": 3,
+                    "max_soft_tokens": 280,
+                }
+            }
+        )
+    )
+    with pytest.raises(SystemExit, match="can't take images here"):
+        settings(parser().parse_args(["serve", image_checkpoint]))
 
 
 @pytest.mark.parametrize(

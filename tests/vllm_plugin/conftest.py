@@ -46,14 +46,13 @@ def toy_tokenizer() -> Tokenizer:
     return tokenizer
 
 
-@pytest.fixture
-def checkpoint(tmp_path):
-    toy_tokenizer().save(str(tmp_path / "tokenizer.json"))
+def _write_checkpoint(path, inputs):
+    toy_tokenizer().save(str(path / "tokenizer.json"))
     decision = {
         "interface": "strands-decider",
         "format_version": 1,
         "prompt": "strands-chat",
-        "inputs": ["text"],
+        "inputs": list(inputs),
         "codes": list(core.CODES),
         "token_ids": list(core.CODE_TOKEN_IDS),
         "temperature": 1.0,
@@ -66,10 +65,33 @@ def checkpoint(tmp_path):
             "base_revision": "3e22461f65e89153144f8adb70e3b8c2cc9845a7",
         },
     }
-    (tmp_path / "decision_config.json").write_text(json.dumps(decision))
-    (tmp_path / "config.json").write_text(
+    (path / "decision_config.json").write_text(json.dumps(decision))
+    (path / "config.json").write_text(
         json.dumps({"architectures": ["Gemma4ForConditionalGeneration"], "text_config": {}})
     )
+    if "image" in inputs:
+        (path / "processor_config.json").write_text(
+            json.dumps(
+                {
+                    "image_processor": {
+                        "patch_size": 16,
+                        "pooling_kernel_size": 3,
+                        "max_soft_tokens": 280,
+                    }
+                }
+            )
+        )
+
+
+@pytest.fixture
+def checkpoint(tmp_path):
+    _write_checkpoint(tmp_path, ["text"])
+    return str(tmp_path)
+
+
+@pytest.fixture
+def image_checkpoint(tmp_path):
+    _write_checkpoint(tmp_path, ["text", "image"])
     return str(tmp_path)
 
 
@@ -105,8 +127,8 @@ class FakeEngine:
 
 @pytest.fixture
 def server(checkpoint):
-    def make(*flags, **engine_kwargs):
-        config = settings(parser().parse_args(["serve", checkpoint, *flags]))
+    def make(*flags, path=checkpoint, **engine_kwargs):
+        config = settings(parser().parse_args(["serve", path, *flags]))
         engine = FakeEngine(**engine_kwargs)
         app = build_app(config, lambda: engine)
         return SimpleNamespace(app=app, client=TestClient(app), engine=engine, settings=config)

@@ -86,8 +86,6 @@ def _check(request: EngineCoreRequest) -> int:
             f"send allowed_token_ids or logprobs {core.MAX_CODES}",
             "allowed_token_ids",
         )
-    if request.mm_features:
-        _refuse(core.NO_VISION, "multi_modal_data")
     return boundary
 
 
@@ -95,6 +93,11 @@ def _cache_keys(request: EngineCoreRequest, boundary: int) -> tuple[int, bytes, 
     prompt = request.prompt_token_ids
     state = hashlib.sha256(b"strands-decider/state\0")
     state.update(np.asarray(prompt[:boundary], dtype=np.uint64).tobytes())
+    # Two different images share the same <|image|> placeholder token ids, so the token stream
+    # alone can't distinguish them; mix each image's content hash into the state key.
+    for feature in request.mm_features or ():
+        if feature.mm_position.offset < boundary:
+            state.update(b"\0mm\0" + feature.mm_hash.encode("ascii"))
     question = hashlib.sha256(b"strands-decider/question\0" + state.digest())
     question.update(np.asarray(prompt[boundary:], dtype=np.uint64).tobytes())
     return boundary, state.digest(), question.digest()
