@@ -77,7 +77,7 @@ A request arrives at `POST /v1/systemone` (or `/invocations`). `server.py` reads
 
 - `ids`: the full prompt token ids (state + question).
 - `state_len` (= S): the boundary where the state ends and the question begins.
-- `code_token_ids`: the answer codes valid for this question.
+- `code_token_ids`: the answer codes valid for this question — one code per `choice` option, two for a `noul` (yes/no), or one per bin for a `score`.
 - `images`: each `RenderedImage` with its `<|image|>` placeholder span in `state_ids[start:end]`. Images render into the state part, so they fall inside the bidir prefix.
 
 Image inputs are gated on the checkpoint. At startup, `settings.py` reads `decision_config.inputs`; if `image` is missing, `max_images = 0`, `limit_mm_per_prompt["image"] = 0`, and `_render` raises `RequestRefused(core.NO_VISION)` for any request with images. If `image` is present, `core.check_image_processor` validates the checkpoint's `processor_config.json` against the core's placeholder arithmetic (`patch_size=16`, `pooling_kernel_size=3`, `max_soft_tokens=280`) — a mismatch stops the server with a clear message. The per-request cap defaults to 4 and is configurable through `--max-images`.
