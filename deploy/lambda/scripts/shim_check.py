@@ -165,7 +165,7 @@ def run(llama_cpp: Path, lib: Path, work: Path) -> dict:
     failures: list[str] = []
     ckpt = make_checkpoint(work / "checkpoint")
     gguf, full, mmproj = convert(llama_cpp, ckpt, work / "gguf")
-    report: dict = {"convert": check_conversion(llama_cpp, ckpt, gguf, full, mmproj, failures)}
+    report: dict = {"convert": check_conversion(ckpt, gguf, full, mmproj, failures)}
     backend = LlamaCppBackend(lib, gguf, mmproj=mmproj, threads=4)
     try:
         ref, tok = Reference(ckpt), load_tokenizer(ckpt)
