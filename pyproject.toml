@@ -60,10 +60,13 @@ cpu = []
 # `--quantization 4bit` or `8bit` on `--device cuda`: a model checkpoint's linear layers in 4 or
 # 8 bits (src/strands_decider/backends/transformers.py). 0.50 is the version tested.
 quantization = ["bitsandbytes>=0.50"]
-# `strands-decider serve-vllm`: the text-only V2 E2B server on vLLM 0.34, an H100-class GPU, and
-# FlashAttention. The `strands_decider.vllm` subpackage is never imported by the base package: a
-# library consumer that does not install this extra never loads vLLM nor the engine monkey-patches
-# `register()` installs. vLLM is Linux + CUDA only, which the env marker encodes.
+# `strands-decider serve-vllm`: the text-only V2 E2B server on vLLM 0.34. vLLM selects
+# FlashAttention on Hopper (H100, H200) and TRITON_ATTN on Ampere and Ada (A100, A10G,
+# L40/L40S); see docs/inference.md and src/strands_decider/vllm/attention.py for the backend
+# split and the tested GPU/model combinations. The `strands_decider.vllm` subpackage is never
+# imported by the base package: a library consumer that does not install this extra never loads
+# vLLM nor the engine monkey-patches `register()` installs. vLLM is Linux + CUDA only, which the
+# env marker encodes.
 vllm = ["vllm>=0.34,<0.35; sys_platform == 'linux'"]
 benchmark = ["boto3>=1.34", "matplotlib>=3.8"]
 dev = [
