@@ -45,6 +45,24 @@ def test_context_reserves_the_answer_position(checkpoint, flags, lengths):
     assert (config.max_length, engine.max_model_len, engine.max_num_batched_tokens) == lengths
 
 
+def test_parallelism_flags_thread_into_engine_args(checkpoint):
+    default = settings(parser().parse_args(["serve", checkpoint])).engine_args
+    assert (default.tensor_parallel_size, default.data_parallel_size) == (1, 1)
+    custom = settings(
+        parser().parse_args(
+            [
+                "serve",
+                checkpoint,
+                "--tensor-parallel-size",
+                "2",
+                "--data-parallel-size",
+                "4",
+            ]
+        )
+    ).engine_args
+    assert (custom.tensor_parallel_size, custom.data_parallel_size) == (2, 4)
+
+
 def test_too_small_batch_budget_is_refused(checkpoint):
     args = parser().parse_args(
         ["serve", checkpoint, "--max-length", "4096", "--max-num-batched-tokens", "4096"]
