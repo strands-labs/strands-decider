@@ -26,6 +26,8 @@ def parser() -> argparse.ArgumentParser:
     serve.add_argument("--max-num-batched-tokens", type=int)
     serve.add_argument("--max-num-seqs", type=int)
     serve.add_argument("--gpu-memory-utilization", type=float, default=0.90)
+    serve.add_argument("--tensor-parallel-size", type=int, default=1)
+    serve.add_argument("--data-parallel-size", type=int, default=1)
     serve.add_argument("--limit-concurrency", type=int, default=128)
     return root
 
