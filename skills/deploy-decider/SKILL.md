@@ -239,4 +239,7 @@ uv run --project benchmark python skills/deploy-decider/scripts/deploy_to_ec2.py
   deployment use an `external` lifecycle environment with
   `endpoint: http://127.0.0.1:{port}` tunnelled through SSM.
 - Provisioning a new EC2 instance. Ask the user to create one (or script it separately); this
-  skill assumes the instance already exists.
+  skill assumes the instance already exists. For securing scarce GPU capacity (e.g. a
+  `g6.48xlarge` or `p5.48xlarge`) before you launch, see
+  [`scripts/reserve_capacity.py`](scripts/reserve_capacity.py) — it polls regions/AZs and holds
+  the first available slot as an On-Demand Capacity Reservation that you can launch into.
