@@ -136,18 +136,41 @@ The candidates are deterministic, and they stay within the 255 options one `choi
 
 ### Which model
 
-Use the 26B-A4B, which the example is pinned to, or the 31B. The smaller models box fewer
-values. The page image is optional. Send it when you have it.
+Use the 26B-A4B, which the example is pinned to, or the 31B. The numbers below are directional.
+They come from [evaluation/ocr_page_field_boxes](../../evaluation/ocr_page_field_boxes/README.md),
+on fields that were not used to design the example: PDF pages from
+[ExtractBench](https://huggingface.co/datasets/llamaindex/ExtractBench) (300 filled fields and
+100 blank ones) and scanned forms from [FUNSD](https://guillaumejaume.github.io/FUNSD/) (270
+and 332), with OCR lines from RapidOCR. A filled field counts when the returned box has an IoU
+of at least 0.5 with the annotated box of its value, and a blank field counts when its result
+is empty. Every request carried the page image, and `PRESENT` was the default.
+
+| Model | ExtractBench: value boxed | Blank left empty | FUNSD: value boxed | Blank left empty |
+| --- | --- | --- | --- | --- |
+| E2B | 27.3 | 94.0 | 41.9 | 75.9 |
+| E4B | 54.0 | 71.0 | 61.5 | 73.2 |
+| 12B | 48.3 | 53.0 | 60.4 | 68.1 |
+| 26B-A4B | 67.3 | 84.0 | 65.2 | 82.2 |
+| 31B | 73.0 | 94.0 | 64.4 | 85.2 |
+
+The page image is optional. Send it when you have it: without it the 26B-A4B boxes 62.0 of the
+ExtractBench values and 60.4 of the FUNSD ones, and the 31B boxes 70.3 and 61.1.
 
 ### Known limits
 
 - The model can only pick what the OCR found. A value the OCR missed or misread cannot come back
-  right, and a value that runs over several lines, such as an address, gets one line of it.
+  right, and a value that runs over several lines, such as an address, gets one line of it. On
+  the pages above, no line and no part of a line reaches an IoU of 0.5 with the annotated box
+  for 22% of the filled ExtractBench fields and 24% of the FUNSD ones.
 - Each field gets one box. A field the page shows twice gets one of the two.
 - `PRESENT` trades missed values for boxes on blank fields. Raise it when blank fields come back
-  with a box, and lower it when filled ones come back empty.
-- A dense page makes a long request, because every field lists the page's lines again. If the
-  server runs out of memory, ask for fewer fields per request.
+  with a box, and lower it when filled ones come back empty. At 0.5 the 12B leaves only 53% of
+  ExtractBench's blank fields empty, and the evaluation lists the cutoff that suited each model
+  on its development fields.
+- A dense page makes a long request, because every field lists the page's lines again. On the
+  ExtractBench pages above, of about 130 lines, a field costs the 26B-A4B a median of 11,140
+  input tokens and 2.5 s on one A100 80 GB. If the server runs out of memory, ask for fewer
+  fields per request.
 - The v2 models were trained on text only, and the page image reaches them through the base
   model's own image input at 280 soft tokens or fewer, about 0.65 megapixels for the whole
   page. The model reads the text from the OCR lines, with or without the image.

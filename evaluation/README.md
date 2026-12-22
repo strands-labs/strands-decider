@@ -33,6 +33,7 @@ script also runs on its own:
 | [`jevbench/paired.py`](jevbench/paired.py) | A per-task comparison of two JevBench runs, with an exact McNemar test |
 | [`vision/run.py`](vision/run.py) | Image input (`--vision`): NaturalBench and POPE, with and without the image, against two baselines ([vision/](vision/README.md)) |
 | [`jevbench/jevbench_cold_warm.py`](jevbench/jevbench_cold_warm.py) | First-request against warm latency, one task asked twice (MPS) |
+| [`ocr_page_field_boxes/run.py`](ocr_page_field_boxes/run.py) | The OCR page field boxes example on ExtractBench pages and FUNSD forms: values boxed and blank fields left empty ([ocr_page_field_boxes/](ocr_page_field_boxes/README.md)) |
 
 Paths are relative to the repository root unless they are links. A module path such as
 `infer.py` is relative to `src/strands_decider/`.
