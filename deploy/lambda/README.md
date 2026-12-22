@@ -15,7 +15,7 @@ The default is `StrandsAgents/strands-decider-E2B-gemma4-v2-2611`, which answers
 images. E2B is the only size that fits, because E4B's text decoder alone fills the 10,240 MB
 function; the build refuses a converted model over 6 GB. v1 model checkpoints, which have a
 `strands_decider_config.json` instead, are not supported; serve them with
-[deploy/sagemaker](../sagemaker/README.md), [deploy/eks](../eks/README.md) or
+[deploy/sagemaker](../sagemaker/README.md), [deploy/eks](../eks/README.md) (the 2B models) or
 [deploy/lambda-gpu](../lambda-gpu/README.md).
 
 The package's torch-free core ([src/strands_decider/core](../../src/strands_decider/core)) renders,
@@ -167,8 +167,8 @@ The build then reads the checkpoint. A Hub checkpoint is read at the commit `mod
 resolves to, with each LFS file checked against the sha256 the Hub records. An `s3://` checkpoint
 is read with the CodeBuild project's role, which the stack grants read access to that prefix only.
 The build records the checkpoint's manifest digest, the sha256 of the lines `<sha256>  <file>`, one
-for each of its files, dotfiles such as the Hub's `.gitattributes` included, in code-point order of
-the names. With `model_digest` it refuses any other. The build log prints the digest
+for each file at the checkpoint's top level, dotfiles such as the Hub's `.gitattributes` included,
+in code-point order of the names. With `model_digest` it refuses any other. The build log prints the digest
 (`checkpoint manifest digest <sha256>`), and on Linux this command computes it in the checkpoint's
 directory:
 
@@ -249,7 +249,9 @@ with a mean absolute probability difference of 0.0104.
   422. The request limit below is lower by default, so it bounds a prompt first.
 - Images are PNG, JPEG, WebP or GIF, each of at most 16,777,216 pixels (4096 x 4096). They go
   first in the state, each as up to 280 tokens. Their number is not limited, but the prompt's
-  length bounds how many fit.
+  length bounds how many fit. The request limit below counts an image only as its tokens, and each
+  image takes 8.8 s to encode on Graviton2, so a request with many images can run past the
+  timeout.
 - A request may forward at most `max_request_tokens` tokens, the state once plus every question,
   16,384 by default; the function applies the same limit when `DECIDER_MAX_REQUEST_TOKENS` is
   unset, and `0` lifts it. The limit keeps the slowest request measured inside the 15-minute
@@ -280,3 +282,6 @@ group behind (`/aws/lambda/*-DeployTimeBuildCustomRes-*`, at most a few hundred 
 
 A stack that an earlier version of this app deployed for a v1 model checkpoint is deleted the same
 way, for example with `npx cdk destroy -c model=StrandsAgents/strands-decider-2B-qwen3.5-v1-2610`.
+That stack did not own the log groups CodeBuild and the trigger function write to, so they stay:
+`/aws/codebuild/ContainerImageBuildArm64*` and `/aws/lambda/*-DeployTimeBuildCustomRes-*`, at most a
+few hundred KB each.

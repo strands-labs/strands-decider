@@ -227,8 +227,9 @@ strands-decider ask StrandsAgents/strands-decider-E2B-gemma4-v2-2611 \
   --score "How frustrated is the writer?=calm,frustrated,depressed"
 ```
 
-**Deploying v2.** v2 checkpoints serve on SageMaker and on Lambda Managed Instances GPU in addition
-to the environments that v1 serves on (the [deployment guide](https://strandsagents.com/docs/labs/strands-decider/deployment/local/)).
+**Deploying v2.** v2 checkpoints serve with `strands-decider serve` on your machine and on
+SageMaker, and the E2B model also serves on AWS Lambda's arm64 CPUs, which do not serve v1
+checkpoints. The EKS and Lambda Managed Instances GPU stacks serve v1 checkpoints (the [deployment guide](https://strandsagents.com/docs/labs/strands-decider/deployment/local/)).
 
 ### Model names
 

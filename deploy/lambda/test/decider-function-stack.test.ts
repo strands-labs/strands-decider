@@ -66,7 +66,11 @@ test("the default model is a Hub checkpoint, whose build gets no credentials and
   assert.match(build.Properties.buildCommand, /MODEL=StrandsAgents\/strands-decider-E2B-gemma4-v2-2611 /);
   assert.match(build.Properties.buildCommand, /MODEL_REVISION=main /);
   assert.doesNotMatch(build.Properties.buildCommand, /--secret/);
-  assert.doesNotMatch(JSON.stringify(t.findResources("AWS::IAM::Policy")), /StrandsAgents/);
+  const s3 = Object.values(t.findResources("AWS::IAM::Policy"))
+    .flatMap((p: any) => p.Properties.PolicyDocument.Statement)
+    .filter((s: any) => [s.Action].flat().some((a: string) => a.startsWith("s3:")));
+  assert.ok(s3.length > 0);
+  for (const s of s3) assert.match(JSON.stringify(s.Resource), /cdk-hnb659fds-assets/); // CDK's own
 });
 
 test("the request limit is cdk.json's 16,384, set by max_request_tokens, and a whole number", () => {

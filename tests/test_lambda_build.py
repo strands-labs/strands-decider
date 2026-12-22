@@ -77,7 +77,8 @@ def test_a_hub_checkpoint_is_pinned_to_its_commit_and_checked_against_its_hashes
 def test_a_checkpoint_with_another_digest_is_refused_before_conversion(
     build_artifact, tmp_path, monkeypatch
 ):
-    """The digest covers every file, dotfiles included, in code-point order of the names."""
+    """The digest covers every top-level file, dotfiles included, in code-point order of the
+    names."""
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     files = {
@@ -98,5 +99,20 @@ def test_a_checkpoint_with_another_digest_is_refused_before_conversion(
             "--quantize", "/bin/false", "--expect-digest", "0" * 64, "--work", str(tmp_path)]  # fmt: skip
     monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(SystemExit, match="manifest digest is"):
+        build_artifact.main()
+    assert not (tmp_path / "out").exists()  # refused before anything was converted
+
+
+def test_a_v1_model_checkpoint_is_refused_before_conversion(build_artifact, tmp_path, monkeypatch):
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "strands_decider_config.json").write_text("{}")
+    llama = tmp_path / "llama"
+    llama.mkdir()
+    (llama / "LLAMA_CPP_REV").write_text("f" * 40 + "\n")
+    argv = ["build_artifact.py", str(ckpt), str(tmp_path / "out"), "--llama-cpp", str(llama),
+            "--quantize", "/bin/false", "--work", str(tmp_path)]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match=r"has no readout\.safetensors, decision_config\.json"):
         build_artifact.main()
     assert not (tmp_path / "out").exists()  # refused before anything was converted

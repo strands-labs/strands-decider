@@ -94,9 +94,9 @@ export class DeciderFunctionStack extends Stack {
     const s3 = parseS3Checkpoint(model);
     const digest = String(ctx("model_digest"));
     if (digest && !/^[0-9a-f]{64}$/.test(digest)) throw new Error(`model_digest must be a sha256, not ${digest}`);
-    // Keeps every request inside the function's 15-minute timeout on Graviton2, the slowest host
-    // Lambda gives: a larger one gets a 422 naming its size before any work, not a timeout after 15
-    // billed minutes (README.md, Limits). Digits only, since Number("") is 0, which lifts the limit.
+    // The slowest request measured under the default finished inside the function's 15-minute
+    // timeout on Graviton2, the slowest host Lambda gives; a larger one gets a 422 naming its size
+    // before any work (README.md, Limits). Digits only, since Number("") is 0, which lifts the limit.
     const maxRequestTokens = String(ctx("max_request_tokens"));
     if (!/^\d+$/.test(maxRequestTokens)) {
       throw new Error(`max_request_tokens must be a whole number, 0 for no limit, not ${JSON.stringify(maxRequestTokens)}`);

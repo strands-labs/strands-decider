@@ -6,8 +6,9 @@
 CHECKPOINT is a Hugging Face Hub id, an s3:// URI of a checkpoint directory (read with the
 environment's AWS credentials), or a local directory. A Hub revision is resolved to its commit, and
 each LFS file is checked against the sha256 the Hub records. The checkpoint's manifest digest is the
-sha256 of the lines `<sha256>  <file>`, one per file, dotfiles included, in code-point order of the
-names (README.md gives the command that computes it); with --expect-digest, any other is refused.
+sha256 of the lines `<sha256>  <file>`, one per file at its top level, dotfiles included, in
+code-point order of the names (README.md gives the command that computes it); with --expect-digest,
+any other is refused.
 The checkpoint is then loaded as the function loads it, before anything is converted. OUT_DIR gets:
 
     model.gguf      the decoder: llama.cpp's convert_hf_to_gguf.py to BF16 (lossless from the
@@ -103,8 +104,8 @@ def _fetch_hub(repo: str, revision: str | None, dest: Path) -> str:
 
 
 def manifest_digest(ckpt: Path) -> str:
-    """The sha256 of `<sha256>  <file>` lines, one per file of the checkpoint, in code-point order
-    of the names."""
+    """The sha256 of `<sha256>  <file>` lines, one per file at the checkpoint's top level, in
+    code-point order of the names."""
     files = sorted((p for p in ckpt.iterdir() if p.is_file()), key=lambda p: p.name)
     lines = "".join(f"{_sha256(p)}  {p.name}\n" for p in files)
     return hashlib.sha256(lines.encode()).hexdigest()

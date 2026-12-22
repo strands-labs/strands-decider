@@ -3,8 +3,9 @@ name: llama.cpp shim
 # The llama.cpp backend's native library, built and run on CPU: llama.cpp at the pinned commit with
 # deploy/lambda/patches, the shim against it, and tests/test_llama_cpp_shim.py, which holds it to
 # transformers on a tiny random Gemma 4 model checkpoint (deploy/lambda/scripts/shim_check.py).
-# Also the Lambda stack's CDK assertions. Optional: it runs on pull requests that touch these paths
-# and by hand, and no other check waits for it. No GPU and no secrets.
+# Also the Lambda function's, image build's and backend's tests, which tests.yml runs only when
+# src/ or tests/ changes, and the Lambda stack's CDK assertions. Optional: it runs on pull requests
+# that touch these paths and by hand, and no other check waits for it. No GPU and no secrets.
 
 on:
   workflow_dispatch:
@@ -45,6 +46,12 @@ jobs:
           python -m pip install numpy==2.5.4 transformers==5.20.2 safetensors==0.8.0
           sentencepiece==0.2.1 "protobuf>=4.21,<5" pyyaml==6.0.3 tqdm==4.70.1 tokenizers==0.23.2
           pillow==13.0.0 pydantic==2.14.3 pytest
+      - name: Run the function's, the build's and the backend's tests
+        env:
+          PYTHONPATH: src
+        run: >-
+          python -m pytest -q tests/test_lambda_handler.py tests/test_lambda_build.py
+          tests/test_backend_llama_cpp.py
       - name: Build llama.cpp and the shim
         run: sh deploy/lambda/scripts/build_native.sh "$RUNNER_TEMP/llama.cpp" "$RUNNER_TEMP/llama-build"
       - name: Run the shim against transformers
