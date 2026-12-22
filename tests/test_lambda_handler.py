@@ -1,34 +1,26 @@
-"""The AWS Lambda handler (deploy/lambda/function/handler.py), over a stand-in backend.
-
-The backend is the one part replaced: llama.cpp and the image are deploy/lambda's to test.
-Everything else, the routes, the status codes and bodies, the settings, the load and the
-model prefetch, is the handler's own. The engine under it is tests/test_hidden_engine.py's.
+"""The Lambda handler for a model checkpoint with a decision_config.json, over a stand-in for the
+llama.cpp backend, which tests/test_backend_llama_cpp.py and tests/test_llama_cpp_shim.py test.
 """
 
 from __future__ import annotations
 
 import base64
 import importlib
-import io
-import itertools
 import json
 import os
 import sys
-import time
+import threading
 import types
 from pathlib import Path
-from typing import ClassVar
 
 import numpy as np
 import pytest
-from pydantic import ValidationError
-from safetensors.numpy import save_file
-from tokenizers import Tokenizer, models, pre_tokenizers
+from core_support import decision_config_fixture, image_b64
 
-from strands_decider.hidden_engine import HiddenStateEngine
+from strands_decider.core import CODE_TOKEN_IDS, CODES, CONTROL_TOKEN_IDS
 
-FUNCTION = Path(__file__).resolve().parents[1] / "deploy" / "lambda" / "function"
-HIDDEN, POINTER = 8, 4
+DECISION = Path(__file__).resolve().parents[1] / "deploy" / "lambda" / "decision"
+HIDDEN_SIZE = 8
 REQUEST = {
     "state": "My renewal failed and I leave on Friday!",
     "questions": {
@@ -40,98 +32,100 @@ REQUEST = {
         },
     },
 }
+IMAGE_REQUEST = {**REQUEST, "images": [image_b64("checker-64x48.png")]}
 
 
 class FakeBackend:
-    """Hidden states drawn from the request's shape, so the same request gets the same ones."""
+    """LlamaCppBackend's stand-in: hidden states that make the first question's first code and the
+    others' second code win, or `fail` raised."""
 
-    calls: ClassVar[list[tuple[list[int], list[list[int]], list[list[int]]]]] = []
+    def __init__(self, library, model, *, mmproj=None, threads=None):
+        self.args = (library, model, mmproj)
+        self.calls: list[tuple] = []
+        self.fail: Exception | None = None
+        self.last_timings = {"state_ms": 1.0}
 
-    def __init__(self, lib_path: str, model_path: str, threads: int):
-        self.args = (lib_path, model_path, threads)
-
-    def forward(self, state, questions, rows):
-        FakeBackend.calls.append((state, questions, rows))
-        rng = np.random.default_rng(len(state))
-        return [
-            rng.normal(size=(len(r), HIDDEN)) + len(q) for q, r in zip(questions, rows, strict=True)
-        ]
-
-
-class FakeVisionBackend(FakeBackend):
-    """FakeBackend that also reads images, sizing each as the engine does."""
-
-    images: ClassVar[list[list[tuple[int, int]]]] = []
-
-    def __init__(self, lib_path: str, model_path: str, mmproj_path: str, threads: int):
-        super().__init__(lib_path, model_path, threads)
-        self.mmproj_path = mmproj_path
-
-    def forward_images(self, segments, images, questions, rows):
-        FakeVisionBackend.images.append([(w, h) for _, w, h in images])
-        state = [t for segment in segments for t in segment]
-        return self.forward(state, questions, rows), [w // 32 * (h // 32) + 2 for _, w, h in images]
+    def forward(self, state, questions, images=()):
+        if self.fail is not None:
+            raise self.fail
+        self.calls.append((state, questions, tuple(images)))
+        h = np.zeros((len(questions), HIDDEN_SIZE), dtype=np.float32)
+        h[0, 0] = h[1:, 1] = 40.0
+        return h
 
 
-@pytest.fixture
-def model_dir(tmp_path):
-    """What the image holds in /opt/model: the GGUF (any bytes here) and the assets."""
-    assets = tmp_path / "assets"
-    assets.mkdir()
-    (tmp_path / "decider.gguf").write_bytes(os.urandom(1000))
-    tok = Tokenizer(models.WordLevel({"<unk>": 0}, unk_token="<unk>"))
-    tok.pre_tokenizer = pre_tokenizers.Whitespace()
-    tok.save(str(assets / "tokenizer.json"))
-    rng = np.random.default_rng(0)
-    head = {
-        "norm.weight": rng.normal(size=HIDDEN),
-        "norm.bias": rng.normal(size=HIDDEN),
-        "q.weight": rng.normal(size=(POINTER, HIDDEN)),
-        "q.bias": rng.normal(size=POINTER),
-        "k.weight": rng.normal(size=(POINTER, HIDDEN)),
-        "k.bias": rng.normal(size=POINTER),
-    }
-    save_file({k: v.astype(np.float32) for k, v in head.items()}, str(assets / "head.safetensors"))
-    config = {
-        "model_name": "tiny-q8_0",
-        "pointer_dim": POINTER,
-        "max_length": 512,
-        "temperature": 1.0,
-        "temperature_by_kind": {},
-        "ordinal_smoothing": 0.0,
-    }
-    (assets / "head_config.json").write_text(json.dumps(config))
-    return tmp_path
+def gemma_ids_tokenizer():
+    """A word-level tokenizer with Gemma 4's control tokens and every code at Gemma 4's ids, so that
+    it passes `prepare_tokenizer`; other text is a few small ids."""
+    from tokenizers import AddedToken, Regex, Tokenizer, models, pre_tokenizers
+
+    words = ["<unk>", "\n", " ", ".", "<", ">", "/", '"', "=", "—", "answer", "model", "user"]
+    vocab = {w: i + 10 for i, w in enumerate(words)}
+    vocab.update(zip(CODES, CODE_TOKEN_IDS, strict=True))
+    vocab.update(CONTROL_TOKEN_IDS)
+    tok = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = pre_tokenizers.Split(Regex(r"\w+|\s|[^\w\s]"), behavior="isolated")
+    tok.add_special_tokens([AddedToken(t, special=True) for t in CONTROL_TOKEN_IDS])
+    return tok
+
+
+def write_checkpoint(d: Path, *, inputs=("text", "image"), lazy_ranges=()) -> Path:
+    """What the image holds in /opt/model, with a readout of identity rows."""
+    from safetensors.numpy import save_file
+
+    d.mkdir(parents=True, exist_ok=True)
+    gemma_ids_tokenizer().save(str(d / "tokenizer.json"))
+    config = {**decision_config_fixture(), "inputs": list(inputs), "max_length_validated": 512}
+    (d / "decision_config.json").write_text(json.dumps(config))
+    weight = np.zeros((len(CODES), HIDDEN_SIZE), dtype=np.float32)
+    weight[0, 0] = weight[1, 1] = 1.0
+    save_file({"weight": weight}, str(d / "readout.safetensors"))
+    (d / "model.gguf").write_bytes(bytes(range(256)) * 4)
+    if "image" in inputs:
+        (d / "mmproj.gguf").write_bytes(b"\0" * 100)
+    artifact = {"model_name": "tiny-decision-q8_0", "lazy_ranges": list(lazy_ranges)}
+    (d / "artifact.json").write_text(json.dumps(artifact))
+    return d
 
 
 @pytest.fixture
-def load(model_dir, monkeypatch):
-    """Import the handler afresh, as a new execution environment does, with `env` set."""
+def load(tmp_path, monkeypatch):
+    """Import the handler afresh, as a new execution environment does, from `directory` with `env`
+    set. The backends it makes are in `load.backends`; posix_fadvise's calls, which macOS doesn't
+    have, in `load.dropped`."""
+    backends: list[FakeBackend] = []
+    dropped: list[tuple[int, int]] = []
+    fadvise = lambda fd, offset, length, advice: dropped.append((offset, length))  # noqa: E731
+    monkeypatch.setattr(os, "posix_fadvise", fadvise, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
 
-    def _load(**env: str):
-        monkeypatch.setenv("DECIDER_MODEL_DIR", str(model_dir))
-        monkeypatch.delenv("AWS_LAMBDA_INITIALIZATION_TYPE", raising=False)
-        monkeypatch.delenv("DECIDER_MAX_REQUEST_TOKENS", raising=False)
-        monkeypatch.delenv("DECIDER_IMAGE_LONG_SIDE", raising=False)
+    def backend(*args, **kwargs):
+        backends.append(FakeBackend(*args, **kwargs))
+        return backends[-1]
+
+    fake = types.ModuleType("strands_decider.backends.llama_cpp")
+    fake.LlamaCppBackend = backend  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "strands_decider.backends.llama_cpp", fake)
+    monkeypatch.syspath_prepend(str(DECISION))
+
+    def load(directory: Path | None = None, **env: str):
+        directory = directory or write_checkpoint(tmp_path / "model")
+        monkeypatch.setenv("DECIDER_MODEL_DIR", str(directory))
+        for key in ("AWS_LAMBDA_INITIALIZATION_TYPE", "DECIDER_MAX_REQUEST_TOKENS"):
+            monkeypatch.delenv(key, raising=False)
         for key, value in env.items():
             monkeypatch.setenv(key, value)
-        monkeypatch.setitem(
-            sys.modules,
-            "backend",
-            types.SimpleNamespace(LlamaBackend=FakeBackend, LlamaVisionBackend=FakeVisionBackend),
-        )
-        monkeypatch.syspath_prepend(str(FUNCTION))
         monkeypatch.delitem(sys.modules, "handler", raising=False)
-        FakeBackend.calls.clear()
-        FakeVisionBackend.images.clear()
+        dropped.clear()
         return importlib.import_module("handler")
 
-    yield _load
+    load.backends = backends  # type: ignore[attr-defined]
+    load.dropped = dropped  # type: ignore[attr-defined]
+    yield load
     sys.modules.pop("handler", None)
 
 
 def url_event(method: str, path: str, body=None, *, raw: str | None = None, b64: bool = False):
-    """A Function URL event, as Lambda passes it."""
     text = raw if raw is not None else (json.dumps(body) if body is not None else None)
     if b64 and text is not None:
         text = base64.b64encode(text.encode()).decode()
@@ -145,206 +139,110 @@ def url_event(method: str, path: str, body=None, *, raw: str | None = None, b64:
 
 def call(handler, event):
     response = handler.handler(event, None)
-    assert response["headers"] == {"content-type": "application/json"}
+    assert response["headers"]["content-type"] == "application/json"
     return response["statusCode"], json.loads(response["body"])
 
 
-def test_loads_the_model_from_the_image(load, model_dir):
+@pytest.mark.parametrize(
+    ("inputs", "mmproj", "warm_ups", "dropped"),
+    [
+        (["text", "image"], "mmproj.gguf", [0, 1], [(0, 0), (100, 800)]),
+        (["text"], None, [0], [(100, 800)]),
+    ],
+)
+def test_the_load_warms_up_then_drops_the_pages_it_is_done_with(
+    load, tmp_path, inputs, mmproj, warm_ups, dropped
+):
+    d = write_checkpoint(tmp_path / "ckpt", inputs=inputs, lazy_ranges=[[100, 900]])
+    handler = load(d)
+    backend = load.backends[-1]
+    assert backend.args == (
+        str(DECISION / "libdecision.so"), str(d / "model.gguf"), mmproj and str(d / mmproj)
+    )  # fmt: skip
+    # A text warm-up, then for a checkpoint that takes images an image one.
+    assert [len(images) for _, _, images in backend.calls] == warm_ups
+    # The vision tower's file, whole, once mtmd has read it; the table's range after the warm-ups.
+    assert load.dropped == dropped
+    assert call(handler, url_event("GET", "/health"))[1]["inputs"] == inputs
+
+
+def test_answers(load):
     handler = load()
-    backend = handler._engine.result().backend
-    lib_path, model_path, threads = backend.args
-    assert lib_path == str(FUNCTION / "libdecider.so")
-    assert model_path == str(model_dir / "decider.gguf")
-    assert threads == os.cpu_count()
-    assert len(FakeBackend.calls) == 1  # the warm-up, before any request
+    status, body = call(handler, url_event("POST", "/v1/systemone", REQUEST))
+    assert status == 200 and body["model"] == "tiny-decision-q8_0" and body["latency_ms"] >= 0
+    assert body["answers"]["urgent"] == {"type": "noul", "noul": 0.0}  # code A, "false", wins
+    assert body["answers"]["team"]["choice"] == "billing"  # code B
+    state, questions, _ = load.backends[-1].calls[-1]
+    assert body["usage"] == {
+        "input_tokens": len(state) + sum(map(len, questions)),
+        "output_tokens": 2,
+    }
+    # A base64-encoded body, as a Function URL may send one, with an image; a direct invocation.
+    status, with_image = call(handler, url_event("POST", "/v1/systemone", IMAGE_REQUEST, b64=True))
+    assert status == 200 and with_image["answers"] == body["answers"]
+    assert len(load.backends[-1].calls[-1][2]) == 1
+    assert handler.handler(REQUEST, None)["answers"] == body["answers"]
 
 
-def test_health_reports_the_model_and_settings(load):
-    assert call(load(), url_event("GET", "/health")) == (
+@pytest.mark.parametrize(
+    ("event", "env", "status", "detail"),
+    [
+        (url_event("GET", "/nope"), {}, 404, "Not Found"),
+        (url_event("GET", "/v1/systemone"), {}, 405, "Method Not Allowed"),
+        (url_event("POST", "/health"), {}, 405, "Method Not Allowed"),
+        (url_event("POST", "/v1/systemone", raw="{not json"), {}, 422, "Invalid JSON"),
+        (url_event("POST", "/v1/systemone", {**REQUEST, "state": "word " * 600}), {}, 422, "exceeds the limit of 512"),
+        (url_event("POST", "/v1/systemone", REQUEST), {"DECIDER_MAX_REQUEST_TOKENS": "40"}, 422,
+         "exceeds the limit of 40 tokens per request"),
+    ],
+)  # fmt: skip
+def test_refusals_come_before_the_backend_runs(load, event, env, status, detail):
+    handler = load(**env)
+    warm_ups = len(load.backends[-1].calls)
+    got_status, body = call(handler, event)
+    assert got_status == status and detail in body["detail"]
+    assert len(load.backends[-1].calls) == warm_ups
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "detail"),
+    [
+        (ValueError("image could not be decoded: truncated"), 422, "image could not be decoded: truncated"),
+        (RuntimeError("sd_forward: the state's decode failed"), 500, "Internal Server Error"),
+    ],
+)  # fmt: skip
+def test_a_backend_error_is_the_requests_only_if_a_value_error(load, error, status, detail):
+    handler = load()
+    load.backends[-1].fail = error
+    assert call(handler, url_event("POST", "/v1/systemone", IMAGE_REQUEST)) == (
+        status,
+        {"detail": detail},
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "limit"), [("5000", 5000), (None, 16384), ("", 16384), ("0", None)]
+)
+def test_health_and_the_request_limit_which_fails_closed(load, value, limit):
+    handler = load(**({} if value is None else {"DECIDER_MAX_REQUEST_TOKENS": value}))
+    assert call(handler, url_event("GET", "/health")) == (
         200,
         {
             "status": "ok",
-            "model": "tiny-q8_0",
+            "model": "tiny-decision-q8_0",
+            "inputs": ["text", "image"],
             "max_length": 512,
-            "temperature": 1.0,
-            "max_request_tokens": None,
-            "vision": False,
-            "image_long_side": 448,
+            "max_request_tokens": limit,
         },
     )
-    handler = load(DECIDER_MAX_REQUEST_TOKENS="24576")
-    _, body = call(handler, url_event("GET", "/health"))
-    assert body["max_request_tokens"] == 24576
 
 
-@pytest.mark.parametrize("b64", [False, True], ids=["text", "base64"])
-def test_answers_as_the_engine_does(load, model_dir, b64):
-    handler = load()
-    status, body = call(handler, url_event("POST", "/v1/systemone", REQUEST, b64=b64))
-    engine = HiddenStateEngine.from_assets(str(model_dir / "assets"), FakeBackend("", "", 1))
-    expected = engine.evaluate(REQUEST).model_dump()
-    assert status == 200
-    assert body.pop("latency_ms") > 0
-    assert body == expected
-
-
-def test_direct_invocation_returns_the_response(load):
-    handler = load()
-    response = handler.handler(REQUEST, None)
-    assert set(response) == {"model", "answers", "usage", "latency_ms"}
-    assert set(response["answers"]) == {"urgent", "team"}
-    with pytest.raises(ValidationError):
-        handler.handler({"state": "x", "questions": {}}, None)
-
-
-def test_unknown_routes(load):
-    handler = load()
-    assert call(handler, url_event("GET", "/nope")) == (404, {"detail": "Not Found"})
-    assert call(handler, url_event("GET", "/v1/systemone")) == (
-        405,
-        {"detail": "Method Not Allowed"},
-    )
-    assert call(handler, url_event("POST", "/health")) == (405, {"detail": "Method Not Allowed"})
-
-
-def test_invalid_requests_get_fastapis_422(load):
-    handler = load()
-    status, body = call(
-        handler, url_event("POST", "/v1/systemone", {"state": "x", "questions": {}})
-    )
-    assert status == 422
-    assert [(e["type"], e["loc"]) for e in body["detail"]] == [("too_short", ["body", "questions"])]
-    status, body = call(handler, url_event("POST", "/v1/systemone", raw="{nope"))
-    assert status == 422
-    assert [(e["type"], e["loc"]) for e in body["detail"]] == [("json_invalid", ["body"])]
-
-
-def test_requests_the_engine_refuses_get_422_before_the_forward(load):
-    handler = load(DECIDER_MAX_REQUEST_TOKENS="10")
-    FakeBackend.calls.clear()
-    status, body = call(handler, url_event("POST", "/v1/systemone", REQUEST))
-    assert status == 422 and "exceeds the limit of 10 tokens per request" in body["detail"]
-    status, body = call(
-        handler, url_event("POST", "/v1/systemone", {**REQUEST, "images": ["aGk="]})
-    )
-    assert status == 422 and "images are not supported" in body["detail"]
-    assert not FakeBackend.calls
-
-
-def test_on_demand_init_loads_in_the_background(load):
+def test_an_on_demand_load_answers_once_ready_and_exits_if_it_fails(load, tmp_path, monkeypatch):
     handler = load(AWS_LAMBDA_INITIALIZATION_TYPE="on-demand")
-    status, body = call(handler, url_event("POST", "/v1/systemone", REQUEST))
-    assert status == 200 and set(body["answers"]) == {"urgent", "team"}
-
-
-def test_a_failed_background_load_exits(load, model_dir, monkeypatch):
-    (model_dir / "assets" / "head_config.json").unlink()
-    exits: list[int] = []
-    monkeypatch.setattr(os, "_exit", exits.append)
-    handler = load(AWS_LAMBDA_INITIALIZATION_TYPE="on-demand")
-    with pytest.raises(FileNotFoundError):
-        handler._engine.result()
-    for _ in range(100):  # the done-callback runs just after result() returns
-        if exits:
-            break
-        time.sleep(0.01)
-    assert exits == [1]
-
-
-def test_a_negative_request_limit_fails_the_init_before_the_load(load):
-    with pytest.raises(ValueError, match="must be 0 \\(no limit\\) or more, not -5"):
-        load(DECIDER_MAX_REQUEST_TOKENS="-5")
-    assert not FakeBackend.calls  # refused before the model loaded
-
-
-def test_a_failed_load_at_import_fails_the_init(load, model_dir):
-    (model_dir / "assets" / "head_config.json").unlink()
-    with pytest.raises(FileNotFoundError):
-        load()
-
-
-def test_prefetch_reads_every_byte_once(load, model_dir, monkeypatch):
-    handler = load()
-    read: list[tuple[int, int]] = []
-    pread = os.pread
-
-    def recording_pread(fd, n, offset):
-        data = pread(fd, n, offset)
-        read.append((offset, len(data)))
-        return data
-
-    monkeypatch.setattr(os, "pread", recording_pread)
-    handler._prefetch(str(model_dir / "decider.gguf"), chunk=64, readers=4)
-    covered = sorted(read)
-    assert covered[0][0] == 0
-    assert all(a + n == b for (a, n), (b, _) in itertools.pairwise(covered))
-    assert sum(n for _, n in covered) == 1000
-
-
-def _png(width: int, height: int) -> str:
-    from PIL import Image
-
-    buf = io.BytesIO()
-    Image.new("RGB", (width, height), (40, 120, 200)).save(buf, "PNG")
-    return base64.b64encode(buf.getvalue()).decode()
-
-
-def test_an_image_with_a_vision_tower_answers_over_images(load, model_dir):
-    pytest.importorskip("PIL")
-    (model_dir / "vision.gguf").write_bytes(os.urandom(500))
-    handler = load()
-    backend = handler._engine.result().backend
-    assert isinstance(backend, FakeVisionBackend)
-    assert backend.mmproj_path == str(model_dir / "vision.gguf")
-    # The image warm-up: 64 px, raised to the processor grid's least area, 256 x 256.
-    assert FakeVisionBackend.images == [[(256, 256)]]
-    assert call(handler, url_event("GET", "/health"))[1]["vision"] is True
-    status, body = call(
-        handler, url_event("POST", "/v1/systemone", {**REQUEST, "images": [_png(600, 400)]})
-    )
-    assert status == 200 and set(body["answers"]) == {"urgent", "team"}
-    assert FakeVisionBackend.images[-1] == [(448, 288)]  # 448 x 299, on the processor's grid
-
-
-def test_an_image_without_a_vision_tower_refuses_images(load):
-    pytest.importorskip("PIL")
-    handler = load()
-    assert not isinstance(handler._engine.result().backend, FakeVisionBackend)
-    status, body = call(
-        handler, url_event("POST", "/v1/systemone", {**REQUEST, "images": [_png(64, 64)]})
-    )
-    assert status == 422 and "images are not supported" in body["detail"]
-    assert not FakeVisionBackend.images
-
-
-def test_a_fault_in_the_function_is_a_500_with_its_traceback_logged(load, monkeypatch, caplog):
-    handler = load()
-
-    def broken_forward(self, state, questions, rows):
-        raise RuntimeError("dh_forward failed with 4")
-
-    monkeypatch.setattr(FakeBackend, "forward", broken_forward)
-    with caplog.at_level("ERROR", logger="decider"):
-        status, body = call(handler, url_event("POST", "/v1/systemone", REQUEST))
-    assert (status, body) == (500, {"detail": "Internal Server Error"})
-    assert "dh_forward failed with 4" in caplog.text  # the traceback, in the function's log
-    with pytest.raises(RuntimeError, match="dh_forward failed"):
-        handler.handler(REQUEST, None)  # a direct invocation fails, as Lambda reports it
-
-
-def test_the_image_size_setting_reaches_the_engine(load, model_dir):
-    pytest.importorskip("PIL")
-    (model_dir / "vision.gguf").write_bytes(os.urandom(500))
-    handler = load(DECIDER_IMAGE_LONG_SIDE="768")
-    assert call(handler, url_event("GET", "/health"))[1]["image_long_side"] == 768
-    status, _ = call(
-        handler, url_event("POST", "/v1/systemone", {**REQUEST, "images": [_png(1200, 800)]})
-    )
-    assert status == 200
-    assert FakeVisionBackend.images[-1] == [(768, 512)]  # 768 x 512, already on the grid
-
-
-def test_an_image_size_under_the_grid_fails_the_init_before_the_load(load):
-    with pytest.raises(ValueError, match="DECIDER_IMAGE_LONG_SIDE must be 32 or more, not 16"):
-        load(DECIDER_IMAGE_LONG_SIDE="16")
-    assert not FakeBackend.calls
+    assert handler.handler(url_event("POST", "/v1/systemone", REQUEST), None)["statusCode"] == 200
+    exited = threading.Event()
+    monkeypatch.setattr(os, "_exit", lambda code: exited.set() if code == 1 else None)
+    broken = write_checkpoint(tmp_path / "broken")
+    (broken / "decision_config.json").unlink()
+    load(broken, AWS_LAMBDA_INITIALIZATION_TYPE="on-demand")
+    assert exited.wait(10)
