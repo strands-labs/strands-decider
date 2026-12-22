@@ -55,6 +55,59 @@ cutover behaviour).
   already installed (DLAMI ships them; stock AL2023 does not). The script passes `--device cuda`
   when `--device cuda` is requested and refuses to continue if `nvidia-smi` is missing.
 
+## Check whether an instance is already serving
+
+Run this first when you're not sure whether an instance already has strands-decider on it.
+Choose `deploy` only if nothing is there; otherwise `swap-model` is almost always the right
+call so you don't blow away the existing install.
+
+Easiest — the skill's own `status` subcommand:
+
+```bash
+uv run --project benchmark python skills/deploy-decider/scripts/deploy_to_ec2.py status \
+  --account ACCOUNT_ID --region REGION --instance-id i-0123456789abcdef0
+```
+
+That prints `systemctl status strands-decider`, the redacted env file, the live `/health` body,
+and the last 30 journal lines in one go. A clean "no deploy yet" instance returns
+`systemctl status` with `Unit strands-decider.service could not be found.` and an empty env.
+
+If you'd rather not run the skill's script, go straight through SSM. One-shot (no shell):
+
+```bash
+aws ssm send-command --region REGION --instance-ids i-0123456789abcdef0 \
+  --document-name AWS-RunShellScript \
+  --parameters 'commands=["systemctl is-active strands-decider 2>/dev/null; cat /etc/strands-decider/env 2>/dev/null; curl -sS --max-time 3 http://127.0.0.1:8000/health || true"]' \
+  --query 'Command.CommandId' --output text
+# then, with the CommandId from above:
+aws ssm get-command-invocation --region REGION \
+  --command-id <CMD_ID> --instance-id i-0123456789abcdef0 \
+  --query StandardOutputContent --output text
+```
+
+Interpret the output as:
+
+- `active` + a `/health` 200 → server is up; use `swap-model` if you want to change anything.
+- `inactive` or `failed` + an env file present → service installed but not running; look at
+  `journalctl -u strands-decider` for the last crash before redeploying.
+- `Unit ... could not be found` + no env file → nothing deployed; `deploy` is the right call.
+- Non-200 `/health` or connection refused with `active` status → the process booted but the
+  endpoint isn't ready yet (model still loading), or `--host`/`--port` differs from
+  `127.0.0.1:8000`. Read the env file to find the actual bind.
+
+Interactive shell on the box if you need to poke further:
+
+```bash
+aws ssm start-session --region REGION --target i-0123456789abcdef0
+# then on the instance:
+systemctl status strands-decider --no-pager
+journalctl -u strands-decider -n 100
+```
+
+SSM reachability is the only hard requirement for any of the above: the instance role needs
+`AmazonSSMManagedInstanceCore` and the agent must be `Online` in
+`aws ssm describe-instance-information`.
+
 ## Common workflows
 
 Before any command below, confirm the account, region, and instance-id with the user.
