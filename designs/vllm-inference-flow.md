@@ -97,11 +97,13 @@ When the request carries images, the prompt dict becomes `{"prompt_token_ids": [
 
 Question 0 is awaited to completion before questions 1..N fire together, so the state's paged blocks are already in the prefix cache when the concurrent batch starts.
 
-## 4. EngineCore validation and cache keys
+## 4. Cache keys
 
-`engine.install()` monkey-patches `EngineCore.preprocess_add_request` so every strands-decider request runs through `_check` before vLLM sees it. `_check` refuses anything that could change a decision: non-integer or out-of-range S, non-neutral sampling, `logit_bias` / `bad_words` / `structured_outputs`, a `top_k` that could drop a code, and missing allowed tokens with too few logprobs.
+Each incoming decider request fans out to N separate `AsyncLLM.generate` calls — one per question, all sharing the same state (and images). vLLM sees them as N independent requests; to reuse the state's KV cache across the N questions, their paged blocks have to resolve to the same hash key.
 
-The same patch alters how vLLM keys its paged KV blocks so the state (and image) KV computed for question 0 can be reused by questions 1..N of the same request. Each incoming decider request fans out to N separate `AsyncLLM.generate` calls — one per question, all sharing the same state and images — and vLLM sees them as N independent requests. To make their state blocks collide on the hash and hit cache, the patch computes two sha256 digests per request (one over the state text, one over the question text, the state digest salted by each image's `mm_hash`) and injects `("decider_state", state_digest)` into every block up to S and `("decider_question", question_digest)` into every block past S. Every question of the same request produces an identical state digest, so vLLM returns a cache hit on `[0, S)` and only prefills each question's tail. Two separate incoming requests that share the same state + same images also share cache blocks; two that share text but differ in images do not false-share, because the mm_hash salt keeps their digests distinct.
+This step alters how vLLM keys those blocks. Our `engine.install()` patch computes two sha256 digests per request — one over the state text and one over the question text — and injects them into every paged block's hash: `("decider_state", state_digest)` for blocks up to S, `("decider_question", question_digest)` for blocks past S. Each image's `mm_hash` (content sha256) is folded into the state digest so the key also reflects which images sit inside the state.
+
+Effect: every question of the same request produces an identical state digest, so their state blocks collide on the hash and vLLM returns a cache hit — the vision tower runs once, the state K/V is computed once, and questions 1..N just prefill their own tails. (As a free bonus, two separate incoming requests that happen to share the same state + same images also share cache blocks; two that share text but differ in images do not false-share, because the salt keeps the digests distinct.)
 
 ## 5. Scheduling and paged KV cache (vLLM)
 
