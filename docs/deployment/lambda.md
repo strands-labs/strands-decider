@@ -39,7 +39,12 @@ awscurl --service lambda --region <region> -X POST -H 'content-type: application
 ```
 
 ```json
-TODO: the response from a deploy of the default model
+{
+  "model": "strands-decider-E2B-gemma4-v2-2611-q8_0",
+  "answers": {"is_urgent": {"type": "noul", "noul": 0.9266}},
+  "usage": {"input_tokens": 100, "output_tokens": 1},
+  "latency_ms": 993.18
+}
 ```
 
 The URL only accepts SigV4-signed requests from principals with

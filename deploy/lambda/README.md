@@ -57,9 +57,10 @@ This builds the image in AWS CodeBuild, then creates the function and publishes 
 version. The build takes about 10 minutes ([What the build does](#what-the-build-does)).
 
 A new image's files reach a new execution environment lazily, and the function reads its 5.2 GB
-of model files before it answers, so the first requests after a deploy are slow. In three
-deploys, the first request ran 826 s once and past the 15-minute timeout twice, which the Function
-URL returns as a 502, and the next environments took 4 to 10 minutes. Later environments read the
+of model files before it answers, so the first requests after a deploy are slow. In four
+deploys, the first request ran 826 s once and past the 15-minute timeout three times, which the
+Function URL returns as a 502. Requests in the minute after a timeout may get a 500 from Lambda
+itself, and the next environments took 3 to 10 minutes. Later environments read the
 files in 20 to 40 s and answer their first request in 30 to 80 s, though an environment on a host
 that has not cached the image still takes 6 to 8 minutes. After each deploy, call `GET /health`
 until it answers before you send traffic:
@@ -78,7 +79,12 @@ awscurl --service lambda --region <region> -X POST -H 'content-type: application
 ```
 
 ```json
-TODO: the response from a deploy of the default model
+{
+  "model": "strands-decider-E2B-gemma4-v2-2611-q8_0",
+  "answers": {"is_urgent": {"type": "noul", "noul": 0.9266}},
+  "usage": {"input_tokens": 100, "output_tokens": 1},
+  "latency_ms": 993.18
+}
 ```
 
 `<FunctionUrl>` is in `cdk deploy`'s outputs. The URL accepts only SigV4-signed requests from
