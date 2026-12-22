@@ -69,7 +69,7 @@ We gate vLLM plugin registration behind `STRANDS_DECIDER_VLLM_PLUGIN=1` so `regi
 
 ## 1. Routing
 
-A request arrives at `POST /v1/systemone` (or `/invocations`). `server.py` reads the body under a 30 s timeout and a size cap that scales with `--max-images` (1 MiB for text, plus ~22 MiB per image to hold a base64-encoded 16 MiB file), then hands the bytes to `Decider.prepare`. Loopback is the default bind; a wider bind prints a warning because the server has no authentication of its own.
+A request arrives at `POST /v1/systemone` (or `/invocations`). `server.py` reads the body, handles timeout and validation, then hands the bytes to `Decider.prepare`.
 
 ## 2. Rendering (core)
 
