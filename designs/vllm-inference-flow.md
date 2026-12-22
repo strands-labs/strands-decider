@@ -113,13 +113,11 @@ The model installs a custom attention plan ("prefix-bidir split"). Normal decode
 
 ## 6. Readout (model, not core)
 
-Unlike the transformers backend, the readout lives inside the vLLM model class. `_Decider.compute_logits` replaces the base LM head:
+A normal LLM has an LM head — a learned linear that maps the final hidden state to a distribution over the whole vocabulary. We don't use it; we trained our own small head on just the answer codes.
 
-- Loads `readout.safetensors` as a separate bf16 linear.
-- Projects the final hidden state, applies `tanh(z / c) · c` softcap, then divides by the trained `temperature`.
-- Writes the result into a `-inf` vector of size `vocab_size` at the code positions.
+We hook vLLM's `compute_logits` to run that head: load `readout.safetensors` (bf16 linear), project the final hidden state, apply a `tanh`-based softcap and the trained temperature, and write the scores into a `-inf`-filled vocab-sized vector at only the code positions. vLLM then returns logprobs for just those codes.
 
-vLLM then applies `allowed_token_ids` and returns processed logprobs for only those codes.
+Why "model, not core": the transformers backend runs this same readout in our own Python code (`strands_decider/core`). vLLM only lets us hook the LM head via the model class, so for the vLLM path the readout sits inside the model.
 
 ## 7. Decoding the answer (core)
 
