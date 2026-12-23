@@ -58,8 +58,9 @@ cuda = ["flash-linear-attention>=0.5; sys_platform == 'linux'"]
 mps = []
 cpu = []
 # `--device neuron`: threadpoolctl caps the host's BLAS threads (backends/neuron.py,
-# _HostBlas). torch and torch-neuronx come from the Neuron SDK's environment, not from here. 3.6 is
-# the first that finds numpy 2's BLAS (scipy-openblas); older releases leave the pool as is.
+# _HostBlas). torch and torch-neuronx come from the Neuron SDK's environment, not from here. Releases
+# before 3.5 don't find numpy 2's BLAS (scipy-openblas) and leave the pool as is; 3.6 is the oldest
+# tested.
 neuron = ["threadpoolctl>=3.6"]
 # `--quantization 4bit` or `8bit` on `--device cuda`: a model checkpoint's linear layers in 4 or
 # 8 bits (src/strands_decider/backends/transformers.py). 0.50 is the version tested.
