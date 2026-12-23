@@ -26,7 +26,7 @@ from botocore.exceptions import BotoCoreError, ClientError, ConnectTimeoutError,
 from botocore.httpsession import URLLib3Session
 from transformers import AutoTokenizer
 
-from benchmark.runner.config import Environment
+from benchmark.runner.config import Environment, tokenizer_id
 from benchmark.runner.workload import Request, Shape, Workload
 
 
@@ -769,8 +769,9 @@ class BenchmarkRunner:
                         f"{sorted(actual_instance_types) or ['unknown']}, expected "
                         f"{expected_instance_type}"
                     )
-            tokenizer_id = health.get("checkpoint") or self.model
-            tokenizer = AutoTokenizer.from_pretrained(tokenizer_id)
+            tokenizer = AutoTokenizer.from_pretrained(
+                tokenizer_id(health.get("checkpoint"), self.model)
+            )
             self.workload = Workload(tokenizer, self.seed)
             self.progress("calibrating input lengths against server-reported tokens")
             self.workload.calibrate(self._measure_input_tokens)

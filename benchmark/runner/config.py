@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from huggingface_hub.utils import HFValidationError, validate_repo_id
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,23 @@ def model_slug(model: str) -> str:
         return slug
     suffix = hashlib.sha256(model.encode()).hexdigest()[:10]
     return f"{slug[:69]}-{suffix}"
+
+
+def tokenizer_id(checkpoint: Any, model: str) -> str:
+    """The tokenizer for `model`: the checkpoint /health reports, when this machine can load it.
+
+    A container reports the path it loaded from (/opt/ml/model/...), which exists only on the
+    server; the model identifier the run was given is the fallback.
+    """
+    if not isinstance(checkpoint, str) or not checkpoint:
+        return model
+    if Path(checkpoint).exists():
+        return checkpoint
+    try:
+        validate_repo_id(checkpoint)
+    except HFValidationError:
+        return model
+    return checkpoint
 
 
 def environment_runs_dir(environment: Environment) -> Path:
