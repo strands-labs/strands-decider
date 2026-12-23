@@ -64,7 +64,10 @@ def test_which_checkpoints_take_the_decision_path(ckpt, tmp_path, monkeypatch):
     (tmp_path / "decision_config.json").write_text(json.dumps({"format_id": "another-format"}))
     assert not is_model_checkpoint(str(tmp_path))  # another decision model's
     calls = []
-    snapshot = lambda repo, revision=None: calls.append((repo, revision)) or str(ckpt)  # noqa: E731
+
+    def snapshot(repo, revision=None, cache_dir=None):
+        return calls.append((repo, revision)) or str(ckpt)
+
     monkeypatch.setattr(modeling, "snapshot_download", snapshot)
     assert is_model_checkpoint("org/decision", revision="v2")
     assert calls == [("org/decision", "v2")]

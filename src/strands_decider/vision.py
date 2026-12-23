@@ -112,28 +112,23 @@ class VisionDeciderModel(StrandsDeciderModel):
         config: StrandsDeciderConfig,
         device_map: str | None,
         attn_implementation: str | None,
+        cache_dir: str | None = None,
     ) -> nn.Module:
         _check_transformers()
         import transformers
 
-        base_cfg = transformers.AutoConfig.from_pretrained(
-            config.base_model, revision=config.base_revision
-        )
+        base = checkpoint_dir(config.base_model, config.base_revision, cache_dir)
+        base_cfg = transformers.AutoConfig.from_pretrained(base)
         if base_cfg.model_type != "qwen3_5":
             raise ValueError(
                 f"image input needs a multimodal qwen3_5 checkpoint, got {base_cfg.model_type!r}"
             )
-        kwargs: dict[str, Any] = {
-            "dtype": getattr(torch, config.torch_dtype),
-            "revision": config.base_revision,
-        }
+        kwargs: dict[str, Any] = {"dtype": getattr(torch, config.torch_dtype)}
         if device_map:
             kwargs["device_map"] = device_map
         if attn_implementation:
             kwargs["attn_implementation"] = attn_implementation
-        full = transformers.Qwen3_5ForConditionalGeneration.from_pretrained(
-            config.base_model, **kwargs
-        )
+        full = transformers.Qwen3_5ForConditionalGeneration.from_pretrained(base, **kwargs)
         torso: Any = full.model  # .visual (ViT + merger) and .language_model
         torso.config.use_cache = True
         for p in torso.visual.parameters():
@@ -225,13 +220,15 @@ class VisionDeciderModel(StrandsDeciderModel):
         attn_implementation: str | None = None,
         trainable: bool = False,
         host_embeddings: bool | None = None,
+        cache_dir: str | None = None,
     ) -> VisionDeciderModel:
         """Load a Strands Decider checkpoint (e.g. v19) onto the multimodal torso, to serve it.
 
         Text checkpoints trained their adapter on the bare decoder (`layers.N...`); in
         the multimodal torso the same decoder sits under `language_model.layers.N...`,
         so the adapter's keys are remapped onto it. Text behaviour is unchanged: the
-        weights the text path runs through are identical.
+        weights the text path runs through are identical. Hub checkpoints and base models are
+        downloaded into `cache_dir` (model_cache).
         """
         if trainable or host_embeddings is not None:
             raise ValueError("the multimodal model loads to serve only")
@@ -239,7 +236,7 @@ class VisionDeciderModel(StrandsDeciderModel):
         from safetensors.torch import load_file
         from transformers import AutoTokenizer
 
-        path = checkpoint_dir(path)
+        path = checkpoint_dir(path, cache_dir=cache_dir)
         config = StrandsDeciderConfig.from_json(config_path(path))
         refuse_token_readout(config)
         config.base_revision = base_revision(path, config)
@@ -253,7 +250,9 @@ class VisionDeciderModel(StrandsDeciderModel):
         if tok.pad_token is None:
             tok.pad_token = tok.eos_token
 
-        model = cls(config, cls._load_torso(config, device_map, attn_implementation), tok)
+        model = cls(
+            config, cls._load_torso(config, device_map, attn_implementation, cache_dir), tok
+        )
         if config.use_lora:
             model.attach_lora()
             state = {
@@ -297,6 +296,7 @@ class VisionEngine(SystemOneEngine):
         model: VisionDeciderModel,
         config: VisionEngineConfig | None = None,
         image_processor: Any = None,
+        cache_dir: str | None = None,
     ):
         super().__init__(model, config or VisionEngineConfig())
         self.vcfg: VisionEngineConfig = (
@@ -309,7 +309,7 @@ class VisionEngine(SystemOneEngine):
             from transformers import Qwen2VLImageProcessorPil
 
             image_processor = Qwen2VLImageProcessorPil.from_pretrained(
-                model.config.base_model, revision=model.config.base_revision
+                checkpoint_dir(model.config.base_model, model.config.base_revision, cache_dir)
             )
         self.image_processor = image_processor
 
@@ -462,6 +462,7 @@ def load_vision_engine(
     *,
     attn_implementation: str | None = None,
     image_long_side: int | None = None,
+    cache_dir: str | None = None,
 ) -> VisionEngine:
     """A vision engine configured as `create_app` configures a text one (device, prefix
     cache, `max_batch`, model name), plus the image settings. An explicit
@@ -471,5 +472,7 @@ def load_vision_engine(
     cfg = VisionEngineConfig(**{k: v for k, v in asdict(base).items() if k in names})
     if image_long_side is not None:
         cfg.image_long_side = image_long_side
-    model = VisionDeciderModel.load(checkpoint, attn_implementation=attn_implementation)
-    return VisionEngine(model, cfg)
+    model = VisionDeciderModel.load(
+        checkpoint, attn_implementation=attn_implementation, cache_dir=cache_dir
+    )
+    return VisionEngine(model, cfg, cache_dir=cache_dir)
