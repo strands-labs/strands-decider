@@ -576,12 +576,15 @@ class Rank:
         self.q_chunk = int(opts.get("q_chunk", 4096))  # query rows per attention chunk
         config = transformers.AutoConfig.from_pretrained(path)
         text = config.get_text_config()
-        # Layers per compiled graph in the joint buckets: 6 (the 31B's 5 sliding + 1 full), and 3
-        # for a mixture of experts: two graphs (sliding x 3; sliding x 2 + full) reused 5 times
-        # each. On the 26B-A4B 6 is 7 % slower on 30-question requests (one trn2 device at LNC=2,
-        # 5 % at LNC=1) and 1 is 5 % slower on one-question ones.
+        # Layers per compiled graph in the joint buckets: 6 (the 31B's 5 sliding + 1 full). A
+        # mixture of experts on fewer than 16 ranks takes 3: two graphs (sliding x 3; sliding x 2
+        # + full) reused 5 times each. On the 26B-A4B on one trn2 device 6 is 7 % slower on
+        # 30-question requests (LNC=2, 4 ranks; 5 % at LNC=1, 8 ranks) and 1 is 5 % slower on
+        # one-question ones. From 16 ranks 6 is faster: at its default 1 x 64 (LNC=2), JevBench
+        # 1 question +8 %, 30 questions +4 %, Typed Decisions at 8 clients +5 %; at 16 ranks
+        # +2-4 % (docs/inference.md, STRANDS_NEURON_LAYERS_PER_GRAPH).
         moe = bool(getattr(text, "enable_moe_block", False))
-        self.per_graph = int(opts.get("layers_per_graph", 3 if moe else 6))
+        self.per_graph = int(opts.get("layers_per_graph", (6 if world >= 16 else 3) if moe else 6))
         self.text = text
         self.eps = float(text.rms_norm_eps)
         self.layer_types = list(text.layer_types)

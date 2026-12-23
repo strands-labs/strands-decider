@@ -180,3 +180,38 @@ def test_split_pass_state_chunks_stop_at_the_state(tmp_path) -> None:
             }
             rows.append(Rank(str(tmp_path), 1, 0, opts).forward(b)[0])
     np.testing.assert_allclose(rows[1], rows[0], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(("moe", "world", "want"), [(True, 1, 3), (True, 16, 6), (False, 1, 6)])
+def test_layers_per_graph_follow_the_layout(tmp_path, moe: bool, world: int, want: int) -> None:
+    """A mixture of experts runs 3 layers per joint graph on fewer than 16 ranks and 6 from 16
+    (measured on the 26B-A4B: 3 is faster on one device, 6 at 16 and 64 ranks); a dense model 6;
+    STRANDS_NEURON_LAYERS_PER_GRAPH (opts layers_per_graph) wins."""
+    from strands_decider.backends.neuron_model import Rank
+
+    _tiny_checkpoint(tmp_path, moe=moe)
+    opts = {"device": "cpu", "dtype": "float32", "compile": False, "max_positions": 64}
+    # The tiny model's 4 heads and 8 experts don't split over 16 ranks: per_graph is decided
+    # before the weights load, so read it from a rank whose load is cut short after that.
+    import strands_decider.backends.neuron_model as nm
+
+    class _Stop(Exception):
+        pass
+
+    def stop(*a, **k):
+        raise _Stop
+
+    orig = nm.Shards
+    try:
+        nm.Shards = stop  # type: ignore[assignment,misc]
+        got = []
+        for o in (opts, {**opts, "layers_per_graph": 2}):
+            r = Rank.__new__(Rank)
+            try:
+                Rank.__init__(r, str(tmp_path), world, 0, o)
+            except _Stop:
+                pass
+            got.append(r.per_graph)
+    finally:
+        nm.Shards = orig  # type: ignore[misc]
+    assert got == [want, 2]
