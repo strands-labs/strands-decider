@@ -39,7 +39,9 @@ except ImportError:
 
 def lnc() -> int:
     """Physical cores per logical NeuronCore: NEURON_LOGICAL_NC_CONFIG, which torch-neuronx sets
-    on import when unset (2 on trn2)."""
+    on import when unset (2 on trn2). Call it only after torch-neuronx has been imported (the ranks
+    do, in neuron_model): before that, an unset variable reads as this function's own default of
+    2, not as the runtime's choice."""
     import os
 
     return int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))

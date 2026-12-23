@@ -9,6 +9,7 @@ what it would be alone (the `Backend` contract); the state is encoded once per p
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import tempfile
@@ -20,6 +21,8 @@ from typing import Any
 import numpy as np
 
 from ..core import NO_VISION, RenderedImage
+
+logger = logging.getLogger(__name__)
 
 # The split pass's buckets (states longer than joint_max): state tokens, question tokens (all
 # of a pass's questions, packed) and questions.
@@ -206,18 +209,45 @@ def passes(questions: list[list[int]], max_tokens: int, max_rows: int) -> list[l
     return out
 
 
-def _limit_host_blas(n: int) -> None:
-    """Caps this process's BLAS thread pool at n (0: leave it). The host's only BLAS work is the
-    readout, [rows, hidden] x [hidden, 255]: one thread does it in well under a millisecond,
-    while the default pool (one thread per vCPU, up to 64) spins on every request, and several
-    copies on one instance then take each other's vCPUs."""
-    if n <= 0:
-        return
-    try:
-        from threadpoolctl import threadpool_limits
-    except ImportError:
-        return
-    threadpool_limits(limits=n, user_api="blas")
+class _HostBlas:
+    """The host's readout, [rows, hidden] x [hidden, 255], on at most n BLAS threads (0: numpy's
+    own pool). One thread does it in well under a millisecond, while the default pool (one
+    thread per vCPU, up to 64) spins on every request, and several copies on one instance then
+    take each other's vCPUs. The cap holds only while the readout runs (threadpoolctl's limit
+    as a context manager), so the rest of the process -- an application that builds the backend
+    in-process, tools/parity.py -- keeps its own pool. Readouts take turns under a lock: the
+    limit is process-wide while it is held, and two overlapping enter/exit pairs would restore
+    each other's saved limits. Needs threadpoolctl (the `neuron` extra); without it the pool is
+    left as is, and that is logged once."""
+
+    warned = False  # the missing-threadpoolctl line, once per process
+
+    def __init__(self, n: int):
+        self._limit: Any = None
+        self._lock = threading.Lock()
+        if n <= 0:
+            return
+        try:
+            from threadpoolctl import ThreadpoolController
+        except ImportError:
+            if _HostBlas.warned:
+                return
+            _HostBlas.warned = True
+            logger.warning(
+                "STRANDS_NEURON_HOST_BLAS_THREADS=%d has no effect: threadpoolctl is not installed "
+                "(pip install 'strands-decider[neuron]'); numpy's BLAS keeps one thread per vCPU, "
+                "which slows several copies on one instance",
+                n,
+            )
+            return
+        ctl = ThreadpoolController()
+        self._limit = lambda: ctl.limit(limits=n, user_api="blas")
+
+    def matmul(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        if self._limit is None:
+            return np.asarray(a @ b)
+        with self._lock, self._limit():
+            return np.asarray(a @ b)
 
 
 class NeuronBackend:
@@ -270,7 +300,7 @@ class NeuronBackend:
         cfg = DecisionConfig.load(path)
         self._softcap, self._temperature = cfg.final_logit_softcapping, cfg.temperature
         self._w64 = round_to_bf16(load_readout(path)).astype(np.float64).T.copy()
-        _limit_host_blas(int((opts or {}).get("host_blas_threads", 1)))
+        self._blas = _HostBlas(int((opts or {}).get("host_blas_threads", 1)))
         self.applies_readout = bool((opts or {}).get("applies_readout", True))
         ctx = mp.get_context("spawn")
         # One pipe per rank: a message is pickled once and written to every rank's pipe.
@@ -377,7 +407,8 @@ class NeuronBackend:
         which equals the softmax over those k."""
         from ..core.readout import round_to_bf16
 
-        z = round_to_bf16((round_to_bf16(hidden).astype(np.float64) @ self._w64).astype(np.float32))
+        h64 = round_to_bf16(hidden).astype(np.float64)
+        z = round_to_bf16(self._blas.matmul(h64, self._w64).astype(np.float32))
         c, t = np.float32(self._softcap), np.float32(self._temperature)
         sc = np.tanh(z / c) * c / t
         e = np.exp(sc - sc.max(axis=-1, keepdims=True))

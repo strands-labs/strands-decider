@@ -3,6 +3,7 @@ class is replaced by a stub, so no NeuronCore or worker process is involved."""
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from strands_decider.backends import neuron
@@ -142,15 +143,53 @@ def test_host_blas_threads_reach_the_backend(monkeypatch, value, want) -> None:
     assert backend.opts.get("host_blas_threads") == want
 
 
-def test_host_blas_limit_caps_the_pool() -> None:
-    """_limit_host_blas(1) leaves numpy's BLAS with one thread (when threadpoolctl is present)."""
+def test_host_blas_limit_caps_the_readout_only() -> None:
+    """The readout's matmul runs on one BLAS thread, and the process's pool is as it was before
+    and after it (the cap is scoped to the readout, not process-wide)."""
     threadpoolctl = pytest.importorskip("threadpoolctl")
-    before = threadpoolctl.threadpool_info()
-    try:
-        neuron._limit_host_blas(1)
-        blas = [p for p in threadpoolctl.threadpool_info() if p["user_api"] == "blas"]
-        assert blas and all(p["num_threads"] == 1 for p in blas)
-    finally:
-        for p in before:
-            if p["user_api"] == "blas":
-                threadpoolctl.threadpool_limits(limits=p["num_threads"], user_api="blas")
+
+    def blas() -> list[int]:
+        return [
+            p["num_threads"] for p in threadpoolctl.threadpool_info() if p["user_api"] == "blas"
+        ]
+
+    before = blas()
+    seen: list[list[int]] = []
+    a, b = np.ones((4, 8)), np.ones((8, 3))
+
+    class Spy(np.ndarray):
+        def __matmul__(self, other):  # type: ignore[override]
+            seen.append(blas())
+            return np.asarray(self) @ other
+
+    capped = neuron._HostBlas(1)
+    out = capped.matmul(a.view(Spy), b)
+    assert np.array_equal(out, a @ b)
+    assert seen and seen[0] and all(n == 1 for n in seen[0])
+    assert blas() == before
+    seen.clear()
+    neuron._HostBlas(0).matmul(a.view(Spy), b)
+    assert seen == [before]
+
+
+def test_host_blas_without_threadpoolctl_says_so_once(monkeypatch, caplog) -> None:
+    """Without threadpoolctl the cap can't apply: one warning per process, and the readout
+    still runs."""
+    import builtins
+    import logging
+
+    real = builtins.__import__
+
+    def no_tpc(name, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if name == "threadpoolctl":
+            raise ImportError(name)
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_tpc)
+    monkeypatch.setattr(neuron._HostBlas, "warned", False)
+    with caplog.at_level(logging.WARNING, logger=neuron.__name__):
+        first = neuron._HostBlas(1)
+        neuron._HostBlas(1)
+        neuron._HostBlas(0)
+    assert len([r for r in caplog.records if "threadpoolctl" in r.getMessage()]) == 1
+    assert np.array_equal(first.matmul(np.eye(2), np.ones((2, 2))), np.ones((2, 2)))
