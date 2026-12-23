@@ -169,21 +169,25 @@ later servers reuse them from the compile cache (keep `NKI_ENABLE_TRACE_CACHE` a
 
 With the routed-experts kernel's static first chunk, three layers per graph,
 the host BLAS cap and LNC=1, on Neuron SDK 2.34.0 (DLAMI torch-neuronx venv,
-Python 3.12), one closed-loop client per copy. Each row was measured at the
-commit given (on `jimburtoft/strands-decider`, branch `trn2-opt-26b-a4b`; the
-same code as this branch) with `STRANDS_NEURON_BUCKETS=fine
+Python 3.12), one closed-loop client per copy. Each row names the change in this
+branch's history that carries the code it was measured with (by commit subject, since
+hashes change when the branch is rebased): "one BLAS thread" is "perf(neuron): one BLAS
+thread for the host's readout"; "LNC=1 docs" is "docs(neuron): how to run at LNC=1, and
+the 26B-A4B's throughput per commit" (with the routed-experts crossover at 768 / 512).
+The rows were measured before this branch was rebased, at commits with the same changes.
+Each was run with `STRANDS_NEURON_BUCKETS=fine
 STRANDS_NEURON_THREADS=1 CKPT=<checkpoint> REQUESTS=<JevBench requests>
 OUT=<dir> tools/neuron/tput_run.sh` and the variables shown:
 
-| Copies x NeuronCores | Commit | Variables | One question: requests per second, p50 / p95 | 30 questions: requests per second, p50 / p95 |
+| Copies x NeuronCores | Change | Variables | One question: requests per second, p50 / p95 | 30 questions: requests per second, p50 / p95 |
 | --- | --- | --- | --- | --- |
-| 16 x 4 | `ca05e26` | `CORES=4 COPIES=16 STRANDS_NEURON_MOE_ROUTED=2048` | 173, 47 / 246 ms | 37.7, 319 / 941 ms |
-| 16 x 4 | `8f9c68d` | `CORES=4 COPIES=16 STRANDS_NEURON_MOE_ROUTED=768` | 177, 49 / 241 ms | 40.6, 301 / 944 ms |
-| 8 x 8 | `8f9c68d` | `CORES=8 COPIES=8 STRANDS_NEURON_MOE_ROUTED=768` | 136, 32 / 162 ms | 28.3, 206 / 757 ms |
-| 16 x 8, LNC=1 | `ca05e26` | `NEURON_LOGICAL_NC_CONFIG=1 CORES=8 COPIES=16 STRANDS_NEURON_MOE_ROUTED=2048` | 173, 46 / 222 ms | 37.9, 283 / 793 ms |
-| 16 x 8, LNC=1 | `8f9c68d` | `NEURON_LOGICAL_NC_CONFIG=1 CORES=8 COPIES=16 STRANDS_NEURON_MOE_ROUTED=512` | 198, 47 / 217 ms | 46.2, 285 / 787 ms |
+| 16 x 4 | one BLAS thread | `CORES=4 COPIES=16 STRANDS_NEURON_MOE_ROUTED=2048` | 173, 47 / 246 ms | 37.7, 319 / 941 ms |
+| 16 x 4 | LNC=1 docs | `CORES=4 COPIES=16 STRANDS_NEURON_MOE_ROUTED=768` | 177, 49 / 241 ms | 40.6, 301 / 944 ms |
+| 8 x 8 | LNC=1 docs | `CORES=8 COPIES=8 STRANDS_NEURON_MOE_ROUTED=768` | 136, 32 / 162 ms | 28.3, 206 / 757 ms |
+| 16 x 8, LNC=1 | one BLAS thread | `NEURON_LOGICAL_NC_CONFIG=1 CORES=8 COPIES=16 STRANDS_NEURON_MOE_ROUTED=2048` | 173, 46 / 222 ms | 37.9, 283 / 793 ms |
+| 16 x 8, LNC=1 | LNC=1 docs | `NEURON_LOGICAL_NC_CONFIG=1 CORES=8 COPIES=16 STRANDS_NEURON_MOE_ROUTED=512` | 198, 47 / 217 ms | 46.2, 285 / 787 ms |
 
-Without the BLAS cap (`STRANDS_NEURON_HOST_BLAS_THREADS=0`), 16 x 4 at `ca05e26`
+Without the BLAS cap (`STRANDS_NEURON_HOST_BLAS_THREADS=0`), 16 x 4 at the BLAS-cap commit
 serves 146 one-question requests per second: numpy's BLAS pool spins a thread
 per vCPU in every copy.
 
@@ -220,7 +224,7 @@ CKPT=StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611 CORES=8 COPIES=16 OUT=
 | `STRANDS_NEURON_BUCKETS` | `default` | `fine`: joint-packing buckets in 256-token steps from 2,048 to 8,192 tokens and 1,024-token steps up to 16,384 (default: 256-token steps from 2,048 to 4,096, then coarser; both 128-token steps below 2,048), for less padding on many-question prompts at the cost of more compiled graphs. |
 | `STRANDS_NEURON_MLP_KERNEL` | `0` | `1` runs each layer's MLP in the NKI Library's `mlp` kernel on buckets of at least `STRANDS_NEURON_MLP_KERNEL_MIN` tokens. It is faster on long prompts and slower on short ones. A mixture of experts ignores it. |
 | `STRANDS_NEURON_MLP_KERNEL_MIN` | `2048` | Smallest bucket, in tokens, that uses the MLP kernel when it is on. Shorter buckets keep the PyTorch MLP. |
-| `STRANDS_NEURON_HOST_BLAS_THREADS` | `1` | BLAS threads of the server process (the readout runs on the host). `0` leaves numpy's default (one per vCPU), which slows several copies on one instance. Needs `threadpoolctl` (the `neuron` extra); without it the pool is left as is. |
+| `STRANDS_NEURON_HOST_BLAS_THREADS` | `1` | BLAS threads for the readout's matmul on the host (`[rows, hidden] x [hidden, 255]`). The cap holds only while that matmul runs, so the rest of a process that builds the backend in-process keeps numpy's own pool. It applies to every checkpoint: the readout is the same shape for all of them, and one thread does it in well under a millisecond. `0` leaves numpy's default (one thread per vCPU), which slows several copies on one instance. Needs `threadpoolctl` 3.6 or later (the `neuron` extra); without it the pool is left as is and the server logs a warning once. |
 | `STRANDS_NEURON_MOE_ROUTED` | `0` (off) | For a mixture of experts: packed prompts of at least this many tokens run each local expert on its routed tokens only, with an NKI kernel, instead of every expert on every token. With the routed kernel's static first chunk, `768` is fastest on one trn2 device at LNC=2: the dense path wins only on shorter prompts. |
 
 ## Flags worth knowing
