@@ -16,6 +16,7 @@ from pathlib import Path
 
 import torch
 import typer
+from pydantic import ValidationError
 from rich.console import Console
 
 from .schema import ChoiceQuestion, NoulQuestion, Question, ScoreQuestion, SystemOneResponse
@@ -268,13 +269,20 @@ def serve_vllm_cmd(
     )
 
 
+def _problem(error: ValidationError) -> str:
+    """What is wrong with a question, without pydantic's report around it."""
+    return "; ".join(e["msg"].removeprefix("Value error, ") for e in error.errors())
+
+
 @app.command("ask")
 def ask_cmd(
     checkpoint: str = typer.Argument(...),
     state: str = typer.Option(..., "--state", "-s", help="The content to evaluate."),
-    image: list[str] | None = typer.Option(
+    image: list[Path] | None = typer.Option(
         None,
         "--image",
+        exists=True,
+        dir_okay=False,
         help="Image file, part of the state; repeat. Loads the vision tower (v1); a decision "
         "checkpoint takes images when its decision_config.json lists them.",
     ),
@@ -321,21 +329,27 @@ def ask_cmd(
         q, _, opts = spec.partition("=")
         if not opts:
             raise typer.BadParameter(f"--choice needs 'question=opt1,opt2': {spec!r}")
-        questions[f"choice_{i}"] = ChoiceQuestion(
-            instructions=q, criteria={o.strip(): "" for o in opts.split(",") if o.strip()}
-        )
+        try:
+            questions[f"choice_{i}"] = ChoiceQuestion(
+                instructions=q, criteria={o.strip(): "" for o in opts.split(",") if o.strip()}
+            )
+        except ValidationError as e:
+            raise typer.BadParameter(f"--choice {spec!r}: {_problem(e)}") from e
     for i, spec in enumerate(score or []):
         q, _, levels = spec.partition("=")
         if not levels:
             raise typer.BadParameter(f"--score needs 'question=low,high': {spec!r}")
-        questions[f"score_{i}"] = ScoreQuestion(
-            instructions=q, criteria=[s.strip() for s in levels.split(",") if s.strip()]
-        )
+        try:
+            questions[f"score_{i}"] = ScoreQuestion(
+                instructions=q, criteria=[s.strip() for s in levels.split(",") if s.strip()]
+            )
+        except ValidationError as e:
+            raise typer.BadParameter(f"--score {spec!r}: {_problem(e)}") from e
     if not questions:
         raise typer.BadParameter("ask at least one --noul / --choice / --score question")
 
     selected_device = resolve_device(device)
-    images = [base64.b64encode(Path(p).read_bytes()).decode("ascii") for p in image or []]
+    images = [base64.b64encode(p.read_bytes()).decode("ascii") for p in image or []]
     from .decision import is_model_checkpoint, load_decision_engine
 
     if is_model_checkpoint(checkpoint, revision=revision):
