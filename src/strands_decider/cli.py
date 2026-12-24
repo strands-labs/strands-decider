@@ -17,6 +17,7 @@ from pathlib import Path
 import torch
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from .schema import ChoiceQuestion, NoulQuestion, Question, ScoreQuestion, SystemOneResponse
 
@@ -388,22 +389,28 @@ def ask_cmd(
 
 
 def _print_answers(response: SystemOneResponse) -> None:
+    # Options and levels are the caller's text: print them as they are, not as rich's markup
+    # (`[bug]`) or emoji codes (`:bug:`).
     for name, ans in response.answers.items():
         if ans.type == "noul":
             console.print(f"[bold]{name}[/] noul = [cyan]{ans.noul:.3f}[/]")
         elif ans.type == "choice":
             console.print(
-                f"[bold]{name}[/] -> [cyan]{ans.choice}[/] (confidence {ans.confidence:.3f})"
+                f"[bold]{name}[/] -> [cyan]{escape(ans.choice)}[/] "
+                f"(confidence {ans.confidence:.3f})",
+                emoji=False,
             )
             for opt, p in sorted(ans.probabilities.items(), key=lambda kv: -kv[1]):
-                console.print(f"    {opt:<24} {p:.3f}")
+                console.print(f"    {opt:<24} {p:.3f}", markup=False, emoji=False)
         else:
             console.print(
                 f"[bold]{name}[/] score = [cyan]{ans.score:.2f}[/] "
                 f"(confidence {ans.confidence:.3f})"
             )
             for lvl, p in ans.probabilities.items():
-                console.print(f"    {lvl}: {ans.legend.get(lvl, ''):<40} {p:.3f}")
+                console.print(
+                    f"    {lvl}: {ans.legend.get(lvl, ''):<40} {p:.3f}", markup=False, emoji=False
+                )
 
 
 @app.command("info", hidden=True)
