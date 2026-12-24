@@ -407,6 +407,16 @@ def _one_line(document: str) -> tuple[str, ex.Line]:
     return document, ex.split_lines(document)[0]
 
 
+def test_offsets_point_into_a_file_with_windows_line_ends(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "invoice.txt"
+    path.write_bytes("Invoice No. 4471\r\nBill to: Zoë\r\nTotal due: $120.00\r\n".encode())
+    stub = StubDecider({"total": ("Total due", "$120.00")})
+    monkeypatch.setattr(ex, "HttpDecider", lambda: stub)
+    assert ex.main([str(path), "--fields", '{"total": "total due"}']) == 0
+    span = json.loads(capsys.readouterr().out)["total"]["span"]
+    assert path.read_bytes().decode()[span["start"] : span["end"]] == "$120.00"
+
+
 def test_groups_never_leave_a_single_option():
     assert [len(g) for g in ex.groups(list(range(256)))] == [128, 128]
     assert [len(g) for g in ex.groups(list(range(600)))] == [200, 200, 200]

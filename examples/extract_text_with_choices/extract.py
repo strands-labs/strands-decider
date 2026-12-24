@@ -515,7 +515,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--show-requests", action="store_true")
     args = parser.parse_args(argv)
 
-    document = args.document.read_text()
+    # Not read_text(), which turns \r\n into \n: the offsets would drift one character per line.
+    document = args.document.read_bytes().decode()
     decider = HttpDecider()
     results = extract(decider, document, args.fields)
 
