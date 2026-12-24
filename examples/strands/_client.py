@@ -50,6 +50,10 @@ class ServerUnavailable(RuntimeError):
     """The server is not answering. Raised with the command that starts one."""
 
 
+class ServerError(RuntimeError):
+    """The server answered with an HTTP error, such as a 422 for a state over its window."""
+
+
 class Decider:
     """One state, many typed questions, one round trip.
 
@@ -114,6 +118,10 @@ class Decider:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 payload = json.loads(response.read())
+        except urllib.error.HTTPError as exc:  # a URLError too, so it goes first
+            raise ServerError(
+                f"{NAME} at {self.url} answered {exc.code}: {exc.read().decode()}"
+            ) from exc
         except urllib.error.URLError as exc:
             raise self._unavailable(exc) from exc
         self.calls += 1
