@@ -3,6 +3,8 @@ class is replaced by a stub, so no NeuronCore or worker process is involved."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -26,6 +28,61 @@ def test_threads_reach_the_workers(monkeypatch, value, threads) -> None:
     backend = neuron.load_backend("unused", compile=False)
     assert backend.tp == 2
     assert backend.opts.get("threads") == threads
+
+
+def test_a_rank_process_warms_mkl_on_one_thread_first(monkeypatch) -> None:
+    """host_threads makes its call into MKL's vector math (VML) on one thread, then sets the
+    rank's thread count: a process's first VML call on several threads can compute one
+    thread's chunk at reduced accuracy, and a rank's first is its rope tables' cos."""
+    import torch
+
+    from strands_decider.backends.neuron_model import host_threads
+
+    calls: list[tuple[str, int]] = []
+    threads = {"n": torch.get_num_threads()}
+    real_set, real_cos = torch.set_num_threads, torch.Tensor.cos
+
+    def set_threads(n: int) -> None:
+        threads["n"] = n
+        calls.append(("threads", n))
+        real_set(n)
+
+    def cos(x: torch.Tensor) -> torch.Tensor:
+        calls.append(("cos", threads["n"]))
+        return real_cos(x)
+
+    before = torch.get_num_threads()
+    monkeypatch.setattr(torch, "set_num_threads", set_threads)
+    monkeypatch.setattr(torch.Tensor, "cos", cos)
+    try:
+        host_threads(7)
+    finally:
+        real_set(before)
+    assert calls == [("threads", 1), ("cos", 1), ("threads", 7)], calls
+
+
+def test_worker_main_warms_mkl_before_it_loads_the_model(monkeypatch) -> None:
+    """worker_main calls host_threads with the rank's thread count before it builds Rank, whose
+    rope tables are the process's first large vector-math call."""
+    import torch
+
+    from strands_decider.backends import neuron_model
+
+    calls: list[object] = []
+
+    def rank(*args: object) -> None:
+        calls.append("Rank")
+        raise RuntimeError("no model in this test")
+
+    monkeypatch.setattr(neuron_model, "host_threads", lambda n: calls.append(n))
+    monkeypatch.setattr(neuron_model, "Rank", rank)
+    for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "MASTER_ADDR"):
+        monkeypatch.setenv(name, "")  # worker_main sets them: restored after the test
+    sent: list[tuple] = []
+    with torch.enable_grad():  # worker_main turns grad off: restored here
+        neuron_model.worker_main(0, 1, "", "", {"threads": 3}, SimpleNamespace(send=sent.append))
+    assert calls == [3, "Rank"]
+    assert [m[0] for m in sent] == ["error"] and "no model in this test" in sent[0][-1]
 
 
 def test_fine_buckets(monkeypatch) -> None:
