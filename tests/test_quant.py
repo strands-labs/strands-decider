@@ -1,0 +1,376 @@
+"""strands_decider.quant: the CPTC code, the Hadamard transform, adaptive rounding, the quantized
+layers and installing them into a torso, and the quantization benchmark's scoring. CPU only."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import math
+import os
+
+import pytest
+import torch
+import torch.nn.functional as F
+from safetensors.torch import save_file
+
+from strands_decider.quant import cptc, hadamard, rounding, runtime
+
+
+@pytest.fixture(scope="module")
+def code() -> cptc.Code:
+    c, _ = cptc.generate_table(8, 4, samples=1 << 14, rounds=2, damped=1)
+    return c
+
+
+def _quantizer(code: cptc.Code):
+    states = code.states()
+
+    def q(tiles: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        words = cptc.pack(cptc.encode(tiles, code, states=states), code.bits)
+        return words, cptc.decode(words, code)
+
+    return q
+
+
+# ---------------------------------------------------------------- the code
+
+
+def test_table6_pairs_read_their_depth():
+    for depth in range(7, 17):
+        for bits in range(1, 7):
+            assert cptc.depth_of(*cptc.coefficients(depth, bits)) <= depth
+        # The unified pair and the K=4 pair read the whole window of their depth.
+        assert cptc.depth_of(*cptc.coefficients(depth, 4)) == depth
+
+
+def test_pack_puts_each_code_at_the_bottom_of_its_window():
+    for bits in (2, 3, 4):
+        codes = torch.randint(0, 1 << bits, (5, cptc.BLOCK), dtype=torch.uint8)
+        words = cptc.pack(codes, bits)
+        assert words.shape[1] * 32 == codes.shape[1] * bits
+        got = cptc.windows(words, bits) & ((1 << bits) - 1)
+        assert torch.equal(got, codes.long())
+
+
+def test_decode_is_algorithm_one_per_value(code):
+    words = torch.randint(-(1 << 31), (1 << 31) - 1, (3, 32), dtype=torch.int32)
+    vals = cptc.decode(words, code)
+    q = cptc.windows(words, code.bits)
+    for b, t in itertools.product(range(3), range(0, 256, 17)):
+        x = int(q[b, t])
+        i = ((x * code.a0) % 65536 >> 10) + ((x * code.a1) % 65536 >> 10)
+        assert float(vals[b, t]) == float(code.table[i])
+
+
+def test_viterbi_finds_the_cheapest_walk():
+    """Against every bit stream of a small trellis (L=6, K=2, four values)."""
+    depth, bits, t = 6, 2, 4
+    table = torch.linspace(-1.5, 1.5, cptc.TABLE_SIZE)
+    a0, a1 = cptc.coefficients(depth, bits)
+    states = cptc.state_values(depth, a0, a1, table)
+    w = torch.randn(1, t, generator=torch.Generator().manual_seed(3))
+    path = cptc._viterbi(w, states, depth, bits, None)
+    got = float(((w - states[path]) ** 2).sum())
+    mask = (1 << depth) - 1
+    best = math.inf
+    for stream in range(1 << (depth + (t - 1) * bits)):
+        s = [(stream >> (i * bits)) & mask for i in range(t)]
+        best = min(best, float(((w[0] - states[s]) ** 2).sum()))
+    assert got == pytest.approx(best, rel=1e-6)
+    # Consecutive states share L - K bits.
+    assert all(
+        int(path[0, i - 1]) >> bits == int(path[0, i]) & ((1 << (depth - bits)) - 1)
+        for i in range(1, t)
+    )
+
+
+def test_tail_biting_costs_little_over_the_open_walk(code):
+    w = torch.randn(64, 256, generator=torch.Generator().manual_seed(5))
+    _, rec = cptc.quantize(w, code)
+    open_walk = cptc._viterbi(w, code.states(), code.depth, code.bits, None)
+    open_mse = float(((w - code.states()[open_walk]) ** 2).mean())
+    mse = float(((w - rec) ** 2).mean())
+    assert open_mse <= mse <= open_mse * 1.05
+    assert cptc.effective_bits(mse) > 3.5  # the paper's L=8, K=4 is 3.77
+
+
+def test_code_round_trips_through_its_dict(code):
+    again = cptc.Code.from_dict(json.loads(json.dumps(code.to_dict())))
+    assert (again.bits, again.depth, again.a0, again.a1) == (
+        code.bits,
+        code.depth,
+        code.a0,
+        code.a1,
+    )
+    assert torch.equal(again.table, code.table)
+
+
+# ---------------------------------------------------------------- Hadamard
+
+
+@pytest.mark.parametrize("n", [16, 12, 20, 48, 80, 160])
+def test_hadamard_is_orthonormal(n):
+    h = hadamard.matrix(n)
+    assert torch.allclose(h @ h.T, torch.eye(n, dtype=h.dtype), atol=1e-12)
+
+
+def test_rotation_inverts_and_rotates_the_hessian():
+    g = torch.Generator().manual_seed(0)
+    w = torch.randn(32, 48, dtype=torch.float64)
+    s_out, s_in = hadamard.signs(32, g).double(), hadamard.signs(48, g).double()
+    r = hadamard.rotate(w, s_out, s_in)
+    assert torch.allclose(hadamard.unrotate(r, s_out, s_in), w, atol=1e-12)
+    u = hadamard.matrix(32) @ torch.diag(s_out)
+    v = hadamard.matrix(48) @ torch.diag(s_in)
+    assert torch.allclose(r, u @ w @ v.T, atol=1e-12)
+    a = torch.randn(48, 48, dtype=torch.float64)
+    h = a @ a.T
+    assert torch.allclose(hadamard.rotate_hessian(h, s_in), v @ h @ v.T, atol=1e-10)
+
+
+# ---------------------------------------------------------------- rounding
+
+
+def _spd(k: int, rank: int, seed: int) -> torch.Tensor:
+    a = torch.randn(k, rank, generator=torch.Generator().manual_seed(seed))
+    return a @ a.T + 0.05 * torch.eye(k)
+
+
+def test_hessian_rounding_beats_nearest_on_its_loss(code):
+    w = torch.randn(32, 48, generator=torch.Generator().manual_seed(1))
+    h_in, h_out = _spd(48, 6, 2), _spd(32, 4, 3)
+    q = _quantizer(code)
+    loss = {}
+    for name, (a, b) in {
+        "nearest": (None, None),
+        "ldlq": (h_in, None),
+        "yaqa": (h_in, h_out),
+    }.items():
+        _, hat = rounding.two_sided(w, q, a, b)
+        loss[name] = rounding.proxy_loss(w - hat, h_in, h_out)
+    assert loss["yaqa"] < loss["ldlq"] < loss["nearest"]
+
+
+def test_round_many_equals_one_at_a_time(code):
+    q = _quantizer(code)
+    w1 = torch.randn(32, 48, generator=torch.Generator().manual_seed(4))
+    w2 = torch.randn(16, 32, generator=torch.Generator().manual_seed(5))
+    hs = [(_spd(48, 5, 6), _spd(32, 3, 7)), (_spd(32, 5, 8), _spd(16, 3, 9))]
+    r = [rounding.Rounding(w, a, b) for w, (a, b) in zip((w1, w2), hs, strict=True)]
+    rounding.round_many(r, q)
+    for ri, w, (a, b) in zip(r, (w1, w2), hs, strict=True):
+        payload, hat = rounding.two_sided(w, q, a, b)
+        assert torch.equal(ri.hat, hat)
+        assert torch.equal(ri.payload, payload)
+
+
+def test_gptq_beats_round_to_nearest_groups():
+    g = torch.Generator().manual_seed(0)
+    w = torch.randn(32, 64, generator=g)
+    x = torch.randn(256, 64, generator=g) @ torch.randn(64, 64, generator=g)
+    h = x.T @ x
+    codes, scales, zeros, hat = rounding.gptq(w, h, bits=4, group=32, block=32)
+    assert int(codes.max()) <= 15
+    deq = ((codes.float().view(32, 2, 32) - zeros[..., None]) * scales[..., None]).view(32, 64)
+    assert torch.allclose(deq, hat, atol=1e-5)
+    rtn = []
+    for k in range(0, 64, 32):
+        grp = w[:, k : k + 32]
+        lo, hi = grp.min(1).values.clamp(max=0), grp.max(1).values.clamp(min=0)
+        s = ((hi - lo) / 15).clamp_min(1e-12)[:, None]
+        z = torch.round(-lo[:, None] / s)
+        rtn.append(s * (torch.clamp(torch.round(grp / s) + z, 0, 15) - z))
+    rtn_hat = torch.cat(rtn, 1)
+    assert rounding.proxy_loss(w - hat, h, None) < rounding.proxy_loss(w - rtn_hat, h, None)
+
+
+# ---------------------------------------------------------------- the quantized layers
+
+
+def _cptc_layer(code: cptc.Code, m: int, n: int, seed: int):
+    g = torch.Generator().manual_seed(seed)
+    w = torch.randn(m, n, generator=g) * 0.05
+    s_in, s_out = hadamard.signs(n, g), hadamard.signs(m, g)
+    wr = hadamard.rotate(w, s_out, s_in)
+    scale = float(wr.square().mean().sqrt() / code.table.square().mean().sqrt())
+    payload, hat = rounding.two_sided(wr / scale, _quantizer(code), None, None)
+    words = payload.reshape(-1, payload.shape[-1])
+    expected = hadamard.unrotate(hat * scale, s_out, s_in)
+    return words, s_in, s_out, scale, expected
+
+
+def test_cptc_linear_computes_the_decoded_weight(code):
+    words, s_in, s_out, scale, expected = _cptc_layer(code, 32, 48, 0)
+    x = torch.randn(3, 5, 48)
+    want = F.linear(x, expected)
+    for mode in runtime.MODES:
+        lin = runtime.CPTCLinear(words, s_in, s_out, scale, code, mode=mode, dtype=torch.float32)
+        assert torch.allclose(lin(x), want, atol=1e-5), mode
+    deq = runtime.CPTCLinear(
+        words, s_in, s_out, scale, code, mode="dequantized", dtype=torch.float32
+    )
+    assert torch.allclose(deq.weight, expected, atol=1e-6)
+    # per-forward keeps K bits per weight, not the weight
+    per = runtime.CPTCLinear(words, s_in, s_out, scale, code, dtype=torch.float32)
+    assert per.weight is None and per.words.numel() * 32 == 32 * 48 * code.bits
+
+
+def test_int_group_linear_computes_the_gptq_weight():
+    g = torch.Generator().manual_seed(0)
+    w = torch.randn(16, 64, generator=g)
+    codes, scales, zeros, hat = rounding.gptq(w, torch.eye(64), bits=4, group=32, block=32)
+    packed = runtime.pack_nibbles(codes)
+    x = torch.randn(4, 64)
+    for mode in runtime.MODES:
+        lin = runtime.IntGroupLinear(
+            packed, scales, zeros, bits=4, group=32, mode=mode, dtype=torch.float32
+        )
+        assert torch.allclose(lin(x), F.linear(x, hat), atol=1e-4), mode
+
+
+def test_apply_installs_the_quantized_decoder_layers(code, tmp_path):
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Gemma4TextConfig"):
+        pytest.skip("this transformers has no Gemma 4")
+    torch.manual_seed(0)
+    cfg = transformers.Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        global_head_dim=16,
+        hidden_size_per_layer_input=16,
+        vocab_size_per_layer_input=128,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=4,
+        num_kv_shared_layers=0,
+        tie_word_embeddings=True,
+        pad_token_id=0,
+    )
+    lm = transformers.Gemma4ForCausalLM(cfg).eval()
+    torso = lm.model
+    linears = runtime.decoder_linears(torso)
+    assert linears and all(n.startswith("layers.") for n in linears)
+    assert not any("embed" in n or "norm" in n for n in linears)
+    tensors, expected = {}, {}
+    for i, (name, lin) in enumerate(linears.items()):
+        m, n = lin.weight.shape
+        words, s_in, s_out, scale, want = _cptc_layer(code, m, n, i)
+        tensors |= {
+            f"{name}.words": words,
+            f"{name}.s_in": s_in.to(torch.int8),
+            f"{name}.s_out": s_out.to(torch.int8),
+            f"{name}.scale": torch.tensor(scale),
+        }
+        expected[name] = want
+    os.makedirs(tmp_path / "quant")
+    save_file(tensors, tmp_path / "quant" / "weights.safetensors")
+    config = {
+        "format": "cptc",
+        "layers": list(linears),
+        "code_of": dict.fromkeys(linears, "4"),
+        "codes": {"4": code.to_dict()},
+    }
+    (tmp_path / "quant" / "quant.json").write_text(json.dumps(config))
+    assert runtime.is_quantized(str(tmp_path))
+
+    ids = torch.randint(1, 128, (1, 6))
+    outs = {}
+    for mode in runtime.MODES:
+        t = transformers.Gemma4ForCausalLM(cfg).eval().model
+        t.load_state_dict(torso.state_dict())
+        embed = t.embed_tokens.weight.clone()
+        runtime.apply(t, str(tmp_path), mode=mode)
+        assert torch.equal(t.embed_tokens.weight, embed)  # embeddings untouched
+        for name in linears:
+            mod = t.get_submodule(name)
+            assert isinstance(mod, runtime.CPTCLinear) and mod.mode == mode
+        with torch.no_grad():
+            outs[mode] = t(input_ids=ids).last_hidden_state
+    ref = transformers.Gemma4ForCausalLM(cfg).eval().model
+    ref.load_state_dict(torso.state_dict())
+    with torch.no_grad():
+        for name, w in expected.items():
+            ref.get_submodule(name).weight.copy_(w)
+        want = ref(input_ids=ids).last_hidden_state
+    for mode, got in outs.items():
+        assert torch.allclose(got, want, atol=1e-4), mode
+
+
+def test_apply_refuses_layers_the_torso_lacks(tmp_path):
+    os.makedirs(tmp_path / "quant")
+    (tmp_path / "quant" / "quant.json").write_text(
+        json.dumps({"format": "fp8", "layers": ["layers.9.x"]})
+    )
+    with pytest.raises(ValueError, match="doesn't have"):
+        runtime.apply(torch.nn.Module(), str(tmp_path))
+
+
+# ---------------------------------------------------------------- the benchmark's scoring
+
+
+def test_typed_decisions_rows_become_examples():
+    import quant_bench
+
+    case = {
+        "id": "c0",
+        "state": {"x": 1},
+        "questions": {
+            "a": {
+                "type": "noul",
+                "instructions": "Is it?",
+                "criteria": {"false": "no", "true": "yes"},
+            },
+            "b": {"type": "choice", "instructions": "Which?", "criteria": {"p": "P", "q": "Q"}},
+            "c": {"type": "score", "instructions": "How much?", "criteria": ["lo", "mid", "hi"]},
+        },
+        "gold": {
+            "a": {"probabilities": {"false": 0.3, "true": 0.7}},
+            "b": {"probabilities": {"p": 0.2, "q": 0.8}},
+            "c": {"probabilities": {"0": 0.1, "1": 0.2, "2": 0.7}},
+        },
+    }
+    a, b, c = quant_bench.to_examples([case])
+    assert [e.task for e in (a, b, c)] == ["c0/a", "c0/b", "c0/c"]
+    assert (a.kind, a.label, a.target) == ("noul", 1, pytest.approx([0.3, 0.7]))
+    assert (b.kind, b.label, b.target) == ("choice", 1, [0.2, 0.8])
+    assert (c.kind, c.label, c.target) == ("score", 2, [0.1, 0.2, 0.7])
+
+
+def test_top_ece_and_kl():
+    import quant_bench
+
+    assert quant_bench.top_ece([(0.9, True)] * 9 + [(0.9, False)]) == pytest.approx(0.0)
+    assert quant_bench.top_ece([(0.95, False)] * 4) == pytest.approx(0.95)
+    assert quant_bench.kl([0.5, 0.5], [0.5, 0.5]) == 0
+    assert quant_bench.kl([1.0, 0.0], [0.5, 0.5]) == pytest.approx(math.log(2))
+
+
+def test_weight_bytes_count_what_an_fp8_weight_holds():
+    import quant_bench
+
+    torchao = pytest.importorskip("torchao.quantization")
+    lin = torch.nn.Sequential(torch.nn.Linear(64, 32, bias=False, dtype=torch.bfloat16))
+    assert quant_bench._weight_bytes(lin) == 64 * 32 * 2
+    torchao.quantize_(lin, torchao.Float8WeightOnlyConfig())
+    assert 64 * 32 <= quant_bench._weight_bytes(lin) < 64 * 32 * 1.2
+
+
+def test_reuse_decoded_changes_no_output(code):
+    import quant_bench
+
+    words, s_in, s_out, scale, _ = _cptc_layer(code, 32, 64, 0)
+    q, scales, zeros, _ = rounding.gptq(torch.randn(16, 32), torch.eye(32), group=32, block=32)
+    model = torch.nn.Sequential(
+        runtime.CPTCLinear(words, s_in, s_out, scale, code),
+        runtime.IntGroupLinear(runtime.pack_nibbles(q), scales, zeros, bits=4, group=32),
+    )
+    x = torch.randn(3, 64, dtype=torch.bfloat16)
+    want = model(x)
+    quant_bench.reuse_decoded(model)
+    model[0].words.zero_()  # the stored codes are not read again
+    model[1].packed.zero_()
+    assert torch.equal(model(x), want)

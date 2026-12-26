@@ -48,6 +48,7 @@ def load_backend(
     max_batch: int = 32,
     max_batch_tokens: int | None = None,
     device_map: str | dict[str, int | str] | None = None,
+    quant_mode: str = "per-forward",
 ) -> TransformersBackend:
     """The model checkpoint in directory `path` on `device`, in `dtype` (the device's own by
     default). The vision encoder is built only with the image processor (`load_image_processor`),
@@ -55,6 +56,10 @@ def load_backend(
     `quantization` ("4bit" or "8bit", CUDA only) loads the linear layers, the text decoder's and
     the image encoder's, with bitsandbytes: about a third or a half of the bfloat16 memory, for a
     small change of the probabilities.
+
+    A checkpoint with a `quant/` folder (training.quantize) has its quantized decoder layers
+    installed, decoded in each forward (`quant_mode` "per-forward") or once at load
+    ("dequantized"). It is refused with `quantization`.
 
     `device_map` (CUDA only, such as "auto") splits the model across the visible GPUs, for a
     model larger than one: transformers places each layer, and the model is not moved after.
@@ -74,6 +79,11 @@ def load_backend(
         targets = device_map.values() if isinstance(device_map, dict) else [device_map]
         if all(str(t) in ("cpu", "disk") for t in targets):
             raise ValueError(f"device_map {device_map!r} puts the model on no GPU")
+    from .. import quant
+
+    quantized = quant.is_quantized(path)
+    if quantized and quantization is not None:
+        raise ValueError(f"{path} is already quantized: load it without --quantization")
     config = transformers.AutoConfig.from_pretrained(path)
     if config.model_type not in _ARCHITECTURES:
         raise ValueError(f"{path}: not a Gemma 4 model checkpoint ({config.model_type!r})")
@@ -93,6 +103,8 @@ def load_backend(
     )
     if device_map is not None:
         _check_on_gpus(path, model)
+    if quantized:  # before the move: the stored form goes to the device, not bf16
+        quant.apply(model.model.language_model, path, mode=quant_mode)
     use_prefix_bidir(model)
     # Split or quantized: the loader placed the model, and a later move can gather or reject it.
     return TransformersBackend(
