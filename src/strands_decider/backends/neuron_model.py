@@ -19,6 +19,7 @@ bf16. The attention scores are computed from float32 copies of q and k.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -116,6 +117,20 @@ def _attend(q: Any, k: Any, v: Any, bias: Any) -> Any:
 
 def _identity(x: Any) -> Any:
     return x
+
+
+def host_threads(n: int) -> None:
+    """Sets this process's torch threads to `n`, after one call into MKL's vector math library
+    (VML) on a single thread. VML sets itself up on its first call; when that call runs on
+    several OpenMP threads, about 1 process in 100 at 4 threads (1 in 10 at 12; torch 2.14, MKL
+    2024.2) computes one thread's chunk at VML's reduced accuracy. A rank's first VML call is its
+    rope tables' cos: that chunk's values then round to a neighbouring bf16 at ~1.5 % of its
+    elements, and every pass of that backend gives different rows."""
+    import torch
+
+    torch.set_num_threads(1)
+    torch.ones(8).cos()
+    torch.set_num_threads(n)
 
 
 _NKI_ATTN: list[Any] = []
@@ -581,12 +596,15 @@ class Rank:
         n = int(opts.get("max_positions", 32768 + 4096))
         pos = torch.arange(n).view(1, -1)
         dummy = torch.zeros(1, dtype=bf16)
-        tabs = {}
+        tabs, host = {}, []
         for lt in ("sliding_attention", "full_attention"):
             c, s_ = rot(dummy, pos, lt)
+            host += [t[0].contiguous().view(torch.uint8).numpy().tobytes() for t in (c, s_)]
             tabs[lt] = (c[0].contiguous().to(dev), s_[0].contiguous().to(dev))
         self.cos_s, self.sin_s = tabs["sliding_attention"]
         self.cos_f, self.sin_f = tabs["full_attention"]
+        # The host tables' digest (stats(): the tests compare it across fresh backends).
+        self.rope_md5 = hashlib.md5(b"".join(host), usedforsecurity=False).hexdigest()
 
         self._fns: dict[Any, Any] = {}
         self.compile_s: dict[str, float] = {}
@@ -760,7 +778,7 @@ def worker_main(
         import torch
 
         # 16+ ranks share the host: a few threads each, not one per core each.
-        torch.set_num_threads(int(opts.get("threads", 4)))
+        host_threads(int(opts.get("threads", 4)))
         torch._dynamo.config.cache_size_limit = 1024  # noqa: SLF001
         torch._dynamo.config.accumulated_cache_size_limit = 4096  # noqa: SLF001
         if world > 1:
@@ -786,7 +804,11 @@ def worker_main(
         if msg[0] == "stop":
             break
         if msg[0] == "stats":
-            st: dict[str, Any] = {"rank": rank, "compile_s": dict(r.compile_s)}
+            st: dict[str, Any] = {
+                "rank": rank,
+                "compile_s": dict(r.compile_s),
+                "rope_md5": r.rope_md5,
+            }
             try:
                 from torch.neuron import memory as mem
 
