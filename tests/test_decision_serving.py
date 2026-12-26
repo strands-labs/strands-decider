@@ -100,6 +100,12 @@ def test_serve_answers_a_model_checkpoint(ckpt):
         health = client.get("/health").json()
         r = client.post("/v1/systemone", json=request([image_b64(50, 90, "JPEG")]))
         assert client.post("/invocations", json=request()).status_code == 200
+        assert client.get("/ping").json() == health
+        assert health == {
+            "status": "ok",
+            "checkpoint": str(ckpt),
+            **client.app.state.engine.describe(),
+        }
     want = {"status": "ok", "checkpoint": str(ckpt), "model": "tiny", "images": True,
             "backend": "transformers", "device": "cpu", "dtype": "float32", "reuse_state": True,
             "max_concurrency": 1}  # fmt: skip
