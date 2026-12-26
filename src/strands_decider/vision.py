@@ -225,6 +225,8 @@ class VisionDeciderModel(StrandsDeciderModel):
         attn_implementation: str | None = None,
         trainable: bool = False,
         host_embeddings: bool | None = None,
+        quant_mode: str = "per-forward",
+        bf16_readout: bool = False,
     ) -> VisionDeciderModel:
         """Load a Strands Decider checkpoint (e.g. v19) onto the multimodal torso, to serve it.
 
@@ -235,6 +237,8 @@ class VisionDeciderModel(StrandsDeciderModel):
         """
         if trainable or host_embeddings is not None:
             raise ValueError("the multimodal model loads to serve only")
+        if bf16_readout or quant_mode != "per-forward":
+            raise ValueError("quantized decoder layers need an exported v2 checkpoint")
         from peft import set_peft_model_state_dict
         from safetensors.torch import load_file
         from transformers import AutoTokenizer

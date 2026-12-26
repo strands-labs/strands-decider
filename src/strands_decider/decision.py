@@ -160,6 +160,7 @@ def load_decision_engine(
     queue_timeout: float = 60.0,
     revision: str | None = None,
     device_map: str | dict[str, int | str] | None = None,
+    quant_mode: str = "per-forward",
 ) -> DecisionEngine:
     """The model checkpoint `checkpoint`, a directory or a Hub repo, on `device`. Its interface
     files are read and checked before the backend loads the weights. `reuse_state=False` runs each
@@ -200,6 +201,7 @@ def load_decision_engine(
         max_batch=max_batch,
         max_batch_tokens=max_batch_tokens,
         device_map=device_map,
+        quant_mode=quant_mode,
     )
     engine = DecisionEngine(
         backend,

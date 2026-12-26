@@ -66,6 +66,9 @@ quantization = ["bitsandbytes>=0.50"]
 # `register()` installs. vLLM is Linux + CUDA only, which the env marker encodes.
 vllm = ["vllm>=0.34,<0.35; sys_platform == 'linux'"]
 benchmark = ["boto3>=1.34", "matplotlib>=3.8"]
+# FP8 weights for the decoder's linear layers at load (strands_decider.quant, format "fp8").
+# The CPTC and GPTQ formats need nothing beyond the base install.
+quant = ["torchao>=0.13"]
 dev = [
     # The chat-template tests (tests/test_core_prompt.py) render Gemma 4's templates.
     "jinja2>=3.1",
@@ -156,6 +159,7 @@ module = [
     "mlx_lm.*",
     "PIL.*",
     "tokenizers",
+    "torchao.*",
 ]
 ignore_missing_imports = true
 
