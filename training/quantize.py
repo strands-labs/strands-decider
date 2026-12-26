@@ -6,6 +6,8 @@ model) and write a quantized copy of it.
     python -m training.quantize cptc <checkpoint> <out> --bits 4 --depth 16 [--hessians <dir>]
         [--tables <codes.json>] [--layers a:b]
     python -m training.quantize merge <out> <shard> ...
+    python -m training.quantize mix <out> <cptc-checkpoint> [--other <cptc-checkpoint> --take
+        <layers>] [--skip <layers>]
     python -m training.quantize gptq <checkpoint> <out> --hessians <dir> [--bits 4 --group 128]
     python -m training.quantize fp8 <checkpoint> <out>
 
@@ -14,6 +16,10 @@ The output is the checkpoint's own files (linked, not copied) plus `quant/`
 inside the decoder blocks are quantized: the readout, the norms and the embeddings keep their
 bf16 weights. Layers the model never runs (k_proj and v_proj of the KV-shared layers) are left
 out.
+
+An output is a new or empty directory outside its source, and options the stored form cannot hold
+are refused, both before any work starts. The finished checkpoint passes the loader's own check
+and then takes its name in one step, so a failed or interrupted run leaves no output.
 
 Hessians (`hessians`): YAQA's Sketch B (Tseng et al., arXiv 2505.22988, Section 3.2.2), one round
 of power iteration on the Fisher of the decision loss from identity factors. For each sequence s,
@@ -32,10 +38,13 @@ them. Tables are generated once per (L, K) on Gaussian samples and stored with t
 from __future__ import annotations
 
 import functools
+import glob
 import json
 import os
+import shutil
 import time
 import zlib
+from collections import Counter
 from collections.abc import Iterable
 from typing import Any
 
@@ -49,10 +58,14 @@ from strands_decider.modeling import StrandsDeciderModel
 from strands_decider.quant import cptc, hadamard, rounding
 from strands_decider.quant.runtime import (
     CONFIG_FILE,
+    CPTC_FORMAT,
     QUANT_DIR,
+    TILE,
     WEIGHTS_FILE,
+    check,
     decoder_linears,
     pack_nibbles,
+    read_config,
 )
 
 from .data.collate import CollatorConfig, SystemOneCollator
@@ -60,7 +73,22 @@ from .data.format import Example, read_jsonl
 
 app = typer.Typer(help=__doc__.splitlines()[0], no_args_is_help=True)
 LOADING = 0.9  # the paper's loading factor (Appendix C.5, scale_override)
-CPTC_FORMAT = 1
+
+
+def _layer_range(spec: str) -> tuple[int, int]:
+    lo, colon, hi = spec.partition(":")
+    try:
+        first, last = int(lo or 0), int(hi or 10**9)
+    except ValueError:
+        first, last = 0, 0
+    if (spec and not colon) or not 0 <= first < last:
+        raise typer.BadParameter(f"--layers is a:b with a < b, not {spec!r}")
+    return first, last
+
+
+def _block(name: str) -> int:
+    """The decoder block of layer `layers.<i>...`."""
+    return int(name.split(".")[1])
 
 
 def used_linears(model: StrandsDeciderModel) -> dict[str, nn.Linear]:
@@ -75,21 +103,29 @@ def used_linears(model: StrandsDeciderModel) -> dict[str, nn.Linear]:
     return out
 
 
+def admit_output(out: str, *sources: str) -> None:
+    """Refuse, before any work, an output that would mix with other files or change a source:
+    `out` must be a new or empty directory that is not, and is not inside, a source."""
+    real = os.path.realpath(out)
+    for src in sources:
+        held = os.path.realpath(src)
+        if not os.path.isdir(held):
+            raise typer.BadParameter(f"{src} is not a checkpoint directory on this machine")
+        if os.path.commonpath([real, held]) == held:
+            raise typer.BadParameter(f"{out} is in the source {src}: write to another directory")
+    if os.path.exists(real) and (not os.path.isdir(real) or os.listdir(real)):
+        raise typer.BadParameter(f"{out} is not an empty directory: write to a new one")
+
+
 def link_checkpoint(src: str, out: str) -> None:
-    """`out` with a link to each of `src`'s files and a copy of decision_config.json (which
-    calibration rewrites). An existing quant/ is refused."""
-    os.makedirs(out, exist_ok=True)
-    if os.path.exists(os.path.join(out, QUANT_DIR)):
-        raise FileExistsError(f"{out}/{QUANT_DIR} exists")
+    """Fill the new directory `out` with a link to each of `src`'s files and a copy of
+    decision_config.json (which calibration rewrites)."""
     for f in os.listdir(src):
-        if f == QUANT_DIR or os.path.isdir(os.path.join(src, f)):
+        if os.path.isdir(os.path.join(src, f)):
             continue
         dst = os.path.join(out, f)
-        if os.path.lexists(dst):
-            continue
         if f == "decision_config.json":
-            with open(os.path.join(src, f), "rb") as a, open(dst, "wb") as b:
-                b.write(a.read())
+            shutil.copyfile(os.path.join(src, f), dst)
         else:
             os.symlink(os.path.realpath(os.path.join(src, f)), dst)
 
@@ -104,6 +140,41 @@ def write_quant(out: str, config: dict[str, Any], tensors: dict[str, torch.Tenso
     with open(os.path.join(d, CONFIG_FILE), "w", encoding="utf-8") as fh:
         json.dump(config, fh, indent=2)
         fh.write("\n")
+
+
+def publish(
+    source: str,
+    out: str,
+    config: dict[str, Any],
+    tensors: dict[str, torch.Tensor],
+    shapes: dict[str, tuple[int, ...]],
+) -> None:
+    """Write `out`, the checkpoint `source` with this stored form, whole or not at all: checked as
+    the loader checks it, built beside `out`, then renamed (which fails if `out` has filled up)."""
+    check(config, tensors, shapes, out)
+    admit_output(out, source)
+    real = os.path.realpath(out)
+    partial = f"{real}.{os.getpid()}.partial"
+    os.makedirs(partial)
+    try:
+        link_checkpoint(source, partial)
+        write_quant(partial, config, tensors)
+        os.rename(partial, real)
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+
+
+def _shapes(layers: dict[str, nn.Linear]) -> dict[str, tuple[int, ...]]:
+    return {name: tuple(lin.weight.shape) for name, lin in layers.items()}
+
+
+def _admit_layers(layers: dict[str, nn.Linear]) -> None:
+    if not layers:
+        raise typer.BadParameter("no decoder layer is left to quantize")
+    biased = [name for name, lin in layers.items() if lin.bias is not None]
+    if biased:
+        raise typer.BadParameter(f"quantized layers have no bias: {biased[:5]}")
 
 
 def load(checkpoint: str, device: str) -> StrandsDeciderModel:
@@ -177,6 +248,24 @@ def _recompute(blocks: Iterable[nn.Module]) -> None:
         )
 
 
+def admit_hessians(out: str, checkpoint: str, run: dict[str, Any]) -> None:
+    """Passes over `--layers` ranges share `out`; refuse one that holds another run's factors, or
+    that is in the checkpoint."""
+    if os.path.commonpath([os.path.realpath(out), os.path.realpath(checkpoint)]) == (
+        os.path.realpath(checkpoint)
+    ):
+        raise typer.BadParameter(f"{out} is in the checkpoint: write to another directory")
+    want = {"checkpoint": checkpoint, **run}
+    metas = glob.glob(os.path.join(glob.escape(out), "hessians-*.json"))
+    if not metas and glob.glob(os.path.join(glob.escape(out), "layer*.safetensors")):
+        raise typer.BadParameter(f"{out} holds Hessians of an unfinished or unknown run")
+    for path in metas:
+        with open(path, encoding="utf-8") as fh:
+            meta = json.load(fh)
+        if any(meta.get(k) != v for k, v in want.items()):
+            raise typer.BadParameter(f"{out} holds the Hessians of another run ({path})")
+
+
 @app.command("hessians")
 def hessians_cmd(
     checkpoint: str = typer.Argument(...),
@@ -194,15 +283,15 @@ def hessians_cmd(
     pass sees the same sequences and the same sampled labels."""
     import random
 
+    first, last = _layer_range(layers_range)
+    admit_hessians(out, checkpoint, {"data": data, "requested": n, "seed": seed})
     # TF32 products: their error is far below the 1% damping that rounding adds to H.
     torch.set_float32_matmul_precision("high")
     model = load(checkpoint, device)
     for p in model.parameters():
         p.requires_grad_(False)
-    every = used_linears(model)
-    lo, _, hi = layers_range.partition(":")
-    first, last = int(lo or 0), int(hi or 10**9)
-    layers = {k: v for k, v in every.items() if first <= int(k.split(".")[1]) < last}
+    layers = {k: v for k, v in used_linears(model).items() if first <= _block(k) < last}
+    _admit_layers(layers)
     for lin in layers.values():  # the hooks need a graph through every layer's input
         lin.weight.requires_grad_(True)
     examples: list[Example] = list(read_jsonl(data))
@@ -254,6 +343,7 @@ def hessians_cmd(
         "checkpoint": checkpoint,
         "data": data,
         "layers": layers_range or "all",
+        "requested": n,
         "sequences": done,
         "tokens": taps.tokens,
         "seed": seed,
@@ -295,6 +385,40 @@ def _hessians(path: str | None) -> Hessians | None:
 # ---------------------------------------------------------------- CPTC
 
 
+def _matcher(option: str, spec: str, names: Iterable[str]) -> list[str]:
+    """The comma-separated layer-name substrings of `spec`; each must match some layer."""
+    parts = [p for p in spec.split(",") if p]
+    names = list(names)
+    for p in parts:
+        if not any(p in n for n in names):
+            raise typer.BadParameter(f"{option} {p!r} matches no quantizable decoder layer")
+    return parts
+
+
+def _bits_of(spec: str) -> dict[str, int]:
+    try:
+        return {s: int(k) for s, k in (kv.split("=") for kv in spec.split(",") if kv)}
+    except ValueError as exc:
+        raise typer.BadParameter(f"--bits-of is name=K,..., not {spec!r}") from exc
+
+
+def _stored_tables(path: str | None, depth: int) -> dict[int, tuple[cptc.Code, float]]:
+    """The codes of a `tables` file by K, each checked to be the K it is filed under."""
+    if path is None:
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        stored = json.load(fh)
+    out = {}
+    for key, entry in stored.items():
+        code = cptc.Code.from_dict(entry["code"])
+        if str(code.bits) != key or code.depth != depth:
+            raise typer.BadParameter(
+                f"{path}: K={key} holds K={code.bits}, L={code.depth}, not K={key}, L={depth}"
+            )
+        out[code.bits] = code, float(entry["effective_bits"])
+    return out
+
+
 def make_code(
     bits: int, depth: int, *, samples: int, rounds: int, device: str
 ) -> tuple[cptc.Code, float]:
@@ -315,11 +439,6 @@ def _signs(name: str, rows: int, cols: int, seed: int, device: str) -> tuple[tor
     layer gets the same signs in any shard."""
     gen = torch.Generator().manual_seed(seed * 1_000_003 + zlib.crc32(name.encode()))
     return hadamard.signs(cols, gen).to(device), hadamard.signs(rows, gen).to(device)
-
-
-def _layer_range(spec: str) -> tuple[int, int]:
-    lo, _, hi = spec.partition(":")
-    return int(lo or 0), int(hi or 10**9)
 
 
 @app.command("tables")
@@ -361,38 +480,56 @@ def cptc_cmd(
     tables: str | None = typer.Option(None, "--tables", help="From `tables`; else generated."),
     layers_range: str = typer.Option("", "--layers", help="a:b, the decoder layers of a shard."),
     seed: int = typer.Option(0, "--seed", help="The RHT sign vectors."),
-    group_tiles: int = typer.Option(1 << 13, "--group-tiles", help="Tiles per encoder call."),
+    group_tiles: int = typer.Option(
+        1 << 13, "--group-tiles", min=1, help="Tiles per encoder call."
+    ),
     group_layers: int = typer.Option(
-        1, "--group-layers", help="Decoder layers rounded together: more memory, fewer calls."
+        1,
+        "--group-layers",
+        min=1,
+        help="Decoder layers rounded together: more memory, fewer calls.",
     ),
     device: str = typer.Option("cuda", "--device"),
 ) -> None:
     """CPTC: RHT, one scale per matrix, adaptive rounding, K bits per value. A `--layers` shard
     writes only its layers; `merge` joins shards into one checkpoint."""
     t0 = time.time()
-    model = load(checkpoint, device)
+    admit_output(out, checkpoint)
     first, last = _layer_range(layers_range)
-    layers = {n: m for n, m in used_linears(model).items() if first <= int(n.split(".")[1]) < last}
-    skipped = [n for n in layers if any(s and s in n for s in skip.split(","))]
-    names = [n for n in layers if n not in skipped]
-    overrides = dict(kv.split("=") for kv in bits_of.split(",") if kv)
-    k_of = {n: next((int(k) for s, k in overrides.items() if s in n), bits) for n in names}
+    if sides not in ("two", "in"):
+        raise typer.BadParameter(f"--sides is two or in, not {sides!r}")
+    overrides = _bits_of(bits_of)
+    for k in {bits, *overrides.values()}:
+        try:
+            cptc.coefficients(depth, k)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    stored = _stored_tables(tables, depth)
+    model = load(checkpoint, device)
+    every = used_linears(model)
+    skips = _matcher("--skip", skip, every)
+    _matcher("--bits-of", ",".join(overrides), every)
+    layers = {n: m for n, m in every.items() if first <= _block(n) < last}
+    skipped = [n for n in layers if any(s in n for s in skips)]
+    layers = {n: m for n, m in layers.items() if n not in skipped}
+    _admit_layers(layers)
+    names, shapes = list(layers), _shapes(layers)
+    for name, (rows, cols) in shapes.items():
+        try:
+            hadamard.split(rows), hadamard.split(cols)
+        except ValueError as exc:
+            raise typer.BadParameter(f"{name}: {exc}") from exc
+        if rows % TILE or cols % TILE:
+            raise typer.BadParameter(
+                f"{name}: {rows} x {cols} is not made of {TILE} x {TILE} tiles"
+            )
+    k_of = {n: next((k for s, k in overrides.items() if s in n), bits) for n in names}
     codes: dict[int, cptc.Code] = {}
     table_bits: dict[int, float] = {}
-    stored = {}
-    if tables:
-        with open(tables, encoding="utf-8") as fh:
-            stored = json.load(fh)
     for k in sorted(set(k_of.values())):
-        if str(k) in stored:
-            codes[k] = cptc.Code.from_dict(stored[str(k)]["code"])
-            table_bits[k] = float(stored[str(k)]["effective_bits"])
-            if codes[k].depth != depth:
-                raise typer.BadParameter(f"{tables}: K={k} is L={codes[k].depth}, not {depth}")
-        else:
-            codes[k], table_bits[k] = make_code(
-                k, depth, samples=table_samples, rounds=table_rounds, device=device
-            )
+        codes[k], table_bits[k] = stored.get(k) or make_code(
+            k, depth, samples=table_samples, rounds=table_rounds, device=device
+        )
         print(f"[cptc] table L={depth} K={k}: {table_bits[k]:.3f} effective bits", flush=True)
     hs = _hessians(hessians)
     tensors: dict[str, torch.Tensor] = {}
@@ -417,7 +554,7 @@ def cptc_cmd(
         # `group_layers` layers at a time: their matrices round together, a quantizer call per step.
         by_layer: dict[int, list[str]] = {}
         for n in group:
-            by_layer.setdefault(int(n.split(".")[1]) // group_layers, []).append(n)
+            by_layer.setdefault(_block(n) // group_layers, []).append(n)
         rms_table = float(code.table.double().square().mean().sqrt())
         for idx, members in by_layer.items():
             jobs = []
@@ -456,7 +593,6 @@ def cptc_cmd(
                 f"{time.time() - t0:.0f}s",
                 flush=True,
             )
-    link_checkpoint(checkpoint, out)
     config = {
         "format": "cptc",
         "format_version": CPTC_FORMAT,
@@ -470,11 +606,11 @@ def cptc_cmd(
         "loading": LOADING,
         "seed": seed,
         "layer_range": layers_range or "all",
-        "source": checkpoint,
+        "source": os.path.abspath(checkpoint),
         "seconds": round(time.time() - t0),
         "layer_error": report,
     }
-    write_quant(out, config, tensors)
+    publish(checkpoint, out, config, tensors, shapes)
     print(
         json.dumps(
             {
@@ -486,7 +622,56 @@ def cptc_cmd(
     )
 
 
-# ---------------------------------------------------------------- GPTQ and FP8
+# ---------------------------------------------------------------- joining CPTC checkpoints
+
+# What two CPTC checkpoints must share for their layers to go into one.
+SAME = ("format", "format_version", "source", "seed", "rounding", "hessians", "loading")
+
+
+def _same_run(paths: list[str]) -> list[dict[str, Any]]:
+    configs = [read_config(p) for p in paths]
+    for p, c in zip(paths, configs, strict=True):
+        if c["format"] != "cptc":
+            raise typer.BadParameter(f"{p}: {c['format']}, not cptc")
+        codes, first = c["codes"], configs[0]["codes"]
+        if any(c.get(k) != configs[0].get(k) for k in SAME) or any(
+            codes[k] != first[k] for k in codes.keys() & first.keys()
+        ):
+            raise typer.BadParameter(f"{p}: not made by the same recipe as {paths[0]}")
+    return configs
+
+
+def _join(
+    out: str, source: str, parts: list[tuple[str, dict[str, Any], list[str]]], **extra: Any
+) -> None:
+    """Publish the named layers of each (path, quant.json) as one checkpoint."""
+    from safetensors import safe_open
+
+    names = [n for _, _, take in parts for n in take]
+    if not names:
+        raise typer.BadParameter("no decoder layer is left quantized")
+    tensors: dict[str, torch.Tensor] = {}
+    for path, _, take in parts:
+        with safe_open(os.path.join(path, QUANT_DIR, WEIGHTS_FILE), framework="pt") as f:
+            for n in take:
+                for suffix in ("words", "s_in", "s_out", "scale"):
+                    tensors[f"{n}.{suffix}"] = f.get_tensor(f"{n}.{suffix}")
+    code_of = {n: c["code_of"][n] for _, c, take in parts for n in take}
+    used = set(code_of.values())
+    config = {
+        **parts[0][1],
+        "layers": names,
+        "code_of": code_of,
+        "codes": {k: v for _, c, _ in parts for k, v in c["codes"].items() if k in used},
+        "table_effective_bits": {
+            k: v for _, c, _ in parts for k, v in c["table_effective_bits"].items() if k in used
+        },
+        "layer_error": {n: c["layer_error"][n] for _, c, take in parts for n in take},
+        "source": os.path.abspath(source),
+        **extra,
+    }
+    shapes = {n: (tensors[f"{n}.s_out"].numel(), tensors[f"{n}.s_in"].numel()) for n in names}
+    publish(source, out, config, tensors, shapes)
 
 
 @app.command("merge")
@@ -494,37 +679,72 @@ def merge_cmd(
     out: str = typer.Argument(..., help="The merged checkpoint."),
     shards: list[str] = typer.Argument(..., help="`cptc --layers` outputs of one checkpoint."),
 ) -> None:
-    """Join CPTC shards (the same source, codes and seed; disjoint layers) into one checkpoint."""
-    from safetensors.torch import load_file
-
-    configs = []
-    for s in shards:
-        with open(os.path.join(s, QUANT_DIR, CONFIG_FILE), encoding="utf-8") as fh:
-            configs.append(json.load(fh))
-    first = configs[0]
-    same = ("format", "source", "seed", "codes", "rounding", "hessians", "loading")
-    for s, c in zip(shards, configs, strict=True):
-        if any(c.get(k) != first.get(k) for k in same):
-            raise typer.BadParameter(f"{s}: not a shard of the same run as {shards[0]}")
+    """Join CPTC shards (the same source, tables and seed; disjoint layers) into one checkpoint."""
+    configs = _same_run(shards)
+    source = configs[0]["source"]
+    admit_output(out, source, *shards)
     names = [n for c in configs for n in c["layers"]]
     if len(set(names)) != len(names):
         raise typer.BadParameter("shards overlap")
-    tensors: dict[str, torch.Tensor] = {}
-    for s in shards:
-        tensors |= load_file(os.path.join(s, QUANT_DIR, WEIGHTS_FILE))
-    link_checkpoint(first["source"], out)
-    config = {
-        **first,
-        "layers": names,
-        "skipped": [n for c in configs for n in c["skipped"]],
-        "code_of": {k: v for c in configs for k, v in c["code_of"].items()},
-        "layer_error": {k: v for c in configs for k, v in c["layer_error"].items()},
-        "layer_range": "all",
-        "shards": [c.get("layer_range") for c in configs],
-        "seconds": max(c["seconds"] for c in configs),
-    }
-    write_quant(out, config, tensors)
+    ranges = [c.get("layer_range") for c in configs]
+    _join(
+        out,
+        source,
+        [(s, c, c["layers"]) for s, c in zip(shards, configs, strict=True)],
+        skipped=[n for c in configs for n in c["skipped"]],
+        layer_range="+".join(map(str, ranges)),
+        shards=ranges,
+        seconds=max(c["seconds"] for c in configs),
+    )
     print(f"[merge] {len(names)} layers from {len(shards)} shards -> {out}")
+
+
+@app.command("mix")
+def mix_cmd(
+    out: str = typer.Argument(..., help="The new checkpoint."),
+    base: str = typer.Argument(..., help="A `cptc` checkpoint."),
+    other: str | None = typer.Option(
+        None, "--other", help="A `cptc` checkpoint of the same source and recipe at another K."
+    ),
+    take: str = typer.Option(
+        "", "--take", help="Comma-separated layer-name substrings to take from --other."
+    ),
+    skip: str = typer.Option(
+        "", "--skip", help="Comma-separated layer-name substrings to leave in bf16."
+    ),
+    source: str | None = typer.Option(
+        None, "--source", help="Where the source checkpoint is now, if it has moved."
+    ),
+) -> None:
+    """A mixed-K or partly bf16 checkpoint from finished ones, without encoding again. A layer's
+    codes depend on its own weight, Hessians, table and signs only, so this is what `cptc` writes
+    with `--bits-of` and `--skip`."""
+    if (other is None) != (not take):
+        raise typer.BadParameter("--other and --take go together")
+    paths = [base] if other is None else [base, other]
+    configs = _same_run(paths)
+    where = source or configs[0]["source"]
+    admit_output(out, where, *paths)
+    every = configs[0]["layers"]
+    skips, takes = _matcher("--skip", skip, every), _matcher("--take", take, every)
+    skipped = [n for n in every if any(s in n for s in skips)]
+    taken = [n for n in every if n not in skipped and any(t in n for t in takes)]
+    kept = [n for n in every if n not in skipped and n not in taken]
+    if taken and (lacking := set(taken) - set(configs[1]["layers"])):
+        raise typer.BadParameter(f"{other} does not hold {sorted(lacking)[:5]}")
+    parts = [(p, c, t) for p, c, t in zip(paths, configs, (kept, taken), strict=False) if t]
+    _join(
+        out,
+        where,
+        parts,
+        skipped=[*configs[0]["skipped"], *skipped],
+        mixed_from=[os.path.abspath(p) for p in paths],
+    )
+    counts = Counter(c["code_of"][n] for _, c, t in parts for n in t)
+    print(f"[mix] layers by K {dict(counts)}, {len(skipped)} left in bf16 -> {out}")
+
+
+# ---------------------------------------------------------------- GPTQ and FP8
 
 
 @app.command("gptq")
@@ -532,14 +752,23 @@ def gptq_cmd(
     checkpoint: str = typer.Argument(...),
     out: str = typer.Argument(...),
     hessians: str = typer.Option(..., "--hessians"),
-    bits: int = typer.Option(4, "--bits"),
-    group: int = typer.Option(128, "--group"),
+    bits: int = typer.Option(4, "--bits", help="4: the stored form packs two codes per byte."),
+    group: int = typer.Option(128, "--group", help="Input columns per scale; divides 128."),
     device: str = typer.Option("cuda", "--device"),
 ) -> None:
     """GPTQ, asymmetric integer groups along the input, with X^T X from `hessians`."""
     t0 = time.time()
+    admit_output(out, checkpoint)
+    if bits != 4:
+        raise typer.BadParameter(f"--bits is 4, not {bits}: the stored form packs 4-bit codes")
+    if group < 1 or 128 % group:
+        raise typer.BadParameter(f"--group divides 128, the rounding block; {group} does not")
     model = load(checkpoint, device)
     layers = used_linears(model)
+    _admit_layers(layers)
+    shapes = _shapes(layers)
+    if odd := [n for n, (_, cols) in shapes.items() if cols % group or cols % 2]:
+        raise typer.BadParameter(f"columns do not split into groups of {group}: {odd[:5]}")
     hs = Hessians(hessians)
     tensors: dict[str, torch.Tensor] = {}
     report = {}
@@ -551,7 +780,6 @@ def gptq_cmd(
         tensors[f"{name}.packed"] = pack_nibbles(q)
         tensors[f"{name}.scales"] = scales.to(torch.bfloat16)
         tensors[f"{name}.zeros"] = zeros.to(torch.bfloat16)
-    link_checkpoint(checkpoint, out)
     config = {
         "format": "int",
         "bits": bits,
@@ -559,11 +787,11 @@ def gptq_cmd(
         "layers": list(layers),
         "rounding": "gptq",
         "hessians": hessians,
-        "source": checkpoint,
+        "source": os.path.abspath(checkpoint),
         "seconds": round(time.time() - t0),
         "layer_error": report,
     }
-    write_quant(out, config, tensors)
+    publish(checkpoint, out, config, tensors, shapes)
     print(json.dumps({k: v for k, v in config.items() if k not in ("layers", "layer_error")}))
 
 
@@ -574,11 +802,11 @@ def fp8_cmd(
     device: str = typer.Option("cpu", "--device"),
 ) -> None:
     """FP8 (torchao Float8WeightOnlyConfig, per-row scales), applied at load: no stored form."""
-    model = load(checkpoint, device)
-    link_checkpoint(checkpoint, out)
-    write_quant(
-        out, {"format": "fp8", "layers": list(used_linears(model)), "source": checkpoint}, {}
-    )
+    admit_output(out, checkpoint)
+    layers = used_linears(load(checkpoint, device))
+    _admit_layers(layers)
+    config = {"format": "fp8", "layers": list(layers), "source": os.path.abspath(checkpoint)}
+    publish(checkpoint, out, config, {}, _shapes(layers))
 
 
 if __name__ == "__main__":

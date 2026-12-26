@@ -2,6 +2,7 @@
 
     python -m evaluation.quant_bench run <checkpoint> --out <dir> [--quant-mode per-forward]
     python -m evaluation.quant_bench compare <baseline-out> <variant-out> ...
+    python -m evaluation.quant_bench sensitivity <checkpoint> <variant> --out <file.json>
 
 Data: Typed Decisions (LocalLLaMA/typed-decisions at REVISION, Apache-2.0), the benchmark the
 v2 model cards report. Its train split (1,200 cases, 6,000 decisions) is the calibration set
@@ -9,7 +10,7 @@ and its test split (400 cases, 2,000 decisions) the evaluation set: disjoint by 
 Each case is one state and five questions; each question is one row here, labelled with the
 argmax of the gold distribution and trained-on as that distribution (`Example.target`).
 
-`run` loads the checkpoint once onto CUDA and reports, on the evaluation split:
+`run` loads the checkpoint once onto `--device` and reports, on the evaluation split:
 
 - memory: the torso's resident weight bytes, CUDA memory allocated after load and the peak while
   evaluating (through `StrandsDeciderModel`), the same two for the serving engine, and the bytes
@@ -29,6 +30,8 @@ It writes `result.json` and `predictions.jsonl` (each decision's probabilities, 
 decision_config.json (refused when that file is a link, as in a Hub cache snapshot).
 `compare` reports, for each variant, KL(baseline || variant) per decision and a cluster
 bootstrap over cases of the accuracy and ECE differences from the baseline.
+`sensitivity` ranks the decoder blocks by how far a variant's version of each one alone moves the
+answers, on calibration cases only, to choose the blocks a mixed variant should spare.
 
 Needs pyarrow (the `train` extra installs it with datasets). Results: evaluation/quantization.md.
 """
@@ -172,9 +175,24 @@ def reuse_decoded(model: torch.nn.Module) -> None:
             m._weight = lambda _, w=w: w  # type: ignore[method-assign]
 
 
+# These CUDA calls name `device`: without it torch uses the current GPU, not `--device`'s.
 def _sync(device: str) -> None:
     if device.startswith("cuda"):
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(device)
+
+
+def _reset_peak(device: str) -> None:
+    if device.startswith("cuda"):
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def _allocated(device: str) -> int | None:
+    return torch.cuda.memory_allocated(device) if device.startswith("cuda") else None
+
+
+def _peak(device: str) -> int | None:
+    return torch.cuda.max_memory_allocated(device) if device.startswith("cuda") else None
 
 
 def latency(
@@ -187,11 +205,9 @@ def latency(
     from strands_decider.decision import load_decision_engine
 
     gc.collect()  # torchao weights sit in reference cycles: free the evaluated model for real
-    if device.startswith("cuda"):
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
+    _reset_peak(device)
     engine = load_decision_engine(checkpoint, device=device, quant_mode=quant_mode)
-    resident = torch.cuda.memory_allocated() if device.startswith("cuda") else None
+    resident = _allocated(device)
     times = []
     for i in range(n + 3):
         case = cases[i % len(cases)]
@@ -203,7 +219,7 @@ def latency(
         if i >= 3:
             times.append(time.perf_counter() - t0)
     times.sort()
-    peak = torch.cuda.max_memory_allocated() if device.startswith("cuda") else None
+    peak = _peak(device)
     return {
         "p50_s": statistics.median(times),
         "p95_s": times[max(math.ceil(0.95 * len(times)) - 1, 0)],
@@ -232,7 +248,11 @@ def run_cmd(
     batch_size: int = typer.Option(16, "--batch-size"),
     limit: int = typer.Option(0, "--limit", help="Cases per split (0: all), for a smoke run."),
     write: bool = typer.Option(False, "--write-temperature"),
-    device: str = typer.Option("cuda", "--device", help="cuda; cpu for a smoke run."),
+    device: str = typer.Option(
+        "cuda",
+        "--device",
+        help="cuda or cuda:<i>, the GPU loaded and measured; cpu for a smoke run.",
+    ),
     latency_n: int = typer.Option(30, "--latency-n"),
     reuse: bool = typer.Option(
         False,
@@ -242,8 +262,12 @@ def run_cmd(
     ),
 ) -> None:
     """Load, fit the temperature on the train split, evaluate on the test split."""
+    held, real = os.path.realpath(checkpoint), os.path.realpath(out)
+    if os.path.isdir(held) and os.path.commonpath([held, real]) == held:
+        raise typer.BadParameter(f"{out} is in the checkpoint: write to another directory")
+    if os.path.exists(os.path.join(out, "result.json")):
+        raise typer.BadParameter(f"{out} holds another run's result: write to a new directory")
     os.makedirs(out, exist_ok=True)
-    cuda = device.startswith("cuda")
     calib_cases, test_cases = typed_decisions_cases("train"), typed_decisions_cases("test")
     if limit:
         calib_cases, test_cases = calib_cases[:limit], test_cases[:limit]
@@ -255,21 +279,20 @@ def run_cmd(
     readout_dtype = str(next(model.head.parameters()).dtype)
     _sync(device)
     load_s = time.perf_counter() - t0
-    after_load = torch.cuda.memory_allocated() if cuda else None
+    after_load = _allocated(device)
     weights = _weight_bytes(model.torso)
     length = model.config.max_length
     if reuse:
         with torch.no_grad():
             reuse_decoded(model)
 
-    if cuda:
-        torch.cuda.reset_peak_memory_stats()
+    _reset_peak(device)
     t1 = time.perf_counter()
     tl, ty, ts, tex = collect_logits(
         model, test, device=device, batch_size=batch_size, max_length=length
     )
     eval_s = time.perf_counter() - t1
-    peak = torch.cuda.max_memory_allocated() if cuda and not reuse else None
+    peak = None if reuse else _peak(device)
     cl, cy, cs, _ = collect_logits(
         model, calib, device=device, batch_size=batch_size, max_length=length
     )
@@ -279,8 +302,6 @@ def run_cmd(
     pre = predictions_from_logits(tl, ty, ts, tex, shipped, eps)
     post = predictions_from_logits(tl, ty, ts, tex, fitted, eps)
     del model
-    if cuda:
-        torch.cuda.empty_cache()
     lat = latency(checkpoint, test_cases, device, quant_mode, latency_n)
     if write:
         write_temperature(checkpoint, fitted)
@@ -292,7 +313,7 @@ def run_cmd(
         "variant": None if q is None else {k: v for k, v in q.items() if k not in skip},
         "quantized_layers": 0 if q is None else len(q["layers"]),
         "quant_mode": None if q is None else ("torchao" if q["format"] == "fp8" else quant_mode),
-        "gpu": torch.cuda.get_device_name() if cuda else device,
+        "gpu": torch.cuda.get_device_name(device) if device.startswith("cuda") else device,
         "readout_dtype": readout_dtype,
         "reuse_decoded": reuse,
         "dataset_revision": REVISION,
@@ -405,6 +426,58 @@ def compare_cmd(
             )
             row[key] = bootstrap(base, preds, key)
         print(json.dumps(row))
+
+
+@app.command("sensitivity")
+def sensitivity_cmd(
+    checkpoint: str = typer.Argument(..., help="The unquantized v2 model checkpoint."),
+    variant: str = typer.Argument(..., help="A `cptc` or `gptq` checkpoint made from it."),
+    out: str = typer.Option(..., "--out", help="A JSON file."),
+    cases: int = typer.Option(100, "--cases", help="Calibration cases, drawn with a fixed seed."),
+    batch_size: int = typer.Option(16, "--batch-size"),
+    device: str = typer.Option("cuda", "--device"),
+) -> None:
+    """Rank the decoder blocks: the KL from the bf16 answers of the bf16 model with one block's
+    layers taken from `variant`. Reads calibration cases only, so a mix chosen from it has not
+    seen the evaluation split."""
+    from safetensors.torch import load_file
+
+    drawn = random.Random(0).sample(typed_decisions_cases("train"), cases)
+    rows = to_examples(drawn)
+    model = StrandsDeciderModel.load(checkpoint, bf16_readout=True).to(device).eval()
+    config = quant.runtime.read_config(variant)
+    weights = load_file(os.path.join(variant, quant.QUANT_DIR, quant.runtime.WEIGHTS_FILE))
+    linears = quant.runtime.decoder_linears(model.torso)
+    shapes = {n: tuple(lin.weight.shape) for n, lin in linears.items()}
+    quant.runtime.check(config, weights, shapes, variant)
+    t, eps = float(model.config.temperature), model.config.ordinal_smoothing
+
+    def answers() -> list[list[float]]:
+        lo, y, s, ex = collect_logits(
+            model, rows, device=device, batch_size=batch_size, max_length=model.config.max_length
+        )
+        return [p.probs for p in predictions_from_logits(lo, y, s, ex, t, eps)]
+
+    base = answers()
+    blocks: dict[str, list[str]] = {}
+    for name in config["layers"]:
+        blocks.setdefault(name.split(".")[1], []).append(name)
+    moved = {}
+    for block, names in blocks.items():
+        kept = {n: linears[n].weight.data for n in names}
+        for n in names:
+            layer = quant.runtime.stored_layer(config, weights, n, mode="dequantized")
+            assert layer.weight is not None
+            linears[n].weight.data = layer.weight.data.to(device)
+        moved[block] = statistics.mean(kl(a, b) for a, b in zip(base, answers(), strict=True))
+        for n, w in kept.items():
+            linears[n].weight.data = w
+        print(f"[sensitivity] block {block}: {moved[block]:.6f}", flush=True)
+    ranked = sorted(moved, key=lambda b: -moved[b])
+    with open(out, "w", encoding="utf-8") as fh:
+        result = {"variant": variant, "cases": cases, "kl_by_block": moved, "ranked": ranked}
+        json.dump(result, fh, indent=2)
+    print(json.dumps(ranked))
 
 
 if __name__ == "__main__":

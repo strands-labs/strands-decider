@@ -309,6 +309,52 @@ def test_apply_refuses_layers_the_torso_lacks(tmp_path):
         runtime.apply(torch.nn.Module(), str(tmp_path))
 
 
+def test_a_stored_form_the_layers_cannot_hold_is_refused(code):
+    name, shapes = "layers.0.q", {"layers.0.q": (32, 64)}
+    words, s_in, s_out, scale, _ = _cptc_layer(code, 32, 64, 0)
+    cfg = {
+        "format": "cptc",
+        "layers": [name],
+        "code_of": {name: "4"},
+        "codes": {"4": code.to_dict()},
+    }
+    good = {
+        f"{name}.words": words,
+        f"{name}.s_in": s_in,
+        f"{name}.s_out": s_out,
+        f"{name}.scale": torch.tensor(scale),
+    }
+    runtime.check(cfg, good, shapes, "x")
+    gptq = {"format": "int", "bits": 4, "group": 32, "layers": [name]}
+    q, scales, zeros, _ = rounding.gptq(torch.randn(32, 64), torch.eye(64), group=32, block=32)
+    ints = {
+        f"{name}.packed": runtime.pack_nibbles(q),
+        f"{name}.scales": scales,
+        f"{name}.zeros": zeros,
+    }
+    runtime.check(gptq, ints, shapes, "x")
+
+    k3 = cptc.Code.make(3, 8, code.table).to_dict()
+    short = {**code.to_dict(), "table": [0.0]}
+    without = {k: v for k, v in good.items() if not k.endswith("s_in")}
+    for config, weights, why in [
+        ({**cfg, "layers": []}, good, "no quantized layers"),
+        ({**cfg, "format": "awq"}, good, "unknown quantized format"),
+        ({**cfg, "format_version": 2}, good, "version 2"),
+        ({**cfg, "codes": {"4": k3}}, good, "holds a K=3 table"),
+        ({**cfg, "codes": {"3": k3}, "code_of": {name: "3"}}, good, "words is"),
+        ({**cfg, "codes": {"4": short}}, good, "holds 127 values"),
+        ({**cfg, "code_of": {}}, good, "is missing"),
+        (cfg, without, "s_in is not stored"),
+        (cfg, {**good, f"{name}.words": words.long()}, "words is torch.int64"),
+        ({**gptq, "bits": 3}, ints, "4-bit codes, not 3-bit"),
+        ({**gptq, "group": 16}, ints, "scales is"),
+        ({**gptq, "group": 48}, ints, "do not split"),
+    ]:
+        with pytest.raises(ValueError, match=why):
+            runtime.check(config, weights, shapes, "x")
+
+
 # ---------------------------------------------------------------- the benchmark's scoring
 
 
@@ -374,3 +420,84 @@ def test_reuse_decoded_changes_no_output(code):
     model[0].words.zero_()  # the stored codes are not read again
     model[1].packed.zero_()
     assert torch.equal(model(x), want)
+
+
+def test_the_benchmark_measures_the_gpu_it_loads(tmp_path, monkeypatch):
+    """`--device cuda:1` with cuda:0 current: memory, peaks, synchronization and the name are all
+    cuda:1's. The CUDA calls are stubs that answer per device."""
+    import quant_bench
+    from typer.testing import CliRunner
+
+    from strands_decider import decision
+
+    seen = []
+
+    def stub(name, values):
+        def call(device=None):
+            seen.append((name, device))
+            return values.get(device, "the current GPU's")
+
+        monkeypatch.setattr(torch.cuda, name, call)
+
+    stub("synchronize", {})
+    stub("reset_peak_memory_stats", {})
+    stub("memory_allocated", {"cuda:1": 11})
+    stub("max_memory_allocated", {"cuda:1": 12})
+    stub("get_device_name", {"cuda:1": "GPU one"})
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head = self.torso = torch.nn.Linear(2, 2, bias=False)
+            self.config = type(
+                "C", (), {"temperature": 1.0, "ordinal_smoothing": 0.0, "max_length": 64}
+            )
+
+        def to(self, device):
+            seen.append(("model", device))
+            return self
+
+    class Engine:
+        def evaluate(self, request):
+            return None
+
+    def load_engine(checkpoint, *, device, quant_mode):
+        seen.append(("engine", device))
+        return Engine()
+
+    def logits(model, examples, *, device, batch_size, max_length):
+        seen.append(("logits", device))
+        lo = torch.tensor([[0.0, 1.0]] * len(examples))
+        return lo, torch.tensor([e.label for e in examples]), torch.tensor([2] * len(lo)), examples
+
+    question = {"type": "noul", "instructions": "Is it?", "criteria": {"false": "n", "true": "y"}}
+    cases = [
+        {"id": f"c{i}", "state": "s", "questions": {"a": question},
+         "gold": {"a": {"probabilities": {"false": 1 - p, "true": p}}}}
+        for i, p in enumerate((0.9, 0.2, 0.8))
+    ]  # fmt: skip
+    monkeypatch.setattr(quant_bench, "typed_decisions_cases", lambda split: cases)
+    monkeypatch.setattr(quant_bench.StrandsDeciderModel, "load", lambda *a, **k: Model())
+    monkeypatch.setattr(quant_bench, "collect_logits", logits)
+    monkeypatch.setattr(decision, "load_decision_engine", load_engine)
+    ck = tmp_path / "ck"
+    ck.mkdir()
+    out = tmp_path / "out"
+    args = ["run", str(ck), "--out", str(out), "--device", "cuda:1", "--latency-n", "1"]
+    res = CliRunner().invoke(quant_bench.app, args)
+    assert res.exit_code == 0, (res.output, res.exception)
+    names = {n for n, _ in seen}
+    assert {"synchronize", "reset_peak_memory_stats", "engine", "model", "logits"} <= names
+    assert {device for _, device in seen} == {"cuda:1"}
+    result = json.loads((out / "result.json").read_text())
+    assert result["gpu"] == "GPU one"
+    memory = result["memory"]
+    assert memory["allocated_after_load_bytes"] == memory["serving_allocated_bytes"] == 11
+    assert memory["peak_allocated_eval_bytes"] == memory["serving_peak_bytes"] == 12
+
+    # A finished run is not overwritten, and a run does not write into its checkpoint.
+    assert CliRunner().invoke(quant_bench.app, args).exit_code == 2
+    args[args.index("--out") + 1] = str(ck / "bench")
+    assert CliRunner().invoke(quant_bench.app, args).exit_code == 2
+    assert os.listdir(ck) == []

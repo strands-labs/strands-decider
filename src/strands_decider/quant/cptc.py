@@ -122,6 +122,8 @@ class Code:
         code = cls(int(d["bits"]), int(d["depth"]), int(d["a0"]), int(d["a1"]), table)  # type: ignore[call-overload]
         if (code.a0, code.a1) != coefficients(code.depth, code.bits):
             raise ValueError(f"coefficients {code.a0:#06x},{code.a1:#06x} are not Table 6's")
+        if table.shape != (TABLE_SIZE,):
+            raise ValueError(f"a CPTC table holds {TABLE_SIZE} values, not {list(table.shape)}")
         return code
 
 

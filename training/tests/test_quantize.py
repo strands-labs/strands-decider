@@ -214,3 +214,205 @@ def test_shards_merge_to_the_unsharded_run(checkpoint, tmp_path):
     layers = sorted(runtime.read_config(merged)["layers"])
     assert sorted(runtime.read_config(whole)["layers"]) == layers
     assert run(quantize.app, ["merge", str(tmp_path / "twice"), parts[0], parts[0]]).exit_code
+
+
+# ---------------------------------------------------------------- outputs
+
+
+def _tree(path):
+    """Every file under `path`, with its bytes or link target."""
+    out = {}
+    for d, _, files in os.walk(path):
+        for f in files:
+            full = os.path.join(d, f)
+            link = os.path.islink(full)
+            size = os.lstat(full).st_size
+            out[os.path.relpath(full, path)] = os.readlink(full) if link else size
+    return out
+
+
+CPTC = ["--depth", "8", "--table-samples", "8192", "--table-rounds", "1", "--device", "cpu"]
+
+
+@pytest.fixture(scope="module")
+def shard(checkpoint, tmp_path_factory):
+    """A finished `cptc` checkpoint of decoder layer 0, K=4."""
+    out = str(tmp_path_factory.mktemp("shard") / "k4")
+    args = ["cptc", checkpoint, out, "--layers", "0:1", *CPTC]
+    res = CliRunner().invoke(quantize.app, args)
+    assert res.exit_code == 0, res.output
+    return out
+
+
+WRITERS = {
+    "cptc": lambda ck, shard, out: ["cptc", ck, out, *CPTC],
+    "gptq": lambda ck, shard, out: ["gptq", ck, out, "--hessians", "none", "--device", "cpu"],
+    "fp8": lambda ck, shard, out: ["fp8", ck, out],
+    "merge": lambda ck, shard, out: ["merge", out, shard],
+    "mix": lambda ck, shard, out: ["mix", out, shard, "--skip", "q_proj"],
+}
+
+
+@pytest.mark.parametrize("writer", WRITERS)
+def test_a_used_or_aliased_output_is_refused_before_any_work(
+    writer, checkpoint, shard, tmp_path, monkeypatch
+):
+    def no_work(*args, **kwargs):
+        raise AssertionError("work started before the output was admitted")
+
+    monkeypatch.setattr(quantize, "load", no_work)
+    monkeypatch.setattr(quantize, "publish", no_work)
+    old = tmp_path / "old"  # another checkpoint's files, without a quant/ folder
+    old.mkdir()
+    (old / "model.safetensors").write_bytes(b"other weights")
+    alias = tmp_path / "alias"
+    alias.symlink_to(checkpoint)
+    a_file = tmp_path / "file"
+    a_file.write_text("x")
+    before = _tree(checkpoint), _tree(shard), _tree(tmp_path)
+    outs = [checkpoint, str(alias), os.path.join(checkpoint, "sub"), str(old), str(a_file)]
+    if writer in ("merge", "mix"):
+        outs.append(shard)
+    for out in outs:
+        res = CliRunner().invoke(quantize.app, WRITERS[writer](checkpoint, shard, out))
+        assert res.exit_code == 2, (out, res.output, res.exception)
+    assert (_tree(checkpoint), _tree(shard), _tree(tmp_path)) == before
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_a_clean_output_holds_its_own_source(exists, checkpoint, tmp_path):
+    out = tmp_path / "deep" / "fp8"
+    if exists:
+        out.mkdir(parents=True)
+    res = CliRunner().invoke(quantize.app, ["fp8", checkpoint, str(out)])
+    assert res.exit_code == 0, res.output
+    assert os.listdir(out.parent) == ["fp8"]  # no partial directory left
+    assert set(os.listdir(out)) == {*os.listdir(checkpoint), "quant"}
+    for f in os.listdir(checkpoint):
+        if f != core.config.FILENAME:
+            assert os.path.realpath(out / f) == os.path.realpath(os.path.join(checkpoint, f))
+    assert not (out / core.config.FILENAME).is_symlink()
+    assert runtime.read_config(str(out))["source"] == checkpoint
+
+
+def test_a_failed_write_leaves_no_output(checkpoint, tmp_path, monkeypatch):
+    def full_disk(*args):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(quantize, "write_quant", full_disk)
+    res = CliRunner().invoke(quantize.app, ["fp8", checkpoint, str(tmp_path / "out")])
+    assert isinstance(res.exception, OSError)
+    assert os.listdir(tmp_path) == []
+
+
+def test_options_the_loader_cannot_load_are_refused(checkpoint, tmp_path):
+    """Each once wrote a checkpoint, or would have, that `StrandsDeciderModel.load` refuses."""
+    codes = tmp_path / "codes.json"
+    args = ["tables", str(codes), "--bits", "3", "--depth", "8", "--samples", "8192",
+            "--rounds", "1", "--device", "cpu"]  # fmt: skip
+    assert CliRunner().invoke(quantize.app, args).exit_code == 0
+    swapped = tmp_path / "swapped.json"  # a K=3 table filed under K=4
+    swapped.write_text(json.dumps({"4": json.loads(codes.read_text())["3"]}))
+    out = str(tmp_path / "out")
+    gptq = ["gptq", checkpoint, out, "--hessians", "none", "--device", "cpu"]
+    cptc = ["cptc", checkpoint, out, *CPTC]
+    for args, why in [
+        ([*gptq, "--bits", "3"], "--bits is 4"),
+        ([*gptq, "--group", "24"], "divides 128"),
+        ([*gptq, "--group", "128"], "do not split"),  # the tiny model's 16-wide layers
+        ([*cptc, "--layers", "9:12"], "no decoder layer"),
+        ([*cptc, "--skip", "layers."], "no decoder layer"),
+        ([*cptc, "--skip", "layers.7."], "matches no"),
+        ([*cptc, "--bits-of", "layers.7.=3"], "matches no"),
+        ([*cptc, "--bits-of", "layers.0."], "name=K"),
+        ([*cptc, "--layers", "2"], "a:b"),
+        ([*cptc, "--layers", "2:2"], "a:b"),
+        ([*cptc, "--bits", "7"], "1 to 6 bits"),
+        ([*cptc, "--sides", "both"], "two or in"),
+        ([*cptc, "--tables", str(swapped)], "holds K=3"),
+    ]:
+        res = CliRunner().invoke(quantize.app, args, env={"COLUMNS": "400"})
+        assert res.exit_code == 2, (args, res.output, res.exception)
+        assert why in res.output, (args, res.output)
+        assert not os.path.exists(out)
+
+
+def test_hessians_of_two_runs_do_not_share_a_directory(checkpoint, tmp_path):
+    rows, out = _rows(tmp_path / "rows.jsonl"), str(tmp_path / "h")
+
+    def run(span, n, to=out):
+        args = ["hessians", checkpoint, "--data", rows, "--out", to, "--n", n, "--layers", span,
+                "--device", "cpu"]  # fmt: skip
+        return CliRunner().invoke(quantize.app, args).exit_code
+
+    assert run("0:1", "2") == 0
+    assert run("1:2", "2") == 0  # the next range of the same run
+    before = _tree(out)
+    assert run("0:1", "3") == 2
+    assert _tree(out) == before
+    source = _tree(checkpoint)
+    assert run("0:1", "2", to=os.path.join(checkpoint, "h")) == 2
+    assert _tree(checkpoint) == source
+
+
+# ---------------------------------------------------------------- joining
+
+
+def test_mix_is_what_cptc_writes_with_bits_of_and_skip(checkpoint, tmp_path):
+    from safetensors.torch import load_file
+
+    codes = str(tmp_path / "codes.json")
+
+    def run(*args):
+        res = CliRunner().invoke(quantize.app, list(args))
+        assert res.exit_code == 0, res.output
+
+    run("tables", codes, "--bits", "4,3", "--depth", "8", "--samples", "8192", "--rounds", "1",
+        "--device", "cpu")  # fmt: skip
+    common = ["--depth", "8", "--tables", codes, "--device", "cpu"]
+    paths = {k: str(tmp_path / k) for k in ("k3", "k4", "direct", "mixed")}
+    run("cptc", checkpoint, paths["k3"], "--bits", "3", *common)
+    run("cptc", checkpoint, paths["k4"], "--bits", "4", *common)
+    run("cptc", checkpoint, paths["direct"], "--bits", "3", "--bits-of", "layers.1.=4",
+        "--skip", "layers.0.,layers.3.", *common)  # fmt: skip
+    run("mix", paths["mixed"], paths["k3"], "--other", paths["k4"], "--take", "layers.1.",
+        "--skip", "layers.0.,layers.3.")  # fmt: skip
+    a, b = (
+        load_file(os.path.join(paths[k], "quant", "weights.safetensors"))
+        for k in ("direct", "mixed")
+    )
+    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+    a, b = (runtime.read_config(paths[k]) for k in ("direct", "mixed"))
+    for key in ("code_of", "codes", "table_effective_bits", "layer_error", "source"):
+        assert a[key] == b[key], key
+    assert sorted(a["skipped"]) == sorted(b["skipped"])
+    assert set(a["code_of"].values()) == {"3", "4"}
+
+    def probs(path):
+        return _probs(load_decision_engine(path, device="cpu").evaluate(REQUEST).answers)
+
+    assert torch.equal(probs(paths["direct"]), probs(paths["mixed"]))
+
+
+def test_shards_of_different_k_merge_and_other_recipes_do_not(checkpoint, shard, tmp_path):
+    def run(*args):
+        return CliRunner().invoke(quantize.app, list(args))
+
+    k3 = str(tmp_path / "k3")
+    assert run("cptc", checkpoint, k3, "--layers", "1:2", "--bits", "3", *CPTC).exit_code == 0
+    merged = str(tmp_path / "merged")
+    res = run("merge", merged, shard, k3)
+    assert res.exit_code == 0, res.output
+    config = runtime.read_config(merged)
+    assert set(config["codes"]) == {"3", "4"} and config["layer_range"] == "0:1+1:2"
+    StrandsDeciderModel.load(merged)
+
+    seed = str(tmp_path / "seed")
+    args = ["cptc", checkpoint, seed, "--layers", "1:2", "--seed", "1", *CPTC]
+    assert run(*args).exit_code == 0
+    fp8 = str(tmp_path / "fp8")
+    assert run("fp8", checkpoint, fp8).exit_code == 0
+    for other in (seed, fp8, shard):
+        res = run("merge", str(tmp_path / "no"), shard, other)
+        assert res.exit_code == 2, res.output
+    assert not (tmp_path / "no").exists()

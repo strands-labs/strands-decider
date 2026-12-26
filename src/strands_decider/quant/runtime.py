@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -38,6 +39,7 @@ QUANT_DIR = "quant"
 CONFIG_FILE = "quant.json"
 WEIGHTS_FILE = "weights.safetensors"
 MODES = ("per-forward", "dequantized")
+CPTC_FORMAT = 1
 TILE = 16
 
 
@@ -186,6 +188,104 @@ def decoder_linears(torso: nn.Module) -> dict[str, nn.Linear]:
     }
 
 
+def _cptc_code(config: dict[str, Any], name: str) -> cptc.Code:
+    key = config["code_of"][name]
+    code = cptc.Code.from_dict(config["codes"][key])
+    if str(code.bits) != key:
+        raise ValueError(f"the K={key} code holds a K={code.bits} table")
+    return code
+
+
+def _stored_form(
+    config: dict[str, Any], name: str, m: int, n: int
+) -> dict[str, tuple[torch.dtype | None, tuple[int, ...]]]:
+    """The tensors that hold layer `name` [m, n]: suffix -> (dtype, None for any; shape)."""
+    if config["format"] == "cptc":
+        if m % TILE or n % TILE:
+            raise ValueError(f"a {m} x {n} matrix is not made of {TILE} x {TILE} tiles")
+        words = cptc.BLOCK * _cptc_code(config, name).bits // 32
+        tiles = (m // TILE) * (n // TILE)
+        return {
+            "words": (torch.int32, (tiles, words)),
+            "s_in": (None, (n,)),
+            "s_out": (None, (m,)),
+            "scale": (None, ()),
+        }
+    bits, group = int(config["bits"]), int(config["group"])
+    if bits != 4:
+        raise ValueError(f"the int format packs 4-bit codes, not {bits}-bit")
+    if n % 2 or group < 1 or n % group:
+        raise ValueError(f"{n} columns do not split into groups of {group}, two codes per byte")
+    groups = (None, (m, n // group))
+    return {"packed": (torch.uint8, (m, n // 2)), "scales": groups, "zeros": groups}
+
+
+def check(
+    config: dict[str, Any],
+    weights: dict[str, torch.Tensor],
+    shapes: Mapping[str, tuple[int, ...]],
+    where: str,
+) -> None:
+    """Raise ValueError unless `config` and `weights` are a stored form that `apply` can install
+    into layers of these `shapes`. `training.quantize` runs it before it publishes a checkpoint,
+    `apply` before it replaces a layer: what one writes, the other loads."""
+    fmt, layers = config["format"], config["layers"]
+    if fmt not in ("cptc", "int", "fp8"):
+        raise ValueError(f"{where}: unknown quantized format {fmt!r}")
+    if not layers:
+        raise ValueError(f"{where}: no quantized layers")
+    if fmt == "cptc" and config.get("format_version", CPTC_FORMAT) != CPTC_FORMAT:
+        raise ValueError(f"{where}: cptc format version {config['format_version']} is not known")
+    if fmt == "fp8":
+        return
+    for name in layers:
+        try:
+            form = _stored_form(config, name, *shapes[name])
+        except KeyError as exc:
+            raise ValueError(f"{where}: {name}: {exc} is missing") from exc
+        except ValueError as exc:
+            raise ValueError(f"{where}: {name}: {exc}") from exc
+        for suffix, (dtype, shape) in form.items():
+            t = weights.get(f"{name}.{suffix}")
+            if t is None:
+                raise ValueError(f"{where}: {name}.{suffix} is not stored")
+            if tuple(t.shape) != shape or (dtype is not None and t.dtype != dtype):
+                want = f"{dtype or 'any dtype'} {list(shape)}"
+                raise ValueError(
+                    f"{where}: {name}.{suffix} is {t.dtype} {list(t.shape)}, not {want}"
+                )
+
+
+def stored_layer(
+    config: dict[str, Any],
+    weights: dict[str, torch.Tensor],
+    name: str,
+    *,
+    mode: str = "per-forward",
+    dtype: torch.dtype = torch.bfloat16,
+) -> CPTCLinear | IntGroupLinear:
+    """Layer `name` of a stored form that passed `check`."""
+    if config["format"] == "cptc":
+        return CPTCLinear(
+            weights[f"{name}.words"],
+            weights[f"{name}.s_in"],
+            weights[f"{name}.s_out"],
+            float(weights[f"{name}.scale"]),
+            _cptc_code(config, name),
+            mode=mode,
+            dtype=dtype,
+        )
+    return IntGroupLinear(
+        weights[f"{name}.packed"],
+        weights[f"{name}.scales"],
+        weights[f"{name}.zeros"],
+        bits=int(config["bits"]),
+        group=int(config["group"]),
+        mode=mode,
+        dtype=dtype,
+    )
+
+
 def _set(torso: nn.Module, name: str, module: nn.Module) -> None:
     parent, _, leaf = name.rpartition(".")
     setattr(torso.get_submodule(parent) if parent else torso, leaf, module)
@@ -205,41 +305,18 @@ def apply(torso: nn.Module, path: str, *, mode: str = "per-forward") -> dict[str
     if missing:
         raise ValueError(f"{path}: quantized layers the torso doesn't have: {missing[:5]}")
     fmt = config["format"]
+    weights = {}
+    if fmt != "fp8":
+        weights = load_file(os.path.join(path, QUANT_DIR, WEIGHTS_FILE))
+    check(config, weights, {n: tuple(targets[n].weight.shape) for n in layers}, path)
     if fmt == "fp8":
         _apply_fp8(torso, layers)
         return {**config, "mode": "torchao"}
-    weights = load_file(os.path.join(path, QUANT_DIR, WEIGHTS_FILE))
-    dtype = targets[layers[0]].weight.dtype
     for name in layers:
         lin = targets[name]
         if getattr(lin, "bias", None) is not None:
             raise ValueError(f"{name}: quantized layers have no bias")
-        if fmt == "cptc":
-            code = cptc.Code.from_dict(config["codes"][config["code_of"][name]])
-            new: nn.Module = CPTCLinear(
-                weights[f"{name}.words"],
-                weights[f"{name}.s_in"],
-                weights[f"{name}.s_out"],
-                float(weights[f"{name}.scale"]),
-                code,
-                mode=mode,
-                dtype=dtype,
-            )
-        elif fmt == "int":
-            new = IntGroupLinear(
-                weights[f"{name}.packed"],
-                weights[f"{name}.scales"],
-                weights[f"{name}.zeros"],
-                bits=int(config["bits"]),
-                group=int(config["group"]),
-                mode=mode,
-                dtype=dtype,
-            )
-        else:
-            raise ValueError(f"{path}: unknown quantized format {fmt!r}")
-        if (new.out_features, new.in_features) != tuple(lin.weight.shape):
-            stored = f"{new.out_features}x{new.in_features}"
-            raise ValueError(f"{name}: stored {stored}, torso {tuple(lin.weight.shape)}")
+        new = stored_layer(config, weights, name, mode=mode, dtype=lin.weight.dtype)
         _set(torso, name, new.to(lin.weight.device))
     return {**config, "mode": mode}
 
