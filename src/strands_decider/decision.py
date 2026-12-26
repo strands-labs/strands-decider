@@ -46,7 +46,8 @@ class DecisionBackend(Backend, Protocol):
         ...
 
     def describe(self) -> dict[str, Any]:
-        """What the health check reports of it: `backend`, `device` and `dtype` at least."""
+        """What the health check reports of it: `backend`, `device` and `dtype` at least. A backend
+        that can't serve any more adds a `status` other than "ok", and the health check fails."""
         ...
 
 

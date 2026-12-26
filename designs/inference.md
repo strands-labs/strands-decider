@@ -216,7 +216,9 @@ name, the checkpoint path, the base model, the device and the calibration temper
 the paths that SageMaker and Bedrock AgentCore Runtime call
 ([SageMaker deployment guide](../deploy/sagemaker/README.md)). `/health` and `/ping` answer at once
 even while every worker thread is busy with requests, as a load balancer's health check
-expects (SageMaker allows `/ping` 2 s).
+expects (SageMaker allows `/ping` 2 s). For a model checkpoint, both answer 503 with only
+`"status": "closed"` once the backend has shut down (`--device neuron`), until the server is
+restarted; the reason is in the server's log.
 
 The server binds to `127.0.0.1` by default and has no authentication. Its behaviour under
 concurrent requests is not verified. Use it for local experiments only
