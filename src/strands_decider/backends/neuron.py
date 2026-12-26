@@ -422,6 +422,7 @@ class NeuronBackend:
 
     def describe(self) -> dict[str, Any]:
         return {
+            **({"status": "closed"} if self._closed else {}),
             "backend": "neuron",
             "device": f"neuron (tensor parallel over {self.tp} NeuronCores)",
             "dtype": self.opts.get("dtype", "bfloat16"),

@@ -24,6 +24,11 @@ The server exposes three endpoints:
 | `GET` | `/health` | Liveness, plus device and vision flags. |
 | `GET` | `/ping` | Readiness without touching the engine. |
 
+With `--device neuron`, `/health` and `/ping` answer `503` with
+`{"status": "closed"}` once the backend has shut down, for example because one
+of its worker processes failed alone. The server's log says why. Restart the
+server to serve again.
+
 A request picks a question type for each question. The server encodes the
 shared state once and evaluates every question against that encoding:
 
