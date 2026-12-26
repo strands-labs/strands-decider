@@ -492,6 +492,7 @@ def test_the_benchmark_measures_the_gpu_it_loads(tmp_path, monkeypatch):
     assert {device for _, device in seen} == {"cuda:1"}
     result = json.loads((out / "result.json").read_text())
     assert result["gpu"] == "GPU one"
+    assert result["temperature"]["installed"] == result["temperature"]["shipped"] == 1.0
     memory = result["memory"]
     assert memory["allocated_after_load_bytes"] == memory["serving_allocated_bytes"] == 11
     assert memory["peak_allocated_eval_bytes"] == memory["serving_peak_bytes"] == 12

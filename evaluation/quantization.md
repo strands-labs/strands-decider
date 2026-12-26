@@ -1,7 +1,8 @@
 # Quantizing the Decider v2 decoder
 
-**Result: CPTC 3-bit, encoded with Hessians from 2,048 examples, is the smallest E4B variant that passes the guard, and the one this climb retains.** It holds 8.25 GiB on the GPU against 14.22 GiB for bf16 (−42%), with ECE 0.0816 (bound 0.0904) and accuracy 0.7345 (floor 0.7320). The same encoding with Hessians from 1,024 examples fails, at 0.7185. Three limits come with the result:
+**Result: CPTC 3-bit, encoded with Hessians from 2,048 examples, is the smallest E4B variant that passes the guard, and the one this climb retains.** It holds 8.25 GiB on the GPU against 14.22 GiB for bf16 (−42%), with ECE 0.0816 (bound 0.0904) and accuracy 0.7345 (floor 0.7320). The same encoding with Hessians from 1,024 examples fails, at 0.7185. Four limits come with the result:
 
+- **It passes only at its refitted temperature, 1.255.** `training.quantize` gives every checkpoint its source's temperature, 1.405, and at that one this variant's ECE is 0.1132, which fails. `quant_bench run --write-temperature` installs the refitted one, as [the commands](#refining-the-3-bit-variant) do. The same holds for every other variant's score after the refit.
 - **It passes narrowly, and the test set helped choose it.** The accuracy margin is 5 decisions of 2,000. Nine variants were scored on those decisions and the retained one is the smallest that passed, so its margins are optimistic. Confirm it on a second test set before relying on it.
 - **For 0.11 GiB more there is a safer choice.** With decoder blocks 10 to 19 at 4-bit and the rest at 3-bit, the model holds 8.36 GiB and scores 0.7440, 24 decisions above the floor, with ECE 0.0830.
 - **Neither is ready to serve.** The plain PyTorch decoder takes 3.18 s per request, 30 times bf16. With the decoders in this repository, 4-bit GPTQ holds 0.57 GiB more and answers in 0.41 s. FP8 has the best calibration (ECE 0.0703, better than bf16 by less than the noise), at 10.55 GiB and 0.30 s.
@@ -38,9 +39,15 @@ Run this in three fresh processes (`bf16-r1`, `bf16-r2`, `bf16-r3`) on the same 
 
 The three runs gave identical scores, so there is no run-to-run noise to widen a bound: the ECE margin comes from which cases are in the test set (the bootstrap), and the accuracy margin is the 0.010 floor, an absolute tolerance rather than observed noise. As an outside check, the bf16 top-probability ECE at the shipped temperature is 0.0278, the 2.8-point gap that the model card reports.
 
-Every variant came after the freeze. The plan was CPTC K=4, CPTC K=3, FP8, GPTQ; **the order that ran was FP8, CPTC K=4, CPTC K=3, GPTQ.** The Hessians that CPTC and GPTQ need ran out of memory twice, so FP8, which needs none, was scored first (December 25, 23:12 to 23:22 UTC) and again for its memory (23:50 to 23:59 UTC). CPTC K=4 was scored by 03:19 UTC on December 26, CPTC K=3 by 05:37 and GPTQ by 05:46. The bounds did not change after any of them. Use [`training.quantize`](../training/quantize.py) to create each checkpoint, then the same `quant_bench run` command with its directory and a fresh `--out`. `--write-temperature` persists the refitted scalar to the variant's own config for serving; don't overwrite the original control. `quant_bench compare bf16-r1 <out>` adds paired differences and KL(bf16 ‖ variant). Test layer exclusions, mixed bit widths or refit size only as separately logged variants under the same bounds.
+Every variant came after the freeze. The plan was CPTC K=4, CPTC K=3, FP8, GPTQ; **the order that ran was FP8, CPTC K=4, CPTC K=3, GPTQ.** The Hessians that CPTC and GPTQ need ran out of memory twice, so FP8, which needs none, was scored first (December 25, 23:12 to 23:22 UTC) and again for its memory (23:50 to 23:59 UTC). CPTC K=4 was scored by 03:19 UTC on December 26, CPTC K=3 by 05:37 and GPTQ by 05:46. The bounds did not change after any of them. Use [`training.quantize`](../training/quantize.py) to create each checkpoint, then score it and install its refitted temperature:
 
-`StrandsDeciderModel.load(path)` installs `quant/` layers in the merged model. `strands-decider serve <path>` loads the same format. The PyTorch `per-forward` path stores packed codes and temporarily decodes each weight during its forward; `quant_mode="dequantized"` materializes bf16 weights at load. Neither is a fused kernel. `quant_disk_bytes` counts the packed weights file only: these checkpoint directories **also need the linked original model files**. It is not a standalone footprint or a measurement of GPU savings. Serving latency is p50/p95 across 30 single-case requests after three warm-ups, separate from batched evaluation throughput.
+```bash
+python -m evaluation.quant_bench run <variant> --device cuda --batch-size 16 --write-temperature --out <fresh directory>
+```
+
+`--write-temperature` changes the variant's own `decision_config.json`, which is a copy, and not the source; don't pass it for the bf16 control. Without it the variant still loads at its source's temperature, not the one that its scores after the refit used. `temperature.installed` in `result.json` says which one the checkpoint loads at. `quant_bench compare bf16-r1 <out>` adds paired differences and KL(bf16 ‖ variant). Test layer exclusions, mixed bit widths or refit size only as separately logged variants under the same bounds.
+
+`StrandsDeciderModel.load(path)` installs `quant/` layers in the merged model and answers at the temperature in `decision_config.json`. `strands-decider serve <path>` loads the same format. The PyTorch `per-forward` path stores packed codes and temporarily decodes each weight during its forward; `quant_mode="dequantized"` materializes bf16 weights at load. Neither is a fused kernel. `quant_disk_bytes` counts the packed weights file only: these checkpoint directories **also need the linked original model files**. It is not a standalone footprint or a measurement of GPU savings. Serving latency is p50/p95 across 30 single-case requests after three warm-ups, separate from batched evaluation throughput.
 
 ## E4B results log
 
@@ -95,7 +102,10 @@ CPTC 3-bit missed the accuracy floor, so each refinement was tried under the sam
 python -m evaluation.quant_bench sensitivity "$CK" cptc3 --out sensitivity.json
 python -m training.quantize mix cptc-mix cptc3 --other cptc4 \
   --take layers.10.,layers.11.,layers.12.,layers.13.,layers.14.,layers.15.,layers.16.,layers.17.,layers.18.,layers.19.
+python -m evaluation.quant_bench run cptc-mix --batch-size 16 --reuse-decoded --write-temperature --out cptc-mix-result
 ```
+
+A mix has the source's temperature, whatever its inputs were calibrated to, so it needs the last command too.
 
 A source checkpoint is known by its content. If it has moved since the encoding, as from a cloud host, pass `--source <its directory now>`; a checkpoint with any other weights, readout or settings is refused. The digest that this compares reads the whole source, 16 GB for E4B.
 
@@ -111,8 +121,10 @@ for a in 0 6 12 18 24 30 36; do
 done
 python -m training.quantize cptc "$CK" cptc3-2048 --bits 3 --depth 16 --tables codes.json \
   --hessians h2048 --group-layers 1 --group-tiles 4096
-python -m evaluation.quant_bench run cptc3-2048 --batch-size 16 --reuse-decoded --out cptc3-2048-result
+python -m evaluation.quant_bench run cptc3-2048 --batch-size 16 --reuse-decoded --write-temperature --out cptc3-2048-result
 ```
+
+The run recorded in the table did not pass `--write-temperature`. Its fitted temperature was installed in the finished checkpoint afterwards, and a plain `StrandsDeciderModel.load` of that checkpoint, scored on the same 2,000 decisions at the temperature it loaded, passes the guard: ECE 0.0824, accuracy 0.7350. This check used `quant_mode="dequantized"`, so its scores differ slightly from the `per-forward` row.
 
 ### How the runs were made
 

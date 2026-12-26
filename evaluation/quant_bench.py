@@ -25,9 +25,11 @@ argmax of the gold distribution and trained-on as that distribution (`Example.ta
   through `load_decision_engine`, the engine `strands-decider serve` builds for a model
   checkpoint, after 3 warm-ups.
 
-It writes `result.json` and `predictions.jsonl` (each decision's probabilities, pre and post);
-`--write-temperature` also writes the fitted temperature into the checkpoint's own
-decision_config.json (refused when that file is a link, as in a Hub cache snapshot).
+It writes `result.json` and `predictions.jsonl` (each decision's probabilities, pre and post).
+A checkpoint loads at the temperature in its decision_config.json, so the "post" scores are those
+of the loaded checkpoint only after `--write-temperature`, which writes the fitted temperature
+there and reads it back (refused before any work when that file is a link, as in a Hub cache
+snapshot). `temperature.installed` in the result is what the checkpoint loads at after the run.
 `compare` reports, for each variant, KL(baseline || variant) per decision and a cluster
 bootstrap over cases of the accuracy and ECE differences from the baseline.
 `sensitivity` ranks the decoder blocks by how far a variant's version of each one alone moves the
@@ -229,16 +231,30 @@ def latency(
     }
 
 
-def write_temperature(checkpoint: str, t: float) -> None:
+def admit_temperature(checkpoint: str) -> str:
+    """The decision_config.json of `checkpoint`, refused if it is not the checkpoint's own file."""
     path = os.path.join(checkpoint, core.config.FILENAME)
-    if os.path.islink(path):
-        raise SystemExit(f"{path} is a link; calibrate a copy (training.quantize links one)")
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise typer.BadParameter(
+            f"--write-temperature needs a file {path}, not a link: calibrate a copy "
+            "(training.quantize makes one)"
+        )
+    return path
+
+
+def write_temperature(checkpoint: str, t: float) -> float:
+    """Install `t` in `checkpoint`; returns the temperature that its loaders now read."""
+    path = admit_temperature(checkpoint)
     with open(path, encoding="utf-8") as fh:
         settings = json.load(fh)
     settings["temperature"] = t
     with open(path + ".tmp", "w", encoding="utf-8") as fh:
         fh.write(json.dumps(settings, indent=2) + "\n")
     os.replace(path + ".tmp", path)
+    installed = core.config.DecisionConfig.load(checkpoint).temperature
+    if installed != t:
+        raise RuntimeError(f"{path} loads temperature {installed}, not the {t} written")
+    return installed
 
 
 @app.command("run")
@@ -248,7 +264,11 @@ def run_cmd(
     quant_mode: str = typer.Option("per-forward", "--quant-mode", help=" | ".join(quant.MODES)),
     batch_size: int = typer.Option(16, "--batch-size"),
     limit: int = typer.Option(0, "--limit", help="Cases per split (0: all), for a smoke run."),
-    write: bool = typer.Option(False, "--write-temperature"),
+    write: bool = typer.Option(
+        False,
+        "--write-temperature",
+        help="Install the fitted temperature in the checkpoint, which then loads as scored.",
+    ),
     device: str = typer.Option(
         "cuda",
         "--device",
@@ -268,6 +288,8 @@ def run_cmd(
         raise typer.BadParameter(f"{out} is in the checkpoint: write to another directory")
     if os.path.exists(os.path.join(out, "result.json")):
         raise typer.BadParameter(f"{out} holds another run's result: write to a new directory")
+    if write:
+        admit_temperature(checkpoint)
     os.makedirs(out, exist_ok=True)
     calib_cases, test_cases = typed_decisions_cases("train"), typed_decisions_cases("test")
     if limit:
@@ -304,8 +326,7 @@ def run_cmd(
     post = predictions_from_logits(tl, ty, ts, tex, fitted, eps)
     del model
     lat = latency(checkpoint, test_cases, device, quant_mode, latency_n)
-    if write:
-        write_temperature(checkpoint, fitted)
+    installed = write_temperature(checkpoint, fitted) if write else shipped
 
     q = quant.runtime.read_config(checkpoint) if quant.is_quantized(checkpoint) else None
     skip = ("layers", "layer_error", "codes", "code_of")
@@ -327,7 +348,7 @@ def run_cmd(
             "serving_peak_bytes": lat.pop("serving_peak_bytes"),
             "quant_disk_bytes": quant.runtime.stored_bytes(checkpoint),
         },
-        "temperature": {"shipped": shipped, "fitted": fitted},
+        "temperature": {"shipped": shipped, "fitted": fitted, "installed": installed},
         "pre": summarise(pre, by_task=False)["overall"],
         "post": summarise(post, by_task=False)["overall"],
         "post_by_kind": summarise(post, by_task=False)["by_kind"],
@@ -348,6 +369,12 @@ def run_cmd(
             fh.write(json.dumps(row) + "\n")
     keys = ("memory", "temperature", "pre", "post", "benchmark_post", "latency")
     print(json.dumps({k: result[k] for k in keys}, indent=2))
+    if installed != fitted:
+        typer.echo(
+            f"[run] {checkpoint} loads at temperature {installed}: the post scores are at "
+            f"{fitted}, which --write-temperature installs",
+            err=True,
+        )
 
 
 def _read(path: str) -> dict[str, dict[str, Any]]:

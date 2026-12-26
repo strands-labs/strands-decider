@@ -19,11 +19,14 @@ out.
 
 An output is a new or empty directory outside its source, and options the stored form cannot hold
 are refused, both before any work starts. The finished checkpoint passes the loader's own check
-and then takes its name in one step, so a failed or interrupted run leaves no output.
+and then takes its name in one step, so a failed or interrupted run leaves no output. It has
+the source's temperature: `evaluation.quant_bench run --write-temperature` fits and installs its
+own. That also holds for `mix` and `merge`, whatever temperatures their inputs have.
 
 A checkpoint and a set of Hessians are known by content, not by path. Each output records its
 source's digest (`source_digest`), and what is joined, or used with Hessians, must have the same
-one, so a source may move but not change.
+one, so a source may move but not change. Each `hessians` pass is one directory in `--out`, its
+factors beside the record of the run they are from, and appears there only when it is finished.
 
 Hessians (`hessians`): YAQA's Sketch B (Tseng et al., arXiv 2505.22988, Section 3.2.2), one round
 of power iteration on the Fisher of the decision loss from identity factors. For each sequence s,
@@ -41,6 +44,7 @@ them. Tables are generated once per (L, K) on Gaussian samples and stored with t
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import glob
 import hashlib
@@ -48,9 +52,10 @@ import json
 import os
 import shutil
 import time
+import uuid
 import zlib
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
 import torch
@@ -185,6 +190,21 @@ def write_quant(out: str, config: dict[str, Any], tensors: dict[str, torch.Tenso
         fh.write("\n")
 
 
+@contextlib.contextmanager
+def _in_one_step(path: str) -> Iterator[str]:
+    """A new directory beside `path` to fill, renamed to `path` at the end (which fails if `path`
+    has filled up) or removed on an error. A killed process leaves only the hidden directory."""
+    head, name = os.path.split(os.path.realpath(path))
+    partial = os.path.join(head, f".{name}.{uuid.uuid4().hex}.partial")
+    os.makedirs(partial)
+    try:
+        yield partial
+        os.rename(partial, os.path.join(head, name))
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+
+
 def publish(
     source: str,
     out: str,
@@ -198,16 +218,9 @@ def publish(
     check(config, tensors, shapes, out)
     admit_output(out, source)
     admit_source(source, config, out)
-    real = os.path.realpath(out)
-    partial = f"{real}.{os.getpid()}.partial"
-    os.makedirs(partial)
-    try:
+    with _in_one_step(out) as partial:
         link_checkpoint(source, partial)
         write_quant(partial, config, tensors)
-        os.rename(partial, real)
-    except BaseException:
-        shutil.rmtree(partial, ignore_errors=True)
-        raise
 
 
 def _shapes(layers: dict[str, nn.Linear]) -> dict[str, tuple[int, ...]]:
@@ -293,31 +306,32 @@ def _recompute(blocks: Iterable[nn.Module]) -> None:
         )
 
 
-# What makes two passes one run, in the hessians-*.json of each.
+# What makes two passes one run, in the PASS_FILE of each.
 RUN = ("source_digest", "data_digest", "requested", "seed")
+PASS_FILE = "pass.json"
 
 
-def _hessian_metas(path: str) -> dict[str, dict[str, Any]]:
-    metas = {}
-    for f in sorted(glob.glob(os.path.join(glob.escape(path), "hessians-*.json"))):
+def _passes(path: str) -> dict[str, dict[str, Any]]:
+    """The finished passes in `path`: the PASS_FILE of each, by its directory."""
+    found = {}
+    for f in sorted(glob.glob(os.path.join(glob.escape(path), "blocks-*", PASS_FILE))):
         with open(f, encoding="utf-8") as fh:
-            metas[f] = json.load(fh)
-    return metas
+            found[os.path.dirname(f)] = json.load(fh)
+    return found
 
 
-def admit_hessians(out: str, checkpoint: str, run: dict[str, Any]) -> None:
-    """Passes over `--layers` ranges share `out`; refuse one that holds another run's factors, or
-    that is in the checkpoint."""
+def admit_pass(out: str, name: str, checkpoint: str, run: dict[str, Any]) -> None:
+    """Passes over `--layers` ranges share `out`; refuse one that is in the checkpoint, holds
+    another run's factors, or already holds this pass."""
     if os.path.commonpath([os.path.realpath(out), os.path.realpath(checkpoint)]) == (
         os.path.realpath(checkpoint)
     ):
         raise typer.BadParameter(f"{out} is in the checkpoint: write to another directory")
-    metas = _hessian_metas(out)
-    if not metas and glob.glob(os.path.join(glob.escape(out), "layer*.safetensors")):
-        raise typer.BadParameter(f"{out} holds Hessians of an unfinished or unknown run")
-    for path, meta in metas.items():
+    for path, meta in _passes(out).items():
         if any(meta.get(k) != run[k] for k in RUN):
             raise typer.BadParameter(f"{out} holds the Hessians of another run ({path})")
+    if os.path.exists(os.path.join(out, name)):
+        raise typer.BadParameter(f"{out} already holds the pass {name}")
 
 
 @app.command("hessians")
@@ -333,18 +347,24 @@ def hessians_cmd(
     device: str = typer.Option("cuda", "--device"),
 ) -> None:
     """Collect Sketch-B Hessians (and X^T X for GPTQ) of the used decoder linears, into one
-    file per decoder layer. A pass over `--layers a:b` holds only those layers' factors; every
-    pass sees the same sequences and the same sampled labels."""
+    file per decoder layer in the pass's own directory of `--out`. A pass over `--layers a:b`
+    holds only those layers' factors; every pass sees the same sequences and the same sampled
+    labels."""
     import random
 
     first, last = _layer_range(layers_range)
-    run = {
-        "source_digest": source_digest(checkpoint),
-        "data_digest": _file_digest(data),
-        "requested": n,
-        "seed": seed,
-    }
-    admit_hessians(out, checkpoint, run)
+    name = f"blocks-{first}-{min(last, 10**4)}"
+
+    def this_run() -> dict[str, Any]:
+        return {
+            "source_digest": source_digest(checkpoint),
+            "data_digest": _file_digest(data),
+            "requested": n,
+            "seed": seed,
+        }
+
+    run = this_run()
+    admit_pass(out, name, checkpoint, run)
     # TF32 products: their error is far below the 1% damping that rounding adds to H.
     torch.set_float32_matmul_precision("high")
     model = load(checkpoint, device)
@@ -387,43 +407,51 @@ def hessians_cmd(
         if done % 128 == 0:
             print(f"[hessians] {done}/{len(examples)} {time.time() - t0:.0f}s", flush=True)
     taps.close()
-    os.makedirs(out, exist_ok=True)
-    by_index: dict[str, list[str]] = {}
-    for name in layers:
-        by_index.setdefault(name.split(".")[1], []).append(name)
-    for idx, names in by_index.items():
-        # Scaled in place, then moved off the device: the factors fill it, a second copy may not fit.
-        t = {}
-        for name in names:
-            t[f"{name}.h_in"] = taps.h_in.pop(name).div_(done).cpu()
-            t[f"{name}.h_out"] = taps.h_out.pop(name).div_(done).cpu()
-            t[f"{name}.xtx"] = taps.xtx.pop(name).div_(max(taps.tokens, 1)).cpu()
-        save_file(t, os.path.join(out, f"layer{idx}.safetensors"))
+    by_index: dict[int, list[str]] = {}
+    for layer in layers:
+        by_index.setdefault(_block(layer), []).append(layer)
     meta = {
         "checkpoint": checkpoint,
         "data": data,
         **run,
         "layers": layers_range or "all",
+        "blocks": sorted(by_index),
         "sequences": done,
         "tokens": taps.tokens,
         "sketch": "B",
         "loss": "decision readout NLL of a label sampled from the model (true Fisher)",
         "seconds": round(time.time() - t0),
     }
-    with open(
-        os.path.join(out, f"hessians-{first}-{min(last, 10**4)}.json"), "w", encoding="utf-8"
-    ) as fh:
-        json.dump(meta, fh, indent=2)
+    # The pass took minutes: its inputs, and what `out` holds, may have changed since the start.
+    if this_run() != run:
+        raise typer.BadParameter("the checkpoint or the data changed during the pass")
+    admit_pass(out, name, checkpoint, run)
+    with _in_one_step(os.path.join(out, name)) as partial:
+        for idx, names in by_index.items():
+            # Scaled in place, then moved off the device: the factors fill it, a second copy may
+            # not fit.
+            t = {}
+            for layer in names:
+                t[f"{layer}.h_in"] = taps.h_in.pop(layer).div_(done).cpu()
+                t[f"{layer}.h_out"] = taps.h_out.pop(layer).div_(done).cpu()
+                t[f"{layer}.xtx"] = taps.xtx.pop(layer).div_(max(taps.tokens, 1)).cpu()
+            save_file(t, os.path.join(partial, f"layer{idx}.safetensors"))
+        with open(os.path.join(partial, PASS_FILE), "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, indent=2)
     print(json.dumps(meta))
 
 
 class Hessians:
-    """The per-layer files `hessians` wrote, read one tensor at a time. All are of one `run`, over
-    the checkpoint with digest `source`."""
+    """The factors that `hessians` collected, read one tensor at a time. Each decoder block's are
+    those of a finished pass, all of one `run` over the checkpoint with digest `source`. The files
+    are opened here: what later happens in `path` does not change what is read."""
 
     def __init__(self, path: str, source: str):
+        from safetensors import safe_open
+
         self.path = path
-        runs = [{k: m.get(k) for k in RUN} for m in _hessian_metas(path).values()]
+        passes = _passes(path)
+        runs = [{k: m.get(k) for k in RUN} for m in passes.values()]
         if not runs:
             raise typer.BadParameter(f"{path} holds no finished Hessians")
         self.run = runs[0]
@@ -431,18 +459,22 @@ class Hessians:
             raise typer.BadParameter(f"{path} holds the Hessians of more than one run")
         if self.run["source_digest"] != source:
             raise typer.BadParameter(f"{path} does not hold the Hessians of this checkpoint")
-        self._open: dict[str, Any] = {}
+        self._open: dict[int, Any] = {}
+        for held, meta in passes.items():
+            for idx in meta["blocks"]:
+                if idx not in self._open:
+                    f = os.path.join(held, f"layer{idx}.safetensors")
+                    self._open[idx] = safe_open(f, framework="pt")
+
+    def admit(self, names: Iterable[str]) -> None:
+        """Refuse, before any rounding, layers that no finished pass covers."""
+        if lacking := sorted({_block(n) for n in names} - set(self._open)):
+            raise typer.BadParameter(
+                f"{self.path} holds no finished Hessians of decoder blocks {lacking}"
+            )
 
     def get_tensor(self, key: str) -> torch.Tensor:
-        from safetensors import safe_open
-
-        idx = key.split(".")[1]
-        if idx not in self._open:
-            f = os.path.join(self.path, f"layer{idx}.safetensors")
-            if not os.path.exists(f):
-                raise FileNotFoundError(f"{f}: no Hessians for decoder layer {idx}")
-            self._open[idx] = safe_open(f, framework="pt")
-        t: torch.Tensor = self._open[idx].get_tensor(key)
+        t: torch.Tensor = self._open[_block(key)].get_tensor(key)
         return t
 
 
@@ -579,6 +611,8 @@ def cptc_cmd(
     skipped = [n for n in layers if any(s in n for s in skips)]
     layers = {n: m for n, m in layers.items() if n not in skipped}
     _admit_layers(layers)
+    if hs is not None:
+        hs.admit(layers)
     names, shapes = list(layers), _shapes(layers)
     for name, (rows, cols) in shapes.items():
         try:
@@ -849,6 +883,7 @@ def gptq_cmd(
     if odd := [n for n, (_, cols) in shapes.items() if cols % group or cols % 2]:
         raise typer.BadParameter(f"columns do not split into groups of {group}: {odd[:5]}")
     hs = Hessians(hessians, digest)
+    hs.admit(layers)
     tensors: dict[str, torch.Tensor] = {}
     report = {}
     for name, lin in layers.items():

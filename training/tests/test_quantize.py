@@ -129,7 +129,9 @@ def test_quantize_then_serve_and_evaluate(checkpoint, tmp_path):
     hess = str(tmp_path / "hess")
     args = ["hessians", checkpoint, "--data", rows, "--out", hess, "--n", "4", "--device", "cpu"]
     assert run(quantize.app, args).exit_code == 0
-    assert {f"layer{i}.safetensors" for i in range(4)} <= set(os.listdir(hess))
+    (held,) = os.listdir(hess)
+    files = {*(f"layer{i}.safetensors" for i in range(4)), quantize.PASS_FILE}
+    assert set(os.listdir(os.path.join(hess, held))) == files
 
     out = {}
     out["cptc"] = str(tmp_path / "cptc")
@@ -182,9 +184,10 @@ def test_hessians_of_a_layer_range_equal_the_whole_pass(checkpoint, tmp_path):
                 "--device", "cpu", "--layers", span]  # fmt: skip
         res = CliRunner().invoke(quantize.app, args)
         assert res.exit_code == 0, res.output
-    assert not (tmp_path / "part" / "layer2.safetensors").exists()
+    whole, part = tmp_path / "all" / "blocks-0-10000", tmp_path / "part" / "blocks-0-2"
+    assert not (part / "layer2.safetensors").exists()
     for i in (0, 1):
-        a, b = (load_file(tmp_path / d / f"layer{i}.safetensors") for d in ("all", "part"))
+        a, b = (load_file(d / f"layer{i}.safetensors") for d in (whole, part))
         assert a.keys() == b.keys()
         for k in a:
             assert a[k].abs().sum() > 0
@@ -349,6 +352,7 @@ def test_hessians_of_two_runs_do_not_share_a_directory(checkpoint, tmp_path):
     assert run("1:2", "2") == 0  # the next range of the same run
     before = _tree(out)
     assert run("0:1", "3") == 2
+    assert run("0:1", "2") == 2  # a finished pass is not replaced
     assert _tree(out) == before
     source = _tree(checkpoint)
     assert run("0:1", "2", to=os.path.join(checkpoint, "h")) == 2
@@ -574,3 +578,184 @@ def test_hessians_are_known_by_content(checkpoint, tmp_path):
     for args in (["cptc", wrong, no, *CPTC], ["gptq", wrong, no, "--group", "16"]):
         args += ["--hessians", h, "--device", "cpu"]
         _refused("does not hold the Hessians of this checkpoint", no, *args)
+
+
+CONSUMERS = {
+    "cptc": lambda ck, out, h, span: ["cptc", ck, out, "--hessians", h, "--layers", span, *CPTC],
+    # gptq has no --layers: it needs every block
+    "gptq": lambda ck, out, h, span: ["gptq", ck, out, "--hessians", h, "--group", "16",
+                                      "--device", "cpu"],
+}  # fmt: skip
+
+
+def _overlapped(monkeypatch, during, inner, outer):
+    """Run `outer`, with `inner` run from start to finish once `outer` has reached `during`."""
+    real, ran = getattr(quantize, during), []
+
+    def hook(*args, **kwargs):
+        if not ran:
+            ran.append(True)
+            _made(*inner)
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(quantize, during, hook)
+        return _invoke(*outer)
+
+
+@pytest.mark.parametrize("consumer", CONSUMERS)
+@pytest.mark.parametrize("killed", [False, True])
+def test_factors_of_an_unfinished_pass_are_not_used(
+    consumer, killed, checkpoint, tmp_path, monkeypatch
+):
+    """A pass over block 1 stops after it has written that block's factors, while a pass over the
+    others finishes. Killed, it cannot clean up."""
+    rows, h, no = _rows(tmp_path / "rows.jsonl"), str(tmp_path / "h"), str(tmp_path / "no")
+    collect = ["hessians", checkpoint, "--data", rows, "--out", h, "--n", "2", "--device", "cpu"]
+    for span in ("0:1", "2:4"):
+        _made(*collect, "--layers", span)
+    held = set(os.listdir(h))
+    save = quantize.save_file
+
+    def stop(tensors, path):
+        save(tensors, path)
+        raise RuntimeError("stopped after the factors were written")
+
+    with monkeypatch.context() as m:
+        m.setattr(quantize, "save_file", stop)
+        if killed:
+            m.setattr(quantize.shutil, "rmtree", lambda *a, **k: None)
+        res = _invoke(*collect, "--layers", "1:2")
+    assert isinstance(res.exception, RuntimeError), res.output
+    left = set(os.listdir(h)) - held
+    assert len(left) == killed and all(f.startswith(".") for f in left)
+
+    refusal = "no finished Hessians of decoder blocks [1]"
+    _refused(refusal, no, *CONSUMERS[consumer](checkpoint, no, h, "1:2"))
+    _made(*collect, "--layers", "1:2")  # the same pass again, to the end
+    out = str(tmp_path / "out")
+    _made(*CONSUMERS[consumer](checkpoint, out, h, "1:2"))
+    assert runtime.read_config(out)["hessians_run"]["requested"] == 2
+
+
+@pytest.mark.parametrize("consumer", CONSUMERS)
+def test_overlapping_passes_of_two_runs_do_not_mix(consumer, checkpoint, tmp_path, monkeypatch):
+    """Both passes start on an empty directory, so neither sees the other's run at first."""
+    rows, h, no = _rows(tmp_path / "rows.jsonl"), str(tmp_path / "h"), str(tmp_path / "no")
+
+    def collect(span, n, to=h):
+        return ["hessians", checkpoint, "--data", rows, "--out", to, "--n", n, "--layers", span,
+                "--device", "cpu"]  # fmt: skip
+
+    res = _overlapped(monkeypatch, "load", collect("0:1", "2"), collect("1:4", "3"))
+    assert res.exit_code == 2 and "another run" in res.output, (res.output, res.exception)
+    assert os.listdir(h) == ["blocks-0-1"]
+    refusal = "no finished Hessians of decoder blocks [1"
+    _refused(refusal, no, *CONSUMERS[consumer](checkpoint, no, h, "1:2"))
+
+    # Two passes of one run may overlap in time.
+    res = _overlapped(monkeypatch, "load", collect("1:2", "2"), collect("2:4", "2"))
+    assert res.exit_code == 0, res.output
+    out = str(tmp_path / "out")
+    _made(*CONSUMERS[consumer](checkpoint, out, h, "1:2"))
+    assert runtime.read_config(out)["hessians_run"]["requested"] == 2
+
+    # The other run's pass in the same directory, however it got there.
+    other = str(tmp_path / "other")
+    _made(*collect("1:4", "3", to=other))
+    os.rename(os.path.join(other, "blocks-1-4"), os.path.join(h, "blocks-1-4"))
+    _refused("more than one run", no, *CONSUMERS[consumer](checkpoint, no, h, "1:2"))
+
+
+def test_hessians_of_inputs_changed_during_the_pass_are_not_kept(checkpoint, tmp_path, monkeypatch):
+    rows, h = _rows(tmp_path / "rows.jsonl"), tmp_path / "h"
+    load = quantize.load
+
+    def load_then_change(path, device):
+        with open(rows, "a") as fh:
+            fh.write(open(rows).readline())
+        return load(path, device)
+
+    monkeypatch.setattr(quantize, "load", load_then_change)
+    args = ["--data", rows, "--out", str(h), "--n", "2", "--layers", "0:1", "--device", "cpu"]
+    _refused("changed during the pass", str(h), "hessians", checkpoint, *args)
+
+
+# ---------------------------------------------------------------- the refitted temperature
+
+
+def test_a_scored_variant_loads_at_the_temperature_it_was_scored_at(
+    checkpoint, shard, tmp_path, monkeypatch
+):
+    """The retained recipe: `run --write-temperature`, then a plain load answers as "post"."""
+    import quant_bench
+
+    question = {"type": "noul", "instructions": "Is it cheap?",
+                "criteria": {"false": "no", "true": "yes"}}  # fmt: skip
+    cases = [
+        {"id": f"c{i}", "workflow": "w", "state": f"Item {i} costs {i * 3} dollars.",
+         "questions": {"a": question},
+         "gold": {"a": {"probabilities": {"false": 1 - p, "true": p}}}}
+        for i, p in enumerate((0.9, 0.2, 0.8, 0.3, 0.6, 0.1))
+    ]  # fmt: skip
+    monkeypatch.setattr(quant_bench, "typed_decisions_cases", lambda split: cases)
+    variant = str(tmp_path / "variant")
+    shutil.copytree(shard, variant, symlinks=True)
+
+    def run(path, name, *args):
+        out = tmp_path / name
+        args = ["run", path, "--out", str(out), "--device", "cpu", "--latency-n", "1", *args]
+        res = CliRunner().invoke(quant_bench.app, args, env={"COLUMNS": "400"})
+        return res, out
+
+    def stored(path):
+        with open(os.path.join(path, core.config.FILENAME), encoding="utf-8") as fh:
+            return fh.read()
+
+    source, before = stored(checkpoint), stored(variant)
+    res, out = run(variant, "scored")
+    assert res.exit_code == 0, (res.output, res.exception)
+    t = json.loads((out / "result.json").read_text())["temperature"]
+    assert t["installed"] == t["shipped"] == 1.4 != t["fitted"]
+    assert stored(variant) == before
+    assert "--write-temperature installs" in res.output
+
+    res, out = run(variant, "installed", "--write-temperature")
+    assert res.exit_code == 0, (res.output, res.exception)
+    again = json.loads((out / "result.json").read_text())["temperature"]
+    assert again == {**t, "installed": t["fitted"]}
+    assert "--write-temperature installs" not in res.output
+    assert stored(checkpoint) == source
+    assert {**json.loads(stored(variant)), "temperature": 1.4} == json.loads(before)
+
+    model = StrandsDeciderModel.load(variant).eval()
+    engine = load_decision_engine(variant, device="cpu")
+    assert model.config.temperature == engine.describe()["temperature"] == t["fitted"]
+    rows = [json.loads(line) for line in (out / "predictions.jsonl").read_text().splitlines()]
+    for case, row in zip(cases, rows, strict=True):
+        request = {"state": case["state"], "questions": case["questions"]}
+        got = _probs(engine.evaluate(Request.model_validate(request)).answers)
+        assert got.item() == pytest.approx(row["post"][1], abs=2e-3)
+        assert abs(row["post"][1] - row["pre"][1]) > 1e-2
+
+    # A variant of the calibrated one starts from the source's temperature again.
+    mixed = str(tmp_path / "mixed")
+    _made("mix", mixed, variant, "--skip", "q_proj")
+    assert json.loads(stored(mixed))["temperature"] == 1.4
+
+
+def test_a_linked_config_is_refused_before_the_scoring(shard, tmp_path, monkeypatch):
+    import quant_bench
+
+    def no_work(*args):
+        raise AssertionError("scoring started before the temperature's file was admitted")
+
+    monkeypatch.setattr(quant_bench, "typed_decisions_cases", no_work)
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / core.config.FILENAME).symlink_to(os.path.join(shard, core.config.FILENAME))
+    for path in (linked, tmp_path / "absent"):
+        args = ["run", str(path), "--out", str(tmp_path / "out"), "--write-temperature"]
+        res = CliRunner().invoke(quant_bench.app, args)
+        assert res.exit_code == 2, (res.output, res.exception)
+        assert not (tmp_path / "out").exists()
