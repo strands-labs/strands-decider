@@ -330,7 +330,7 @@ class NeuronBackend:
             msg = self._get(timeout)
             if msg[0] == "error":
                 self.close()
-                raise RuntimeError(f"Neuron rank {msg[1]} failed to start:\n{msg[2]}")
+                raise RuntimeError(f"Neuron rank {msg[2]} failed to start:\n{msg[3]}")
             if msg[0] == "ready":
                 ready += 1
 
@@ -350,6 +350,22 @@ class NeuronBackend:
                 raise RuntimeError(f"Neuron rank(s) {dead} exited") from None
             if time.time() > deadline:
                 raise TimeoutError("no answer from the Neuron ranks") from None
+
+    def _answer(self, kind: str) -> Any:
+        """The next `kind` message for the current request; a rank's error in it is raised. A
+        request ends at its first error, so what the other ranks still send for it arrives during
+        a later one: messages of earlier requests are skipped, their errors logged."""
+        deadline = time.time() + self.timeout
+        while True:
+            msg = self._get(deadline - time.time())
+            if msg[0] == "error":
+                _, req, rank, trace = msg
+                if req == self._req:
+                    raise RuntimeError(f"Neuron rank {rank} failed:\n{trace}")
+                last = trace.strip().splitlines()[-1]
+                logger.warning("late error of Neuron rank %d, request %d: %s", rank, req, last)
+            elif msg[0] == kind and msg[1] == self._req:
+                return msg
 
     def _send(self, msg: tuple[Any, ...]) -> None:
         from multiprocessing.reduction import ForkingPickler
@@ -438,12 +454,8 @@ class NeuronBackend:
     def _run(self, batch: dict[str, Any]) -> tuple[np.ndarray, dict[str, float]]:
         self._req += 1
         self._send(("forward", self._req, batch))
-        while True:
-            msg = self._get(self.timeout)
-            if msg[0] == "error":
-                raise RuntimeError(f"Neuron rank {msg[1]} failed:\n{msg[2]}")
-            if msg[0] == "result" and msg[1] == self._req:
-                return msg[2], msg[3]
+        _, _, out, timings = self._answer("result")
+        return out, timings
 
     def warm(self, shapes: Sequence[tuple[int, int, int]]) -> dict[str, float]:
         """Compiles (or loads from the cache) the graphs of each (state, questions' tokens,
@@ -470,25 +482,15 @@ class NeuronBackend:
         with self._lock:
             self._req += 1
             self._send(("profile", self._req, batch, outdir, list(modes), reps))
-            while True:
-                msg = self._get(self.timeout)
-                if msg[0] == "error":
-                    raise RuntimeError(f"Neuron rank {msg[1]} failed:\n{msg[2]}")
-                if msg[0] == "result" and msg[1] == self._req:
-                    report: dict[str, Any] = msg[3]
-                    return report
+            report: dict[str, Any] = self._answer("result")[3]
+            return report
 
     def stats(self) -> list[dict[str, Any]]:
         """Each rank's compile times and device memory peaks."""
         with self._lock:
-            self._send(("stats",))
-            out: list[dict[str, Any]] = []
-            while len(out) < self.tp:
-                msg = self._get(self.timeout)
-                if msg[0] == "stats":
-                    out.append(msg[2])
-                elif msg[0] == "error":
-                    raise RuntimeError(f"Neuron rank {msg[1]} failed:\n{msg[2]}")
+            self._req += 1
+            self._send(("stats", self._req))
+            out: list[dict[str, Any]] = [self._answer("stats")[3] for _ in range(self.tp)]
         return sorted(out, key=lambda d: d["rank"])
 
     def close(self) -> None:

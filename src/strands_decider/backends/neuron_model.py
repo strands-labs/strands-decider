@@ -917,7 +917,8 @@ def worker_main(
 ) -> None:
     """A rank's process: joins the process group (through the file store at path `store`),
     loads its shard, then answers the backend's messages on its pipe until told to stop.
-    Rank 0 replies with the rows; every rank reports errors."""
+    Rank 0 replies with the rows; every rank reports errors. An answer and an error carry their
+    request's id."""
     os.environ.update(
         RANK=str(rank),
         LOCAL_RANK=str(rank),
@@ -942,7 +943,7 @@ def worker_main(
         r = Rank(path, world, rank, opts)
         conn.send(("ready", rank))
     except Exception:
-        conn.send(("error", rank, traceback.format_exc()))
+        conn.send(("error", None, rank, traceback.format_exc()))  # no request yet
         return
     parent = os.getppid()
     while True:
@@ -970,7 +971,7 @@ def worker_main(
                 st["max_memory_reserved"] = int(mem.max_memory_reserved())
             except Exception as e:
                 st["memory_error"] = repr(e)
-            conn.send(("stats", rank, st))
+            conn.send(("stats", msg[1], rank, st))
             continue
         if msg[0] == "profile":
             # torch.profiler with a Neuron session on rank 0 (runtime and, if asked, device
@@ -1004,7 +1005,7 @@ def worker_main(
                         for _ in range(reps):
                             r.forward(batch)
             except Exception:
-                conn.send(("error", rank, traceback.format_exc()))
+                conn.send(("error", req, rank, traceback.format_exc()))
             continue
         if msg[0] == "forward":
             _, req, batch = msg
@@ -1014,7 +1015,7 @@ def worker_main(
                 if rank == 0:
                     conn.send(("result", req, out, timings))
             except Exception:
-                conn.send(("error", rank, traceback.format_exc()))
+                conn.send(("error", req, rank, traceback.format_exc()))
     if world > 1:
         import torch.distributed as dist
 
