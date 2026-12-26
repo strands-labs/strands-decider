@@ -286,6 +286,25 @@ def test_the_split_pass_agrees_with_the_joint_one(ckpt, cpu, neuron):
 # d ------------------------------------------------------------------------------------------
 
 
+def test_fresh_backends_agree_bit_for_bit(ckpt, neuron, devices):
+    """Fresh backends on the same checkpoint and options build the same rope tables and give the
+    same rows, to the bit: the fixture's and STRANDS_NEURON_FRESH_LOADS (default 6) more at 12
+    host threads. A rank whose first MKL vector-math call raced (neuron_model.host_threads)
+    built a cos table off by one bf16 at ~1.5 % of one thread's chunk, and every pass of that
+    backend that read those positions differed (1 load in ~300 at 4 threads; at 12, 1 in ~35 for
+    the tables, which this compares directly)."""
+    state, questions = _prompt(ckpt)
+    want = neuron().forward(state, questions)
+    tables = neuron().stats()[0]["rope_md5"]
+    devices.release()
+    for i in range(int(os.environ.get("STRANDS_NEURON_FRESH_LOADS", "6"))):
+        b = neuron(threads=12)
+        got, st = b.forward(state, questions), b.stats()
+        devices.release()
+        assert [s["rope_md5"] for s in st] == [tables] * len(st), (i, st)
+        assert np.array_equal(want, got), (i, _rel(want, got))
+
+
 def test_two_ranks_agree_with_one(ckpt, cpu, neuron):
     """Tensor parallelism over two NeuronCores, sequence parallel, against one core."""
     state, questions = _prompt(ckpt)
