@@ -21,6 +21,10 @@ An output is a new or empty directory outside its source, and options the stored
 are refused, both before any work starts. The finished checkpoint passes the loader's own check
 and then takes its name in one step, so a failed or interrupted run leaves no output.
 
+A checkpoint and a set of Hessians are known by content, not by path. Each output records its
+source's digest (`source_digest`), and what is joined, or used with Hessians, must have the same
+one, so a source may move but not change.
+
 Hessians (`hessians`): YAQA's Sketch B (Tseng et al., arXiv 2505.22988, Section 3.2.2), one round
 of power iteration on the Fisher of the decision loss from identity factors. For each sequence s,
 a label is sampled from the model's own answer distribution (the true Fisher, not the empirical
@@ -39,13 +43,14 @@ from __future__ import annotations
 
 import functools
 import glob
+import hashlib
 import json
 import os
 import shutil
 import time
 import zlib
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import torch
@@ -54,6 +59,7 @@ import torch.utils.checkpoint
 import typer
 from safetensors.torch import save_file
 
+from strands_decider import core
 from strands_decider.modeling import StrandsDeciderModel
 from strands_decider.quant import cptc, hadamard, rounding
 from strands_decider.quant.runtime import (
@@ -117,6 +123,43 @@ def admit_output(out: str, *sources: str) -> None:
         raise typer.BadParameter(f"{out} is not an empty directory: write to a new one")
 
 
+def _file_digest(path: str) -> str:
+    with open(path, "rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def source_digest(checkpoint: str) -> str:
+    """sha256 of the content of `checkpoint`'s files, those an output links to: every weight,
+    the readout and the tokenizer. Left out are the temperature, which calibration rewrites, and
+    dotfiles and Markdown, which a download may add or drop."""
+    if not os.path.isdir(checkpoint):
+        raise typer.BadParameter(f"{checkpoint} is not a checkpoint directory on this machine")
+    h = hashlib.sha256()
+    for f in sorted(os.listdir(checkpoint)):
+        path = os.path.join(checkpoint, f)
+        if os.path.isdir(path) or f.startswith(".") or f.endswith(".md"):
+            continue
+        if f == core.config.FILENAME:
+            with open(path, encoding="utf-8") as fh:
+                settings = json.load(fh)
+            settings.pop("temperature", None)
+            digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+        else:
+            digest = _file_digest(path)
+        h.update(f"{digest}  {f}\n".encode())
+    return h.hexdigest()
+
+
+def admit_source(source: str, config: dict[str, Any], where: str) -> None:
+    """Refuse a `source` that is not the checkpoint that `config`, the quant.json of `where`,
+    was made from."""
+    want = config.get("source_digest")
+    if want is None:
+        raise typer.BadParameter(f"{where} does not record its source's digest: encode it again")
+    if source_digest(source) != want:
+        raise typer.BadParameter(f"{source} is not the checkpoint that {where} was made from")
+
+
 def link_checkpoint(src: str, out: str) -> None:
     """Fill the new directory `out` with a link to each of `src`'s files and a copy of
     decision_config.json (which calibration rewrites)."""
@@ -124,7 +167,7 @@ def link_checkpoint(src: str, out: str) -> None:
         if os.path.isdir(os.path.join(src, f)):
             continue
         dst = os.path.join(out, f)
-        if f == "decision_config.json":
+        if f == core.config.FILENAME:
             shutil.copyfile(os.path.join(src, f), dst)
         else:
             os.symlink(os.path.realpath(os.path.join(src, f)), dst)
@@ -147,12 +190,14 @@ def publish(
     out: str,
     config: dict[str, Any],
     tensors: dict[str, torch.Tensor],
-    shapes: dict[str, tuple[int, ...]],
+    shapes: Mapping[str, tuple[int, ...]],
 ) -> None:
     """Write `out`, the checkpoint `source` with this stored form, whole or not at all: checked as
-    the loader checks it, built beside `out`, then renamed (which fails if `out` has filled up)."""
+    the loader checks it, built beside `out`, then renamed (which fails if `out` has filled up).
+    `source` must still be what the layers were encoded from."""
     check(config, tensors, shapes, out)
     admit_output(out, source)
+    admit_source(source, config, out)
     real = os.path.realpath(out)
     partial = f"{real}.{os.getpid()}.partial"
     os.makedirs(partial)
@@ -248,6 +293,18 @@ def _recompute(blocks: Iterable[nn.Module]) -> None:
         )
 
 
+# What makes two passes one run, in the hessians-*.json of each.
+RUN = ("source_digest", "data_digest", "requested", "seed")
+
+
+def _hessian_metas(path: str) -> dict[str, dict[str, Any]]:
+    metas = {}
+    for f in sorted(glob.glob(os.path.join(glob.escape(path), "hessians-*.json"))):
+        with open(f, encoding="utf-8") as fh:
+            metas[f] = json.load(fh)
+    return metas
+
+
 def admit_hessians(out: str, checkpoint: str, run: dict[str, Any]) -> None:
     """Passes over `--layers` ranges share `out`; refuse one that holds another run's factors, or
     that is in the checkpoint."""
@@ -255,14 +312,11 @@ def admit_hessians(out: str, checkpoint: str, run: dict[str, Any]) -> None:
         os.path.realpath(checkpoint)
     ):
         raise typer.BadParameter(f"{out} is in the checkpoint: write to another directory")
-    want = {"checkpoint": checkpoint, **run}
-    metas = glob.glob(os.path.join(glob.escape(out), "hessians-*.json"))
+    metas = _hessian_metas(out)
     if not metas and glob.glob(os.path.join(glob.escape(out), "layer*.safetensors")):
         raise typer.BadParameter(f"{out} holds Hessians of an unfinished or unknown run")
-    for path in metas:
-        with open(path, encoding="utf-8") as fh:
-            meta = json.load(fh)
-        if any(meta.get(k) != v for k, v in want.items()):
+    for path, meta in metas.items():
+        if any(meta.get(k) != run[k] for k in RUN):
             raise typer.BadParameter(f"{out} holds the Hessians of another run ({path})")
 
 
@@ -284,7 +338,13 @@ def hessians_cmd(
     import random
 
     first, last = _layer_range(layers_range)
-    admit_hessians(out, checkpoint, {"data": data, "requested": n, "seed": seed})
+    run = {
+        "source_digest": source_digest(checkpoint),
+        "data_digest": _file_digest(data),
+        "requested": n,
+        "seed": seed,
+    }
+    admit_hessians(out, checkpoint, run)
     # TF32 products: their error is far below the 1% damping that rounding adds to H.
     torch.set_float32_matmul_precision("high")
     model = load(checkpoint, device)
@@ -342,11 +402,10 @@ def hessians_cmd(
     meta = {
         "checkpoint": checkpoint,
         "data": data,
+        **run,
         "layers": layers_range or "all",
-        "requested": n,
         "sequences": done,
         "tokens": taps.tokens,
-        "seed": seed,
         "sketch": "B",
         "loss": "decision readout NLL of a label sampled from the model (true Fisher)",
         "seconds": round(time.time() - t0),
@@ -359,10 +418,19 @@ def hessians_cmd(
 
 
 class Hessians:
-    """The per-layer files `hessians` wrote, read one tensor at a time."""
+    """The per-layer files `hessians` wrote, read one tensor at a time. All are of one `run`, over
+    the checkpoint with digest `source`."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, source: str):
         self.path = path
+        runs = [{k: m.get(k) for k in RUN} for m in _hessian_metas(path).values()]
+        if not runs:
+            raise typer.BadParameter(f"{path} holds no finished Hessians")
+        self.run = runs[0]
+        if any(r != self.run for r in runs):
+            raise typer.BadParameter(f"{path} holds the Hessians of more than one run")
+        if self.run["source_digest"] != source:
+            raise typer.BadParameter(f"{path} does not hold the Hessians of this checkpoint")
         self._open: dict[str, Any] = {}
 
     def get_tensor(self, key: str) -> torch.Tensor:
@@ -376,10 +444,6 @@ class Hessians:
             self._open[idx] = safe_open(f, framework="pt")
         t: torch.Tensor = self._open[idx].get_tensor(key)
         return t
-
-
-def _hessians(path: str | None) -> Hessians | None:
-    return None if path is None else Hessians(path)
 
 
 # ---------------------------------------------------------------- CPTC
@@ -505,6 +569,8 @@ def cptc_cmd(
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
     stored = _stored_tables(tables, depth)
+    digest = source_digest(checkpoint)
+    hs = None if hessians is None else Hessians(hessians, digest)
     model = load(checkpoint, device)
     every = used_linears(model)
     skips = _matcher("--skip", skip, every)
@@ -531,7 +597,6 @@ def cptc_cmd(
             k, depth, samples=table_samples, rounds=table_rounds, device=device
         )
         print(f"[cptc] table L={depth} K={k}: {table_bits[k]:.3f} effective bits", flush=True)
-    hs = _hessians(hessians)
     tensors: dict[str, torch.Tensor] = {}
     report: dict[str, Any] = {}
     for k in sorted(codes):
@@ -603,10 +668,12 @@ def cptc_cmd(
         "table_effective_bits": {str(k): v for k, v in table_bits.items()},
         "rounding": ("yaqa" if sides == "two" else "ldlq") if hessians else "nearest",
         "hessians": hessians,
+        "hessians_run": None if hs is None else hs.run,
         "loading": LOADING,
         "seed": seed,
         "layer_range": layers_range or "all",
         "source": os.path.abspath(checkpoint),
+        "source_digest": digest,
         "seconds": round(time.time() - t0),
         "layer_error": report,
     }
@@ -624,27 +691,36 @@ def cptc_cmd(
 
 # ---------------------------------------------------------------- joining CPTC checkpoints
 
-# What two CPTC checkpoints must share for their layers to go into one.
-SAME = ("format", "format_version", "source", "seed", "rounding", "hessians", "loading")
+# What CPTC checkpoints must share for their layers to go into one; so must the table of each K.
+SAME = (
+    "format", "format_version", "source_digest", "seed", "rounding", "hessians_run", "loading"
+)  # fmt: skip
 
 
 def _same_run(paths: list[str]) -> list[dict[str, Any]]:
     configs = [read_config(p) for p in paths]
+    tables: dict[str, tuple[str, dict[str, Any]]] = {}  # by K: the first input to hold one
     for p, c in zip(paths, configs, strict=True):
         if c["format"] != "cptc":
             raise typer.BadParameter(f"{p}: {c['format']}, not cptc")
-        codes, first = c["codes"], configs[0]["codes"]
-        if any(c.get(k) != configs[0].get(k) for k in SAME) or any(
-            codes[k] != first[k] for k in codes.keys() & first.keys()
-        ):
-            raise typer.BadParameter(f"{p}: not made by the same recipe as {paths[0]}")
+        if c.get("source_digest") is None:
+            raise typer.BadParameter(f"{p} does not record its source's digest: encode it again")
+        if differ := [k for k in SAME if c.get(k) != configs[0].get(k)]:
+            raise typer.BadParameter(
+                f"{p}: not made by the same recipe as {paths[0]} ({', '.join(differ)})"
+            )
+        for k, code in c["codes"].items():
+            holder, table = tables.setdefault(k, (p, code))
+            if code != table:
+                raise typer.BadParameter(f"{p}: its K={k} table is not the one in {holder}")
     return configs
 
 
 def _join(
     out: str, source: str, parts: list[tuple[str, dict[str, Any], list[str]]], **extra: Any
 ) -> None:
-    """Publish the named layers of each (path, quant.json) as one checkpoint."""
+    """Publish the named layers of each (path, quant.json) as one checkpoint. The inputs passed
+    `_same_run`: they agree on the source and on the table of each K."""
     from safetensors import safe_open
 
     names = [n for _, _, take in parts for n in take]
@@ -713,7 +789,9 @@ def mix_cmd(
         "", "--skip", help="Comma-separated layer-name substrings to leave in bf16."
     ),
     source: str | None = typer.Option(
-        None, "--source", help="Where the source checkpoint is now, if it has moved."
+        None,
+        "--source",
+        help="Where the source checkpoint is now, if it has moved; its content is checked.",
     ),
 ) -> None:
     """A mixed-K or partly bf16 checkpoint from finished ones, without encoding again. A layer's
@@ -763,13 +841,14 @@ def gptq_cmd(
         raise typer.BadParameter(f"--bits is 4, not {bits}: the stored form packs 4-bit codes")
     if group < 1 or 128 % group:
         raise typer.BadParameter(f"--group divides 128, the rounding block; {group} does not")
+    digest = source_digest(checkpoint)
     model = load(checkpoint, device)
     layers = used_linears(model)
     _admit_layers(layers)
     shapes = _shapes(layers)
     if odd := [n for n, (_, cols) in shapes.items() if cols % group or cols % 2]:
         raise typer.BadParameter(f"columns do not split into groups of {group}: {odd[:5]}")
-    hs = Hessians(hessians)
+    hs = Hessians(hessians, digest)
     tensors: dict[str, torch.Tensor] = {}
     report = {}
     for name, lin in layers.items():
@@ -787,7 +866,9 @@ def gptq_cmd(
         "layers": list(layers),
         "rounding": "gptq",
         "hessians": hessians,
+        "hessians_run": hs.run,
         "source": os.path.abspath(checkpoint),
+        "source_digest": digest,
         "seconds": round(time.time() - t0),
         "layer_error": report,
     }
@@ -803,9 +884,15 @@ def fp8_cmd(
 ) -> None:
     """FP8 (torchao Float8WeightOnlyConfig, per-row scales), applied at load: no stored form."""
     admit_output(out, checkpoint)
+    digest = source_digest(checkpoint)
     layers = used_linears(load(checkpoint, device))
     _admit_layers(layers)
-    config = {"format": "fp8", "layers": list(layers), "source": os.path.abspath(checkpoint)}
+    config = {
+        "format": "fp8",
+        "layers": list(layers),
+        "source": os.path.abspath(checkpoint),
+        "source_digest": digest,
+    }
     publish(checkpoint, out, config, {}, _shapes(layers))
 
 

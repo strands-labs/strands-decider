@@ -416,3 +416,161 @@ def test_shards_of_different_k_merge_and_other_recipes_do_not(checkpoint, shard,
         res = run("merge", str(tmp_path / "no"), shard, other)
         assert res.exit_code == 2, res.output
     assert not (tmp_path / "no").exists()
+
+
+def _invoke(*args):
+    return CliRunner().invoke(quantize.app, list(args), env={"COLUMNS": "400"})
+
+
+def _made(*args):
+    res = _invoke(*args)
+    assert res.exit_code == 0, (args, res.output, res.exception)
+
+
+def _refused(why, out, *args):
+    res = _invoke(*args)
+    assert res.exit_code == 2, (args, res.output, res.exception)
+    assert why in res.output, (args, res.output)
+    assert not os.path.exists(out)
+
+
+def _weight(path, name):
+    model = StrandsDeciderModel.load(path, quant_mode="dequantized")
+    return model.torso.get_submodule(name).weight
+
+
+def test_shards_merge_only_with_one_table_per_k(checkpoint, shard, tmp_path):
+    """A later shard's K=4 table must be the earlier one's, also when the first shard has none."""
+    k3, same, other = (str(tmp_path / n) for n in ("k3", "same", "other"))
+    _made("cptc", checkpoint, k3, "--layers", "1:2", "--bits", "3", *CPTC)
+    _made("cptc", checkpoint, same, "--layers", "2:3", *CPTC)
+    _made("cptc", checkpoint, other, "--layers", "2:3", *CPTC, "--table-rounds", "2")
+    tables = [runtime.read_config(p)["codes"]["4"] for p in (shard, same, other)]
+    assert tables[0] == tables[1] != tables[2]
+
+    no = str(tmp_path / "no")
+    for order in ([k3, shard, other], [k3, other, shard], [shard, k3, other]):
+        _refused("K=4 table is not the one in", no, "merge", no, *order)
+
+    merged = str(tmp_path / "merged")
+    _made("merge", merged, k3, shard, same)
+    for path, i in ((shard, 0), (k3, 1), (same, 2)):
+        name = f"layers.{i}.self_attn.q_proj"
+        assert torch.equal(_weight(merged, name), _weight(path, name))
+
+
+def _with_other_readout(source, to):
+    shutil.copytree(source, to)
+    save_file({"weight": torch.zeros(len(core.CODES), 64).bfloat16()}, to / "readout.safetensors")
+    return str(to)
+
+
+def test_a_moved_source_joins_and_another_checkpoint_does_not(checkpoint, tmp_path):
+    first, moved = tmp_path / "first", tmp_path / "moved"
+    shutil.copytree(checkpoint, first)
+    parts = [str(tmp_path / "a"), str(tmp_path / "b")]
+    for part, span in zip(parts, ("0:1", "1:2"), strict=True):
+        _made("cptc", str(first), part, "--layers", span, *CPTC)
+    head = StrandsDeciderModel.load(parts[0]).head.proj.weight
+    first.rename(moved)
+    # A download's own files and a refitted temperature do not make it another checkpoint.
+    (moved / "README.md").write_text("a card")
+    (moved / ".gitattributes").write_text("x")
+    settings = json.loads((moved / core.config.FILENAME).read_text())
+    (moved / core.config.FILENAME).write_text(json.dumps({**settings, "temperature": 1.1}))
+
+    no, mix = str(tmp_path / "no"), ["--skip", "q_proj"]
+    _refused("not a checkpoint directory", no, "mix", no, parts[0], *mix)
+    mixed = str(tmp_path / "mixed")
+    _made("mix", mixed, parts[0], *mix, "--source", str(moved))
+    assert runtime.read_config(mixed)["source"] == str(moved)
+    assert torch.equal(StrandsDeciderModel.load(mixed).head.proj.weight, head)
+    name = "layers.0.self_attn.o_proj"
+    shutil.copytree(moved, first)  # part a's links resolve again
+    assert torch.equal(_weight(mixed, name), _weight(parts[0], name))
+    shutil.rmtree(first)
+
+    # Same shapes, another readout; then other settings.
+    wrong = _with_other_readout(moved, tmp_path / "wrong")
+    _refused("is not the checkpoint that", no, "mix", no, parts[0], *mix, "--source", wrong)
+    renamed = tmp_path / "renamed"
+    shutil.copytree(moved, renamed)
+    (renamed / core.config.FILENAME).write_text(json.dumps({**settings, "pooling": "mean"}))
+    args = ["mix", no, parts[0], *mix, "--source", str(renamed)]
+    _refused("is not the checkpoint that", no, *args)
+
+    # Another checkpoint at the recorded path, with no --source to look at.
+    _with_other_readout(moved, first)
+    _refused("is not the checkpoint that", no, "merge", no, *parts)
+    _refused("is not the checkpoint that", no, "mix", no, parts[0], *mix)
+    # Shards of the two checkpoints that have been at that path.
+    late = str(tmp_path / "late")
+    _made("cptc", str(first), late, "--layers", "1:2", *CPTC)
+    assert runtime.read_config(late)["source"] == runtime.read_config(parts[0])["source"]
+    _refused("(source_digest)", no, "merge", no, parts[0], late)
+
+    # An output that records no digest proves nothing about its source.
+    path = os.path.join(parts[0], "quant", "quant.json")
+    config = runtime.read_config(parts[0])
+    del config["source_digest"]
+    with open(path, "w") as fh:
+        json.dump(config, fh)
+    args = ["mix", no, parts[0], *mix, "--source", str(moved)]
+    _refused("does not record its source", no, *args)
+
+
+def test_a_source_changed_while_encoding_is_not_published(checkpoint, tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    shutil.copytree(checkpoint, source)
+    load = quantize.load
+
+    def load_then_change(path, device):
+        model = load(path, device)
+        save_file({"weight": torch.zeros(len(core.CODES), 64).bfloat16()},
+                  source / "readout.safetensors")  # fmt: skip
+        return model
+
+    monkeypatch.setattr(quantize, "load", load_then_change)
+    out = str(tmp_path / "out")
+    _refused("is not the checkpoint that", out, "fp8", str(source), out)
+
+
+def test_sensitivity_refuses_a_variant_of_another_checkpoint(checkpoint, shard, tmp_path):
+    import quant_bench
+
+    wrong = _with_other_readout(checkpoint, tmp_path / "wrong")
+    out = str(tmp_path / "out.json")
+    res = CliRunner().invoke(quant_bench.app, ["sensitivity", wrong, shard, "--out", out])
+    assert res.exit_code == 2, (res.output, res.exception)
+    assert not os.path.exists(out)
+
+
+def test_hessians_are_known_by_content(checkpoint, tmp_path):
+    """They may move, but not be another run's or another checkpoint's at the same path."""
+    rows, h = _rows(tmp_path / "rows.jsonl"), str(tmp_path / "h")
+    collect = ["--data", rows, "--out", h, "--n", "2", "--layers", "0:2", "--device", "cpu"]
+    a, b, c = (str(tmp_path / n) for n in "abc")
+    _made("hessians", checkpoint, *collect)
+    _made("cptc", checkpoint, a, "--layers", "0:1", "--hessians", h, *CPTC)
+    moved = str(tmp_path / "moved")
+    os.rename(h, moved)
+    _made("cptc", checkpoint, b, "--layers", "1:2", "--hessians", moved, *CPTC)
+    _made("merge", str(tmp_path / "ab"), a, b)
+
+    no = str(tmp_path / "no")
+    os.mkdir(h)
+    _refused("no finished Hessians", no, "cptc", checkpoint, no, "--hessians", h, *CPTC)
+    os.rmdir(h)
+    with open(rows, "a") as fh:  # the same path, other rows
+        fh.write(open(rows).readline())
+    res = _invoke("hessians", checkpoint, *collect[:3], moved, *collect[4:])
+    assert res.exit_code == 2 and "another run" in res.output, res.output
+    _made("hessians", checkpoint, *collect)
+    _made("cptc", checkpoint, c, "--layers", "1:2", "--hessians", h, *CPTC)
+    assert runtime.read_config(c)["hessians"] == runtime.read_config(a)["hessians"]
+    _refused("(hessians_run)", no, "merge", no, a, c)
+
+    wrong = _with_other_readout(checkpoint, tmp_path / "wrong")
+    for args in (["cptc", wrong, no, *CPTC], ["gptq", wrong, no, "--group", "16"]):
+        args += ["--hessians", h, "--device", "cpu"]
+        _refused("does not hold the Hessians of this checkpoint", no, *args)

@@ -61,6 +61,7 @@ from training.evaluate import (
     predictions_from_logits,
     summarise,
 )
+from training.quantize import admit_source
 
 app = typer.Typer(help=__doc__.splitlines()[0], no_args_is_help=True)
 DATASET = "LocalLLaMA/typed-decisions"
@@ -442,10 +443,11 @@ def sensitivity_cmd(
     seen the evaluation split."""
     from safetensors.torch import load_file
 
+    config = quant.runtime.read_config(variant)
+    admit_source(checkpoint, config, variant)
     drawn = random.Random(0).sample(typed_decisions_cases("train"), cases)
     rows = to_examples(drawn)
     model = StrandsDeciderModel.load(checkpoint, bf16_readout=True).to(device).eval()
-    config = quant.runtime.read_config(variant)
     weights = load_file(os.path.join(variant, quant.QUANT_DIR, quant.runtime.WEIGHTS_FILE))
     linears = quant.runtime.decoder_linears(model.torso)
     shapes = {n: tuple(lin.weight.shape) for n, lin in linears.items()}

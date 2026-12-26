@@ -13,7 +13,7 @@ Every number below is E4B on one GPU model and one test set.
 - **Checkpoint:** [`StrandsAgents/strands-decider-E4B-gemma4-v2-2611` at `1717bca`](https://huggingface.co/StrandsAgents/strands-decider-E4B-gemma4-v2-2611/tree/1717bca732ba4ef8c8c531fbc9875fafaf858811). Start with E4B; a 26B-A4B follow-up depends on this result. Quantize the already-merged release, not an adapter directory. Leave readout, norms, embeddings and non-decoder towers out of every conversion. The bf16 baseline and every variant use a bf16 projection; soft-cap, temperature and normalization use float32.
 - **Layer scope:** the E4B safetensors header has 378 decoder-block weight matrices (4,000,317,440 elements), including key/value projections in KV-sharing blocks. This is a **file count**, not a count of executed linears. [`used_linears`](../training/quantize.py) selects the decoder's `nn.Linear` modules and skips shared K/V projections. Every variant here converted 342 layers, which hold 7.35 GiB of the 13.90 GiB text decoder in bf16.
 - **Quality data:** [Typed Decisions at `e6596057`](https://huggingface.co/datasets/LocalLLaMA/typed-decisions/tree/e65960574d6012a7d4bdb87bf624ad4c9f9ae5f1), train for fitting temperature (1,200 cases, 6,000 decisions); test for scoring (400 cases, 2,000 decisions). Checked the pinned Parquet files: no shared case ID or canonical JSON state. Each case has five questions. Every run scored all 6,000 and 2,000 rows; none was over the length limit.
-- **Quantizer data:** 1,024 synthetic training examples (1.22 M tokens), and 2,048 (2.48 M tokens) for the one variant that says so, drawn with a fixed seed from `data/synthetic/{generated_v16,generated_v18,adequacy_gen,flips_v20}.jsonl` for the Hessian and GPTQ activation statistics. Test labels do not fit the quantizer or temperature. Once used to choose variants, this test set is a selection benchmark, not an independent final test of the winner.
+- **Quantizer data:** 1,024 synthetic training examples (1.22 M tokens), and 2,048 (2.48 M tokens) for the one variant that says so, drawn with a fixed seed from four tracked files of `data/synthetic/`, joined in the order that [the commands](#refining-the-3-bit-variant) give, for the Hessian and GPTQ activation statistics. Test labels do not fit the quantizer or temperature. Once used to choose variants, this test set is a selection benchmark, not an independent final test of the winner.
 
 ## Run and freeze the guard
 
@@ -97,11 +97,21 @@ python -m training.quantize mix cptc-mix cptc3 --other cptc4 \
   --take layers.10.,layers.11.,layers.12.,layers.13.,layers.14.,layers.15.,layers.16.,layers.17.,layers.18.,layers.19.
 ```
 
-The retained variant is made with `tables` as below and then:
+A source checkpoint is known by its content. If it has moved since the encoding, as from a cloud host, pass `--source <its directory now>`; a checkpoint with any other weights, readout or settings is refused. The digest that this compares reads the whole source, 16 GB for E4B.
+
+These commands make the retained variant from the repository root. `CK` is the pinned snapshot directory, and the row order matters, because the seed draws from it:
 
 ```bash
-python -m training.quantize hessians "$CK" --data rows.jsonl --out h2048 --n 2048 --layers 0:6  # then 6:12, ... 36:42
-python -m training.quantize cptc "$CK" cptc3-2048 --bits 3 --depth 16 --tables codes.json --hessians h2048
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+(cd data/synthetic && cat generated_v16.jsonl generated_v18.jsonl adequacy_gen.jsonl flips_v20.jsonl) > rows.jsonl
+sha256sum rows.jsonl  # 632b371e705dfc87d3eff6751ede72b9149a67dda07f677df7d04d4a7c90e574
+python -m training.quantize tables codes.json --bits 4,3 --depth 16 --samples 4194304 --rounds 30
+for a in 0 6 12 18 24 30 36; do
+  python -m training.quantize hessians "$CK" --data rows.jsonl --out h2048 --n 2048 --layers $a:$((a + 6))
+done
+python -m training.quantize cptc "$CK" cptc3-2048 --bits 3 --depth 16 --tables codes.json \
+  --hessians h2048 --group-layers 1 --group-tiles 4096
+python -m evaluation.quant_bench run cptc3-2048 --batch-size 16 --reuse-decoded --out cptc3-2048-result
 ```
 
 ### How the runs were made
