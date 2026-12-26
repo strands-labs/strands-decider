@@ -49,7 +49,8 @@ Every answer includes a calibrated confidence.
 
 The server picks a device automatically — `cuda`, then `mps`, then `cpu`. Pass
 `--device` to override. On Apple silicon, `--device mlx` runs the torso on
-Metal through mlx-lm.
+Metal through mlx-lm. `--device neuron` runs on AWS Trainium2 and is never
+picked automatically.
 
 | Flag | Install | Target |
 | --- | --- | --- |
@@ -57,6 +58,174 @@ Metal through mlx-lm.
 | `--device mps` | `pip install strands-decider` | Apple silicon GPU. |
 | `--device mlx` | `pip install "strands-decider[mlx]"` | Apple silicon GPU through mlx-lm. |
 | `--device cpu` | `pip install strands-decider` | CPU-only hosts. |
+| `--device neuron` | Inside the Neuron container, see [below](#aws-trainium2---device-neuron) | AWS Trainium2 through TorchNeuron. |
+
+### AWS Trainium2 (`--device neuron`)
+
+The Neuron backend splits a v2 model checkpoint's text decoder over several
+NeuronCores by tensor parallelism, one worker process per core. It is text
+only (a request with images gets 422), runs bfloat16, always encodes the state
+once per pass, and serves prompts up to the checkpoint's validated length
+(32,768 tokens for the v2 models). A mixture-of-experts checkpoint (26B-A4B)
+also splits its experts over the cores, and uses all 64 NeuronCores of a
+`trn2.48xlarge` by default: each core runs its experts on every token, so more
+cores do less each. The checkpoints it has been checked on are listed with
+their measurements under [Checked checkpoints](#checked-checkpoints).
+
+**Requirements.** A Trainium2 instance (tested on `trn2.48xlarge`), and the
+Neuron deep learning container with PyTorch 2.14 and TorchNeuron from Neuron
+SDK 2.34.0
+(`public.ecr.aws/neuron/torch-neuronx:2.14.3.1-neuronx-py314-sdk2.34.0-ubuntu26.04`),
+which carries the Neuron Runtime 2.36 that its compiled graphs need.
+
+**Getting a Trainium2 instance.** The AWS Neuron documentation covers each way
+to get one ([Deploy on AWS](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/index.html)):
+
+- **Amazon EC2:** launch a trn2 instance, for example from a
+  [Neuron Deep Learning AMI](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/environments/dlami.html),
+  which has the Neuron driver, and run the Neuron PyTorch container on it
+  ([PyTorch DLC setup](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/setup/pytorch/dlc.html)).
+- **Amazon EKS:** add trn2 nodes and install the Neuron device plugin
+  ([Kubernetes getting started](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/eks/setup.html)).
+- **Amazon SageMaker:** see
+  [Neuron on SageMaker](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/sagemaker/index.html),
+  and check that the SageMaker feature you use offers trn2 instances.
+
+Use the container's `torch` and `torch-neuronx`: a `pip install` that replaces
+them breaks the backend. Install into a virtual environment that sees the
+container's packages, with the Neuron stack pinned:
+
+```bash
+python3 -m venv --system-site-packages .venv && source .venv/bin/activate
+pip list | awk '$1 ~ /^(torch|torch-neuronx|neuronx-cc|nki|numpy)$/ {print $1"=="$2}' > neuron.txt
+pip install -c neuron.txt "strands-decider[neuron]"
+strands-decider serve "$CHECKPOINT" --device neuron --port 8000   # a checked checkpoint
+```
+
+`torchvision` is a dependency only for the 12B's image processor. If pip can't
+find a `torchvision` that matches the container's `torch`, install
+strands-decider with `--no-deps` and its other dependencies under the same
+constraints file. The Neuron backend doesn't need `torchvision`. The SDK 2.34
+container ships none; to add the CPU build that matches its `torch` without
+touching `torch`, use `pip install --no-deps --index-url
+https://download.pytorch.org/whl/cpu torchvision==0.29.0+cpu`.
+
+**Start-up.** Each worker loads only its slice of the weights, then compiles
+the graphs for the common request shapes, or loads them from the compile cache.
+With the cache warm, start-up is the weight load and a cache read per shape. A request whose
+shape bucket hasn't been compiled yet pays that compile once, from about 40
+seconds for a short prompt to several minutes at 32K tokens. Keep the cache on
+persistent storage with TorchNeuron's `TORCH_NEURONX_NEFF_CACHE_DIR` and
+`TORCH_NEURONX_HLO_CACHE_DIR`. Put `TORCH_NEURONX_NEFF_LOCAL_CACHE_DIR` on a
+local disk.
+
+#### Checked checkpoints
+
+Each was measured on a `trn2.48xlarge` at LNC=2, in bfloat16, with Neuron SDK
+2.33.1, against its own references with `tools/parity.py`. Conformance means at
+least 1,000 questions, top-1 agreement of at least 0.98 and a mean absolute
+probability difference of at most 0.02 (`tests/core_conformance.py`). Each
+checkpoint's conformance was checked again on Neuron SDK 2.34.0, at the layout
+given for it under "Several copies per instance" below, and holds within the
+same bounds.
+
+| Checkpoint | NeuronCores | Typed Decisions request, p50 | One question at 4K / 32K tokens | Conformance |
+| --- | --- | --- | --- | --- |
+| `StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611` | 64 | 33.4 ms (about 1K tokens, five questions) | 114 ms / 1.17 s | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.991, mean \|dp\| 0.009. Typed Decisions against a float32 CPU run of the transformers backend (the checkpoint publishes no predictions): 2,000 decisions, top-1 0.986, mean \|dp\| 0.012, accuracy 0.754 (CPU run 0.757). JevBench: 214 of 231 (92.6; published 92.6). |
+
+**Several copies per instance.** For throughput rather than single-request
+latency, run several servers on one instance, each on its own NeuronCores
+(`STRANDS_NEURON_TP` and `STRANDS_NEURON_CORES`) and port. Pin each one to the
+vCPUs of its cores' NUMA node, and set `STRANDS_NEURON_THREADS=1`.
+`tools/neuron/serve_copies.sh` starts them this way (`tools/neuron/cpusets.py`
+picks the vCPUs), each with its own collectives root port on 127.0.0.1, and
+`tools/neuron/throughput.py` measures them together with one closed-loop client
+per copy. More, smaller copies usually do more work per instance, even though
+each request takes longer. Let one server compile a layout's shapes before
+starting the others: copies compiling at once share the host's CPUs.
+
+The 26B-A4B was measured on a `trn2.48xlarge` with the 231 JevBench requests,
+one in flight per copy (the last two rows with Neuron SDK 2.34.0, the others
+with 2.33.1):
+
+| Copies x NeuronCores | Routed experts | One question: requests per second, p50 / p95 | 30 questions about one state: requests per second, p50 / p95 |
+| --- | --- | --- | --- |
+| 1 x 64 | off | about 26, 38 / 96 ms | about 8.8, 114 / 416 ms |
+| 8 x 8 | off | 104, 34 / 260 ms | 17.1, 355 / 1,160 ms |
+| 16 x 4 | off | 114, 49 / 478 ms | 18.7, 661 / 1,877 ms |
+| 8 x 8 | `STRANDS_NEURON_MOE_ROUTED=2048` | 133, 34 / 160 ms | 28.4, 202 / 780 ms |
+| 16 x 4 | `STRANDS_NEURON_MOE_ROUTED=2048` | 169, 50 / 243 ms | 36.5, 316 / 979 ms |
+| 8 x 8 | `STRANDS_NEURON_MOE_ROUTED=2048`, `STRANDS_NEURON_BUCKETS=fine` | 138, 31 / 159 ms | 27.9, 203 / 749 ms |
+| 16 x 4 | `STRANDS_NEURON_MOE_ROUTED=2048`, `STRANDS_NEURON_BUCKETS=fine` | 172, 48 / 247 ms | 37.8, 321 / 945 ms |
+
+Without routed experts, each NeuronCore runs its share of the experts on every token, and with
+30 questions per request (2,700-6,400 tokens) that compute bounds the instance at 17-19
+requests per second. With `STRANDS_NEURON_MOE_ROUTED`, each expert runs on its routed tokens
+only. Compiling its graphs for the 30-question buckets takes about 40 minutes the first time;
+later servers reuse them from the compile cache (keep `NKI_ENABLE_TRACE_CACHE` at its default,
+`1`). For many-question traffic, 8 x 8 with routed experts and fine buckets keeps the median
+30-question request near 200 ms; 16 x 4 serves the most requests per instance, at about 320 ms.
+`STRANDS_NEURON_BUCKETS=fine` adds about 11 compiled graphs for this traffic.
+
+With the routed-experts kernel's static first chunk, three layers per graph,
+the host BLAS cap and LNC=1, on Neuron SDK 2.34.0 (DLAMI torch-neuronx venv,
+Python 3.12), one closed-loop client per copy. Each row names the change in this
+branch's history that carries the code it was measured with (by commit subject, since
+hashes change when the branch is rebased): "one BLAS thread" is "perf(neuron): one BLAS
+thread for the host's readout"; "LNC=1 docs" is "docs(neuron): how to run at LNC=1, and
+the 26B-A4B's throughput per commit" (with the routed-experts crossover at 768 / 512).
+The rows were measured before this branch was rebased, at commits with the same changes.
+Each was run with `STRANDS_NEURON_BUCKETS=fine
+STRANDS_NEURON_THREADS=1 CKPT=<checkpoint> REQUESTS=<JevBench requests>
+OUT=<dir> tools/neuron/tput_run.sh` and the variables shown:
+
+| Copies x NeuronCores | Change | Variables | One question: requests per second, p50 / p95 | 30 questions: requests per second, p50 / p95 |
+| --- | --- | --- | --- | --- |
+| 16 x 4 | one BLAS thread | `CORES=4 COPIES=16 STRANDS_NEURON_MOE_ROUTED=2048` | 173, 47 / 246 ms | 37.7, 319 / 941 ms |
+| 16 x 4 | LNC=1 docs | `CORES=4 COPIES=16 STRANDS_NEURON_MOE_ROUTED=768` | 177, 49 / 241 ms | 40.6, 301 / 944 ms |
+| 8 x 8 | LNC=1 docs | `CORES=8 COPIES=8 STRANDS_NEURON_MOE_ROUTED=768` | 136, 32 / 162 ms | 28.3, 206 / 757 ms |
+| 16 x 8, LNC=1 | one BLAS thread | `NEURON_LOGICAL_NC_CONFIG=1 CORES=8 COPIES=16 STRANDS_NEURON_MOE_ROUTED=2048` | 173, 46 / 222 ms | 37.9, 283 / 793 ms |
+| 16 x 8, LNC=1 | LNC=1 docs | `NEURON_LOGICAL_NC_CONFIG=1 CORES=8 COPIES=16 STRANDS_NEURON_MOE_ROUTED=512` | 198, 47 / 217 ms | 46.2, 285 / 787 ms |
+
+Without the BLAS cap (`STRANDS_NEURON_HOST_BLAS_THREADS=0`), 16 x 4 at the BLAS-cap commit
+serves 146 one-question requests per second: numpy's BLAS pool spins a thread
+per vCPU in every copy.
+
+**LNC=1.** A trn2 NeuronCore is two physical cores run as one logical core
+(LNC=2, the default). With `NEURON_LOGICAL_NC_CONFIG=1` in the server's
+environment, each physical core is its own logical NeuronCore: a trn2 device
+has 8 instead of 4 and a `trn2.48xlarge` 128 instead of 64, and
+`STRANDS_NEURON_TP` and `STRANDS_NEURON_CORES` count those cores (copy `i` of
+8-core copies takes cores `8i` to `8i+7`, one device each). The routed-experts
+kernel and the NKI Library kernels then run on one physical core each, and each
+core has half a device's HBM bank (about 12 GB), so the 26B-A4B needs at least
+8 cores per copy at LNC=1. Run every process on a device at the same LNC. For the 26B-A4B, `STRANDS_NEURON_MOE_ROUTED=512` is fastest at LNC=1
+(`768` at LNC=2). Several copies:
+
+```bash
+export NEURON_LOGICAL_NC_CONFIG=1 STRANDS_NEURON_MOE_ROUTED=512 STRANDS_NEURON_BUCKETS=fine STRANDS_NEURON_THREADS=1
+CKPT=StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611 CORES=8 COPIES=16 OUT=out tools/neuron/serve_copies.sh
+```
+
+**Environment variables.**
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `STRANDS_NEURON_TP` | `16`; `64` for a mixture of experts | NeuronCores (and worker processes) the model is split over. |
+| `STRANDS_NEURON_CORES` | first `TP` cores | Which NeuronCores to use, such as `16-31`; sets `NEURON_RT_VISIBLE_CORES`. Lets several servers share an instance. |
+| `STRANDS_NEURON_WARM` | `default` | Shapes compiled at start-up: `default`, `none`, or `state:question tokens:questions,...`, such as `512:640:5`. |
+| `STRANDS_NEURON_EAGER` | `0` | `1` runs op by op without `torch.compile` (slow; for debugging). |
+| `STRANDS_NEURON_CC_OVERLAP` | `0` | `1` passes neuronx-cc's collective/compute overlap option: about 4% faster, but it fails to compile the graphs for states over 4,096 tokens. Use it only when prompts stay below that. Ignored when `NEURON_CC_FLAGS` is set. |
+| `STRANDS_NEURON_JOINT_MAX` | `4096` | Longest state, in tokens, packed jointly. Longer states use separate buckets and the NKI flash-attention kernel. |
+| `STRANDS_NEURON_NKI_STATE` | `1` | NKI Library `attention_cte` for the state block of long prompts. `0` uses plain PyTorch, which runs out of device memory past about 20K tokens. |
+| `STRANDS_NEURON_LAYERS_PER_GRAPH` | `6`; `3` for a mixture of experts on fewer than 16 NeuronCores | Decoder layers per compiled graph for joint buckets. For the 26B-A4B, 3 is faster on one device (30 questions +7.5 % over 6 at LNC=2 TP4) and 6 from 16 NeuronCores: at its default 1 x 64 (LNC=2, routed 768, default buckets, two runs) JevBench one question 29.1-29.2 vs 27.0 requests per second, 30 questions 6.76 vs 6.50, Typed Decisions at 8 clients 36.1-36.2 vs 34.3; at 1 x 32 27.6-27.7 vs 26.4-26.5, 6.36 vs 6.19-6.20, 36.7-36.8 vs 34.9-35.0; at 1 x 16 24.3-24.7 vs 23.6-23.8, 5.66-5.68 vs 5.54-5.55, 32.3-32.5 vs 31.1-31.2. The 16-to-64-core runs had NKI joint attention on from 4,352 tokens, a follow-up change that is not in this branch, so with PyTorch attention here 6 against 3 is unmeasured at those layouts. |
+| `STRANDS_NEURON_THREADS` | `4` | PyTorch intra-op threads per worker process. Use `1` when several copies share an instance: each worker keeps a vCPU busy while it serves. |
+| `STRANDS_NEURON_PORT` | unused | Ignored, kept so that existing commands still run. The workers' process group meets through a file in a private temporary directory and opens no TCP port. |
+| `STRANDS_NEURON_BUCKETS` | `default` | `fine`: joint-packing buckets in 256-token steps from 2,048 to 8,192 tokens and 1,024-token steps up to 16,384 (default: 256-token steps from 2,048 to 4,096, then coarser; both 128-token steps below 2,048), for less padding on many-question prompts at the cost of more compiled graphs. |
+| `STRANDS_NEURON_MLP_KERNEL` | `0` | `1` runs each layer's MLP in the NKI Library's `mlp` kernel on buckets of at least `STRANDS_NEURON_MLP_KERNEL_MIN` tokens. It is faster on long prompts and slower on short ones. A mixture of experts ignores it. |
+| `STRANDS_NEURON_MLP_KERNEL_MIN` | `2048` | Smallest bucket, in tokens, that uses the MLP kernel when it is on. Shorter buckets keep the PyTorch MLP. |
+| `STRANDS_NEURON_HOST_BLAS_THREADS` | `1` | BLAS threads for the readout's matmul on the host (`[rows, hidden] x [hidden, 255]`). The cap holds only while that matmul runs, so the rest of a process that builds the backend in-process keeps numpy's own pool. It applies to every checkpoint: the readout is the same shape for all of them, and one thread does it in well under a millisecond. `0` leaves numpy's default (one thread per vCPU), which slows several copies on one instance. Needs `threadpoolctl` 3.6 or later (the `neuron` extra); without it the pool is left as is and the server logs a warning once. |
+| `STRANDS_NEURON_MOE_ROUTED` | `0` (off) | For a mixture of experts: packed prompts of at least this many tokens run each local expert on its routed tokens only, with an NKI kernel, instead of every expert on every token. With the routed kernel's static first chunk, `768` is fastest on one trn2 device at LNC=2: the dense path wins only on shorter prompts. |
 
 ## Flags worth knowing
 

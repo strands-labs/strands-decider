@@ -57,6 +57,11 @@ cuda = ["flash-linear-attention>=0.5; sys_platform == 'linux'"]
 # every device installs the same way.
 mps = []
 cpu = []
+# `--device neuron`: threadpoolctl caps the host's BLAS threads (backends/neuron.py,
+# _HostBlas). torch and torch-neuronx come from the Neuron SDK's environment, not from here. Releases
+# before 3.5 don't find numpy 2's BLAS (scipy-openblas) and leave the pool as is; 3.6 is the oldest
+# tested.
+neuron = ["threadpoolctl>=3.6"]
 # `--quantization 4bit` or `8bit` on `--device cuda`: a model checkpoint's linear layers in 4 or
 # 8 bits (src/strands_decider/backends/transformers.py). 0.50 is the version tested.
 quantization = ["bitsandbytes>=0.50"]
@@ -75,6 +80,9 @@ dev = [
     "mypy>=2.4,<3",
     "pre-commit>=3.7",
     "commitizen>=3.28",
+    # The neuron extra's threadpoolctl, so that the host BLAS cap's tests run in CI
+    # (tests/test_neuron_env.py); pure Python. The same floor as the neuron extra.
+    "threadpoolctl>=3.6",
 ]
 
 [project.scripts]
@@ -146,6 +154,10 @@ ignore_missing_imports = false
 [[tool.mypy.overrides]]
 module = [
     "torch.*",
+    "torch_neuronx.*",
+    "nkilib.*",
+    "nki",
+    "nki.*",
     "transformers.*",
     "peft.*",
     "datasets.*",
@@ -156,6 +168,8 @@ module = [
     "mlx_lm.*",
     "PIL.*",
     "tokenizers",
+    # Only in the neuron extra; backends/neuron.py imports it optionally.
+    "threadpoolctl",
 ]
 ignore_missing_imports = true
 
@@ -175,6 +189,7 @@ pythonpath = [".", "evaluation", "tests", "training/tests"]
 addopts = "-m 'not distributed'"
 markers = [
     "distributed: launches torchrun worker processes (minutes); run with -m distributed",
+    "neuron: needs a Trainium instance (torch_neuronx and /dev/neuron*); run with -m neuron",
 ]
 
 [tool.coverage.report]
