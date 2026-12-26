@@ -1,13 +1,16 @@
-"""A request that fails on the Neuron ranks fails alone: the next requests get their own answers.
-Host-only: the backend and `worker_main` are the real ones, with each rank a thread instead of a
-process and a stub in place of `Rank`, whose passes do what the state's first token says."""
+"""A request that fails on the Neuron ranks fails alone if every rank leaves it; if one rank leaves
+the others blocked in it, the backend shuts down. Host-only: the backend and `worker_main` are the
+real ones, with a stub in place of `Rank`. In the first tests each rank is a thread and its passes do
+what the state's first token says; in the later ones it is a process, and its passes run real
+collectives (gloo, on loopback)."""
 
 from __future__ import annotations
 
-import contextlib
 import json
 import multiprocessing
+import os
 import queue
+import signal
 import threading
 import time
 from types import SimpleNamespace
@@ -22,15 +25,14 @@ pytest.importorskip("transformers")
 from strands_decider.backends import neuron, neuron_model
 
 TP = 4
-FAIL_ALL, FAIL_ONE, FAIL_LATE, DIE, HANG = 1, 2, 3, 4, 5  # any other token: a good pass
-AFTER_LATE = 101  # a good pass whose rows wait for rank SLOW to leave the FAIL_LATE one
-EVENTS = ("rank 0 is in the next pass", "rank SLOW is in the next pass", "the hang is over")
-SLOW = TP - 1  # the rank that fails alone, fails late, or exits
+FAIL_ALL, FAIL_ONE, FAIL_LATE, HANG = 1, 2, 3, 4  # any other token: a good pass
+SLOW = TP - 1  # the rank that fails alone or fails late
 
 
 class _Rank:
     fail_start: tuple[int, ...] = ()
-    events: dict[str, threading.Event]
+    on_neuron = False
+    hang_over: threading.Event
 
     def __init__(self, path, world, rank, opts):
         if rank in self.fail_start:
@@ -41,24 +43,16 @@ class _Rank:
         kind = int(batch["ids"][0])
         if kind == FAIL_ALL:
             raise RuntimeError(f"cannot compile state {batch['ids'][:2].tolist()}")
-        if self.rank == SLOW:
-            if kind == FAIL_ONE:
-                raise RuntimeError(f"rank {self.rank} alone failed")
-            if kind == DIE:
-                raise SystemExit
+        if kind == FAIL_ONE and self.rank == SLOW:
+            raise RuntimeError(f"rank {self.rank} alone failed")
         if kind == FAIL_LATE:
             if self.rank != SLOW:
                 raise RuntimeError(f"rank {self.rank} failed first")
-            self.events["rank 0 is in the next pass"].wait(10)
+            time.sleep(1)
             raise RuntimeError(f"rank {self.rank} failed late")
-        if kind == AFTER_LATE and self.rank == SLOW:
-            self.events["rank SLOW is in the next pass"].set()
         if self.rank == 0:
-            if kind == AFTER_LATE:
-                self.events["rank 0 is in the next pass"].set()
-                self.events["rank SLOW is in the next pass"].wait(10)
             if kind == HANG:
-                self.events["the hang is over"].wait(20)
+                self.hang_over.wait(20)
             time.sleep(0.05)  # device time: what the ranks already sent is read first
         rows = np.full((len(batch["rows"]), 2), kind, np.float32) if self.rank == 0 else None
         return rows, {"forward_s": 0.0}
@@ -68,20 +62,28 @@ class _Thread:
     """multiprocessing.Process over a thread."""
 
     def __init__(self, target, args, daemon):
-        def run():
-            with contextlib.suppress(SystemExit):
-                target(*args)
-
-        self._t = threading.Thread(target=run, daemon=daemon)
+        self._t = threading.Thread(target=target, args=args, daemon=daemon)
         self.start, self.join, self.is_alive = self._t.start, self._t.join, self._t.is_alive
 
     def terminate(self):
         pass
 
+    kill = terminate
+
+
+class _Queue(queue.Queue):
+    """multiprocessing.Queue between threads."""
+
+    _writer = SimpleNamespace(close=lambda: None)
+
+    def cancel_join_thread(self):
+        pass
+
 
 @pytest.fixture
 def start(monkeypatch, tmp_path):
-    """start(fail_start=()): a backend over TP ranks, closed at the end of the test."""
+    """start(fail_start=(), processes=False): a backend over TP ranks, closed at the end of the
+    test. The ranks are threads over `_Rank`, or processes over `_GlooRank`."""
     import torch
     import transformers
 
@@ -95,20 +97,25 @@ def start(monkeypatch, tmp_path):
     )
     (tmp_path / "decision_config.json").write_text(json.dumps(decision_config_fixture()))
     monkeypatch.setattr(core, "load_readout", lambda path: np.ones((255, 2), np.float32))
-    ctx = SimpleNamespace(Process=_Thread, Queue=queue.Queue, Pipe=multiprocessing.Pipe)
-    monkeypatch.setattr(multiprocessing, "get_context", lambda method: ctx)
+    threads = SimpleNamespace(Process=_Thread, Queue=_Queue, Pipe=multiprocessing.Pipe)
+    spawn = multiprocessing.get_context("spawn")
     monkeypatch.setattr(neuron_model, "Rank", _Rank)
     monkeypatch.setattr(neuron_model, "join_group", lambda rank, world, store: None)
     monkeypatch.setattr(torch.distributed, "destroy_process_group", lambda: None)
     for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "MASTER_ADDR"):
         monkeypatch.setenv(name, "")  # worker_main sets them: restored after the test
-    monkeypatch.setattr(_Rank, "events", {k: threading.Event() for k in EVENTS}, raising=False)
+    monkeypatch.setattr(_Rank, "hang_over", threading.Event(), raising=False)
     opened = []
 
-    def make(fail_start=()):
+    def make(fail_start=(), processes=False, **opts):
         monkeypatch.setattr(_Rank, "fail_start", tuple(fail_start))
-        opts = {"applies_readout": False, "threads": torch.get_num_threads()}
-        b = neuron.NeuronBackend(str(tmp_path), tp=TP, max_length=512, timeout=30, opts=opts)
+        ctx = spawn if processes else threads
+        monkeypatch.setattr(multiprocessing, "get_context", lambda method: ctx)
+        opts |= {"applies_readout": False, "threads": torch.get_num_threads()}
+        if processes:
+            monkeypatch.setattr(neuron_model, "worker_main", _gloo_worker)
+            opts |= {"threads": 1, "env": {"GLOO_SOCKET_IFNAME": "lo"}}
+        b = neuron.NeuronBackend(str(tmp_path), tp=TP, max_length=512, timeout=60, opts=opts)
         opened.append(b)
         return b
 
@@ -140,14 +147,13 @@ def test_requests_after_an_error_on_one_rank_get_their_answers(start) -> None:
     _good(b, range(11, 11 + TP + 1))
 
 
-def test_a_slow_ranks_late_error_does_not_fail_the_next_request(start, caplog) -> None:
-    """Rank SLOW reports its error only once the next request runs; that request gets its rows,
-    and the error is logged."""
+def test_ranks_may_fail_the_same_request_at_different_times(start, caplog) -> None:
+    """The error is raised once rank SLOW has failed too: the next request finds nothing of it."""
     b = start()
     with pytest.raises(RuntimeError, match="failed first"):
         b.forward([FAIL_LATE, 9], [[9]])
-    _good(b, [AFTER_LATE, 12, 13, 14, 15])
     assert "failed late" in caplog.text
+    _good(b, range(11, 11 + TP + 1))
 
 
 @pytest.mark.parametrize("call", ["warm", "stats", "profile"])
@@ -167,15 +173,6 @@ def test_other_requests_after_an_error_on_every_rank(start, tmp_path, call) -> N
     _good(b, range(11, 11 + TP + 1))
 
 
-def test_a_rank_that_exits_is_reported_after_an_earlier_error(start) -> None:
-    b = start()
-    with pytest.raises(RuntimeError, match="cannot compile"):
-        b.forward([FAIL_ALL, 9], [[9]])
-    with pytest.raises(RuntimeError, match=rf"rank\(s\) \[{SLOW}\] exited"):
-        b.forward([DIE, 9], [[9]])  # rank 0 may still answer this one
-        b.stats()
-
-
 def test_a_hung_rank_times_out_after_an_earlier_error(start) -> None:
     b = start()
     with pytest.raises(RuntimeError, match="cannot compile"):
@@ -183,8 +180,10 @@ def test_a_hung_rank_times_out_after_an_earlier_error(start) -> None:
     b.timeout = 1
     with pytest.raises(TimeoutError, match="no answer"):
         b.forward([HANG, 9], [[9]])
-    b.timeout = 30
-    _Rank.events["the hang is over"].set()  # its late rows aren't the next request's
+    with pytest.raises(TimeoutError, match="no answer"):  # still hung, and still open
+        b.forward([12, 9], [[9]])
+    b.timeout = 60
+    _Rank.hang_over.set()  # its late rows aren't the next request's
     _good(b, [11, 12])
 
 
@@ -192,3 +191,148 @@ def test_a_hung_rank_times_out_after_an_earlier_error(start) -> None:
 def test_an_error_during_start_up_is_raised(start, ranks) -> None:
     with pytest.raises(RuntimeError, match=r"failed to start:\n(.|\n)*no NeuronCore for rank"):
         start(fail_start=ranks)
+
+
+FAIL, EXIT = 1, 2  # the first token of a pass that goes wrong; the next three are who, when, late
+PASSES = 3  # collectives in a pass
+ALL = 99
+
+
+class _GlooRank:
+    """Its passes run PASSES all-reduces, whose mean over the ranks is the rows. In a FAIL or EXIT
+    pass, rank `who` (or ALL) raises or exits before collective `when` (PASSES: after the last),
+    rank r after `late` x r seconds. If none is late, rank 0 sends its rows a second later."""
+
+    on_neuron = False
+
+    def __init__(self, path, world, rank, opts):
+        self.world, self.rank, self.compile_s, self.rope_md5 = world, rank, {}, ""
+        if opts.get("ignore_sigterm"):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+    def forward(self, batch):
+        import torch
+
+        kind, who, when, late = (int(t) for t in batch["ids"][:4])
+        x = torch.full((len(batch["rows"]), 2), float(kind))
+        for i in range(PASSES + 1):
+            if kind in (FAIL, EXIT) and i == when and who in (self.rank, ALL):
+                time.sleep(late * self.rank)
+                if kind == EXIT:
+                    os._exit(3)
+                raise RuntimeError(f"rank {self.rank} failed at {i}\nand a second line")
+            if i < PASSES:
+                torch.distributed.all_reduce(x)
+                x /= self.world
+        if kind == FAIL and self.rank == 0 and not late:
+            time.sleep(1)
+        return (x.numpy() if self.rank == 0 else None), {"forward_s": 0.0}
+
+
+def _gloo_worker(*args) -> None:
+    """worker_main over `_GlooRank`, in a rank's own process."""
+    join = neuron_model.join_group
+    neuron_model.Rank = _GlooRank
+    neuron_model.join_group = lambda *a: join(*a, backend="gloo")
+    neuron_model.worker_main(*args)
+
+
+def _assert_shut_down(backend, match: str) -> None:
+    """Every rank's process has ended, and every call fails at once with the first failure."""
+    assert not [p.pid for p in backend._procs if p.is_alive()]
+    calls = {
+        "forward": lambda: backend.forward([10, 9], [[9]]),
+        "warm": lambda: backend.warm([(4, 8, 2)]),
+        "stats": backend.stats,
+        "profile": lambda: backend.profile([10, 9], [[9]], "unused"),
+    }
+    t = time.monotonic()
+    for call in calls.values():
+        with pytest.raises(RuntimeError, match=rf"(?s){match}.*restart the server"):
+            call()
+    backend.close()
+    backend.close()
+    assert time.monotonic() - t < 1
+
+
+@pytest.mark.parametrize(("who", "when", "opts"), [(SLOW, 1, {}), (0, 0, {"ignore_sigterm": True})])
+def test_a_rank_that_fails_alone_shuts_the_backend_down(
+    start, monkeypatch, who, when, opts
+) -> None:
+    """The others are blocked in a collective that it left. Rank 0's next pass would pair with
+    them there, and give rows made of both requests."""
+    monkeypatch.setattr(neuron, "SYNC_S", 2.0)
+    monkeypatch.setattr(neuron, "KILL_S", 2.0)
+    b = start(processes=True, **opts)
+    _good(b, [10, 11])
+    with pytest.raises(RuntimeError, match=rf"rank {who} failed:\n(.|\n)*failed at {when}"):
+        b.forward([FAIL, who, when, 0], [[9]])
+    _assert_shut_down(b, rf"rank {who} failed.*failed at {when}")
+
+
+def test_ranks_that_all_fail_stay_in_step(start) -> None:
+    """At once or one after another, before a pass's first collective or between two."""
+    b = start(processes=True)
+    for when, late in ((0, 0), (1, 1), (PASSES, 0)):
+        with pytest.raises(RuntimeError, match=f"failed at {when}"):
+            b.forward([FAIL, ALL, when, late], [[9]])
+        _good(b, [10, 11])
+    assert [s["rank"] for s in b.stats()] == list(range(TP))
+
+
+def test_a_rank_that_fails_after_the_last_collective_stays_in_step(start, caplog) -> None:
+    b = start(processes=True)
+    with pytest.raises(RuntimeError, match=f"rank 1 failed:\n(.|\n)*failed at {PASSES}"):
+        b.forward([FAIL, 1, PASSES, 0], [[9]])  # rank 1 fails before rank 0 sends its rows
+    _good(b, [10])
+    b.forward([FAIL, SLOW, PASSES, 1], [[9]])  # rank SLOW fails after rank 0 sent them
+    _good(b, [11, 12])
+    assert f"rank {SLOW} failed" in caplog.text
+
+
+@pytest.mark.parametrize("idle", [False, True])
+def test_a_rank_that_exits_shuts_the_backend_down(start, idle) -> None:
+    b = start(processes=True)
+    with pytest.raises(RuntimeError, match="failed at 0"):
+        b.forward([FAIL, ALL, 0, 0], [[9]])
+    _good(b, [10])
+    if idle:
+        b._procs[1].kill()
+        b._procs[1].join()
+    # On gloo, unlike on the device, the others see that rank 1 is gone: their error may come first.
+    with pytest.raises(RuntimeError, match=r"rank\(s\) \[1\] exited|rank \d failed:"):
+        b.forward([10 if idle else EXIT, 1, 1, 0], [[9]])
+    _assert_shut_down(b, r"rank\(s\) \[1\] exited")
+
+
+def test_a_rank_that_fails_alone_after_a_timeout_shuts_the_backend_down(start, monkeypatch) -> None:
+    """The next request waits for the ranks to leave the one that timed out before it is sent."""
+    monkeypatch.setattr(neuron, "SYNC_S", 2.0)
+    b = start(processes=True)
+    b.timeout = 1
+    with pytest.raises(TimeoutError, match="no answer"):
+        b.forward([FAIL, 1, 0, 3], [[9]])
+    b.timeout = 30
+    with pytest.raises(RuntimeError, match=r"rank 1 failed.*restart the server"):
+        b.forward([10, 9], [[9]])
+    _assert_shut_down(b, "rank 1 failed")
+
+
+def test_close_ends_a_call_in_another_thread(start, monkeypatch) -> None:
+    monkeypatch.setattr(neuron, "STOP_S", 1.0)
+    b = start(processes=True)
+    raised = []
+
+    def call():
+        try:
+            b.forward([FAIL, 1, 0, 60], [[9]])
+        except RuntimeError as e:
+            raised.append(str(e))
+
+    t = threading.Thread(target=call)
+    t.start()
+    time.sleep(1)
+    b.close()
+    assert not [p.pid for p in b._procs if p.is_alive()]
+    t.join(20)
+    assert raised == ["the Neuron backend is closed"]
