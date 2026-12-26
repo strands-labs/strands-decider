@@ -13,6 +13,7 @@ import queue
 import signal
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import numpy as np
@@ -336,3 +337,74 @@ def test_close_ends_a_call_in_another_thread(start, monkeypatch) -> None:
     assert not [p.pid for p in b._procs if p.is_alive()]
     t.join(20)
     assert raised == ["the Neuron backend is closed"]
+
+
+@pytest.fixture
+def serve(start, monkeypatch, tmp_path):
+    """serve(**options): a test client of `serve --device neuron` over a backend from `start`, and
+    that backend."""
+    from decision_support import model_checkpoint
+    from fastapi.testclient import TestClient
+
+    from strands_decider import server
+
+    ckpt = str(model_checkpoint(tmp_path / "ckpt"))
+
+    def make(**options):
+        b = start(**options)
+        monkeypatch.setattr(neuron, "load_backend", lambda *a, **k: b)
+        app = server.create_app(ckpt, device="neuron", warmup=False)
+        return TestClient(app, raise_server_exceptions=False), b
+
+    return make
+
+
+def _health(client) -> dict:
+    """What /health answers. /ping answers the same, and neither waits for the backend."""
+    t = time.monotonic()
+    a, b = client.get("/health"), client.get("/ping")
+    assert time.monotonic() - t < 2
+    assert (a.status_code, a.content) == (b.status_code, b.content)
+    assert a.status_code == (200 if a.json()["status"] == "ok" else 503)
+    return a.json()
+
+
+def test_health_says_closed_after_a_rank_fails_alone(serve, monkeypatch, caplog) -> None:
+    """While the failing request waits for the ranks, the backend is still open."""
+    from decision_support import request
+
+    monkeypatch.setattr(neuron, "SYNC_S", 5.0)
+    client, b = serve(processes=True)
+    is_open = _health(client)
+    assert is_open["status"] == "ok" and is_open["backend"] == "neuron"
+    forward = b.forward
+    monkeypatch.setattr(b, "forward", lambda *a, **k: forward([FAIL, 1, 0, 0], [[9]]))
+    with ThreadPoolExecutor(1) as pool:
+        failing = pool.submit(client.post, "/v1/systemone", json=request())
+        deadline = time.monotonic() + 30
+        while "rank 1 failed" not in caplog.text and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert b._lock.locked() and not failing.done()
+        assert _health(client) == is_open
+        assert failing.result().status_code == 500
+    assert _health(client) == {"status": "closed"}  # no error text, no path
+    assert "rank 1 failed" in caplog.text and "restart the server" in caplog.text
+
+
+def test_health_says_closed_after_close(serve) -> None:
+    client, b = serve()
+    assert _health(client)["status"] == "ok"
+    b.close()
+    assert _health(client) == {"status": "closed"}
+
+
+def test_health_does_not_wait_for_a_running_request(serve) -> None:
+    client, b = serve()
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(b.forward, [HANG, 9], [[9]])
+        while not b._lock.locked():
+            time.sleep(0.01)
+        assert _health(client)["status"] == "ok"
+        assert not running.done()
+        _Rank.hang_over.set()
+        running.result()
