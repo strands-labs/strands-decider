@@ -1,0 +1,259 @@
+"""Quantized linear layers, and installing a quantized checkpoint's layers into a loaded torso.
+
+A quantized checkpoint is a model checkpoint directory with a `quant/` folder beside its files:
+`quant/quant.json` names the format and the quantized layers (their module names in the torso),
+and `quant/weights.safetensors` holds each layer's stored form. `StrandsDeciderModel.load`
+reads the checkpoint's bf16 weights, then `apply` replaces those layers.
+
+Formats:
+
+- `cptc`: each weight W [m, n] is stored as W~ = U W V^T (the Random Hadamard Transform, U and V
+  from sign vectors), divided by one scale and coded by CPTC in 16 x 16 tiles of 256 values,
+  K bits per value. The layer computes y = x W^T as (x V^T) W~^T U, so only W~ is decoded.
+- `int`: GPTQ's asymmetric integer groups along the input dimension, two 4-bit codes per byte.
+- `fp8`: no stored form; torchao converts the bf16 weights to float8 at load.
+
+Two runtimes (`mode`):
+
+- `dequantized`: decode every weight once at load into a bf16 nn.Linear weight. Same memory and
+  speed as bf16 at inference; the saving is on disk only.
+- `per-forward`: keep the stored form and decode the weight inside each forward, then drop it.
+  The memory saving is realised at inference, at the cost of a decode per layer per forward.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from . import cptc
+from .hadamard import hadamard
+
+QUANT_DIR = "quant"
+CONFIG_FILE = "quant.json"
+WEIGHTS_FILE = "weights.safetensors"
+MODES = ("per-forward", "dequantized")
+TILE = 16
+
+
+def is_quantized(path: str) -> bool:
+    return os.path.isfile(os.path.join(path, QUANT_DIR, CONFIG_FILE))
+
+
+def read_config(path: str) -> dict[str, Any]:
+    with open(os.path.join(path, QUANT_DIR, CONFIG_FILE), encoding="utf-8") as fh:
+        config: dict[str, Any] = json.load(fh)
+    return config
+
+
+def tiles_to_matrix(tiles: torch.Tensor, m: int, n: int) -> torch.Tensor:
+    """[m/16, n/16, 256] tile values -> [m, n]."""
+    return tiles.view(m // TILE, n // TILE, TILE, TILE).permute(0, 2, 1, 3).reshape(m, n)
+
+
+def matrix_to_tiles(w: torch.Tensor) -> torch.Tensor:
+    m, n = w.shape
+    return w.view(m // TILE, TILE, n // TILE, TILE).permute(0, 2, 1, 3).reshape(-1, TILE * TILE)
+
+
+class CPTCLinear(nn.Module):
+    """y = x W^T for a CPTC-coded W~ = U W V^T / scale, U = H_m diag(s_out), V = H_n diag(s_in)."""
+
+    def __init__(
+        self,
+        words: torch.Tensor,  # int32 [m/16 * n/16, 256 * K / 32]
+        s_in: torch.Tensor,
+        s_out: torch.Tensor,
+        scale: float,
+        code: cptc.Code,
+        *,
+        mode: str = "per-forward",
+        dtype: torch.dtype = torch.bfloat16,
+    ):
+        super().__init__()
+        if mode not in MODES:
+            raise ValueError(f"mode is one of {', '.join(MODES)}, not {mode!r}")
+        self.in_features, self.out_features = s_in.numel(), s_out.numel()
+        self.code = code
+        self.mode = mode
+        self.scale = float(scale)
+        self.register_buffer("s_in", s_in.to(dtype))
+        self.register_buffer("s_out", s_out.to(dtype))
+        self.register_buffer("table", code.table.float().clone())
+        self.s_in: torch.Tensor
+        self.s_out: torch.Tensor
+        self.table: torch.Tensor
+        self.words: torch.Tensor | None
+        self.weight: nn.Parameter | None
+        if mode == "dequantized":
+            self.register_buffer("words", None)
+            self.weight = nn.Parameter(self._weight(words).to(dtype), requires_grad=False)
+        else:
+            self.register_buffer("words", words.contiguous())
+            self.weight = None
+
+    def _rotated(self, words: torch.Tensor) -> torch.Tensor:
+        q = cptc.windows(words, self.code.bits)
+        vals = self.table.to(words.device)[cptc.table_index(q, self.code.a0, self.code.a1)]
+        return tiles_to_matrix(vals, self.out_features, self.in_features) * self.scale
+
+    def _weight(self, words: torch.Tensor) -> torch.Tensor:
+        """W = U^T W~ V, in float32."""
+        w = self._rotated(words)
+        w = hadamard(w.T, transpose=True).T * self.s_out.float()[:, None].to(w.device)
+        return hadamard(w, transpose=True) * self.s_in.float().to(w.device)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.weight is not None:
+            return F.linear(x, self.weight)
+        assert self.words is not None
+        # The two transforms run in float32; only the product runs in the activations' dtype.
+        xr = hadamard(x.float() * self.s_in.float()).to(x.dtype)  # x V^T
+        y = F.linear(xr, self._rotated(self.words).to(x.dtype))
+        return (hadamard(y.float(), transpose=True) * self.s_out.float()).to(x.dtype)  # y U
+
+    def extra_repr(self) -> str:
+        c = self.code
+        return f"{self.in_features}, {self.out_features}, K={c.bits}, L={c.depth}, {self.mode}"
+
+
+class IntGroupLinear(nn.Module):
+    """y = x W^T for W = scale * (q - zero), q in [0, 2**bits), per group of input columns."""
+
+    def __init__(
+        self,
+        packed: torch.Tensor,  # uint8 [m, n/2]: two 4-bit codes per byte, low nibble first
+        scales: torch.Tensor,
+        zeros: torch.Tensor,
+        *,
+        bits: int,
+        group: int,
+        mode: str = "per-forward",
+        dtype: torch.dtype = torch.bfloat16,
+    ):
+        super().__init__()
+        if bits != 4:
+            raise ValueError("the int format packs 4-bit codes")
+        if mode not in MODES:
+            raise ValueError(f"mode is one of {', '.join(MODES)}, not {mode!r}")
+        self.out_features, self.in_features = packed.shape[0], packed.shape[1] * 2
+        self.bits, self.group, self.mode = bits, group, mode
+        self.register_buffer("scales", scales.to(dtype))
+        self.register_buffer("zeros", zeros.to(dtype))
+        self.scales: torch.Tensor
+        self.zeros: torch.Tensor
+        self.packed: torch.Tensor | None
+        self.weight: nn.Parameter | None
+        if mode == "dequantized":
+            self.register_buffer("packed", None)
+            self.weight = nn.Parameter(self._weight(packed).to(dtype), requires_grad=False)
+        else:
+            self.register_buffer("packed", packed.contiguous())
+            self.weight = None
+
+    def _weight(self, packed: torch.Tensor) -> torch.Tensor:
+        q = torch.stack((packed & 0xF, packed >> 4), dim=-1).reshape(self.out_features, -1)
+        q = q.view(self.out_features, -1, self.group).float()
+        s = self.scales.float().to(q.device)[..., None]
+        z = self.zeros.float().to(q.device)[..., None]
+        return ((q - z) * s).reshape(self.out_features, self.in_features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.weight is not None:
+            return F.linear(x, self.weight)
+        assert self.packed is not None
+        return F.linear(x, self._weight(self.packed).to(x.dtype))
+
+
+def pack_nibbles(codes: torch.Tensor) -> torch.Tensor:
+    """uint8 codes [m, n] below 16 -> [m, n/2], the even column in the low nibble."""
+    c = codes.to(torch.uint8)
+    return c[:, 0::2] | (c[:, 1::2] << 4)
+
+
+def decoder_linears(torso: nn.Module) -> dict[str, nn.Linear]:
+    """Every nn.Linear inside the decoder blocks (`layers.*`), by module name in the torso.
+    The readout, the norms and the embeddings are not among them."""
+    return {
+        name: mod
+        for name, mod in torso.named_modules()
+        if isinstance(mod, nn.Linear) and name.startswith("layers.")
+    }
+
+
+def _set(torso: nn.Module, name: str, module: nn.Module) -> None:
+    parent, _, leaf = name.rpartition(".")
+    setattr(torso.get_submodule(parent) if parent else torso, leaf, module)
+
+
+def apply(torso: nn.Module, path: str, *, mode: str = "per-forward") -> dict[str, Any]:
+    """Replace the quantized layers of checkpoint `path` in `torso`, in place. Returns the
+    checkpoint's quant.json, with the runtime `mode` added."""
+    from safetensors.torch import load_file
+
+    if mode not in MODES:
+        raise ValueError(f"mode is one of {', '.join(MODES)}, not {mode!r}")
+    config = read_config(path)
+    layers = config["layers"]
+    targets = decoder_linears(torso)
+    missing = [n for n in layers if n not in targets]
+    if missing:
+        raise ValueError(f"{path}: quantized layers the torso doesn't have: {missing[:5]}")
+    fmt = config["format"]
+    if fmt == "fp8":
+        _apply_fp8(torso, layers)
+        return {**config, "mode": "torchao"}
+    weights = load_file(os.path.join(path, QUANT_DIR, WEIGHTS_FILE))
+    dtype = targets[layers[0]].weight.dtype
+    for name in layers:
+        lin = targets[name]
+        if getattr(lin, "bias", None) is not None:
+            raise ValueError(f"{name}: quantized layers have no bias")
+        if fmt == "cptc":
+            code = cptc.Code.from_dict(config["codes"][config["code_of"][name]])
+            new: nn.Module = CPTCLinear(
+                weights[f"{name}.words"],
+                weights[f"{name}.s_in"],
+                weights[f"{name}.s_out"],
+                float(weights[f"{name}.scale"]),
+                code,
+                mode=mode,
+                dtype=dtype,
+            )
+        elif fmt == "int":
+            new = IntGroupLinear(
+                weights[f"{name}.packed"],
+                weights[f"{name}.scales"],
+                weights[f"{name}.zeros"],
+                bits=int(config["bits"]),
+                group=int(config["group"]),
+                mode=mode,
+                dtype=dtype,
+            )
+        else:
+            raise ValueError(f"{path}: unknown quantized format {fmt!r}")
+        if (new.out_features, new.in_features) != tuple(lin.weight.shape):
+            stored = f"{new.out_features}x{new.in_features}"
+            raise ValueError(f"{name}: stored {stored}, torso {tuple(lin.weight.shape)}")
+        _set(torso, name, new.to(lin.weight.device))
+    return {**config, "mode": mode}
+
+
+def _apply_fp8(torso: nn.Module, layers: list[str]) -> None:
+    """torchao's float8 weight-only conversion of `layers` (per-row scales)."""
+    from torchao.quantization import Float8WeightOnlyConfig, quantize_
+
+    names = set(layers)
+    lookup = {id(m): n for n, m in torso.named_modules()}
+    quantize_(torso, Float8WeightOnlyConfig(), filter_fn=lambda m, fqn: lookup.get(id(m)) in names)
+
+
+def stored_bytes(path: str) -> int:
+    """Bytes of the quantized layers' stored form on disk."""
+    f = os.path.join(path, QUANT_DIR, WEIGHTS_FILE)
+    return os.path.getsize(f) if os.path.exists(f) else 0
