@@ -1095,6 +1095,15 @@ def worker_main(
         msg = conn.recv()
         if msg[0] == "stop":
             break
+        if msg[0] == "sync":
+            # After a request that failed or timed out: this rank has left it, with its device work.
+            try:
+                if r.on_neuron:
+                    torch.neuron.synchronize()
+                conn.send(("synced", msg[1], rank))
+            except Exception:
+                conn.send(("error", msg[1], rank, traceback.format_exc()))
+            continue
         if msg[0] == "stats":
             st: dict[str, Any] = {
                 "rank": rank,

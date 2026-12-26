@@ -9,6 +9,7 @@ what it would be alone (the `Backend` contract); the state is encoded once per p
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shutil
@@ -23,6 +24,12 @@ import numpy as np
 from ..core import NO_VISION, RenderedImage
 
 logger = logging.getLogger(__name__)
+
+# After a rank's error, how long the backend waits for the next rank to leave the request: this, or
+# as long as the ranks have taken so far if that is longer (they may compile before they fail).
+SYNC_S = 60.0
+STOP_S = 30.0  # close(): how long the ranks have to stop by themselves
+KILL_S = 10.0  # and to end after SIGTERM, and after SIGKILL
 
 # The split pass's buckets (states longer than joint_max): state tokens, question tokens (all
 # of a pass's questions, packed) and questions.
@@ -60,6 +67,13 @@ def _bucket(n: int, ladder: Sequence[int]) -> int:
         if n <= b:
             return b
     raise ValueError(f"{n} tokens exceed the largest bucket, {ladder[-1]}")
+
+
+def _join(procs: Sequence[Any], seconds: float) -> None:
+    """Waits at most `seconds` for all of these processes to end."""
+    deadline = time.time() + seconds
+    for p in procs:
+        p.join(timeout=max(0.0, deadline - time.time()))
 
 
 def pack(
@@ -213,6 +227,9 @@ class NeuronBackend:
     """A `strands_decider.decision.DecisionBackend` on Trainium2: Gemma 4's text decoder split
     over `tp` NeuronCores. `forward` may be called from several threads; calls take turns."""
 
+    _closed = False
+    _broken = ""  # why the backend shut itself down
+
     def __init__(
         self,
         path: str,
@@ -232,6 +249,9 @@ class NeuronBackend:
         self.tp = tp
         self.compiled = compile
         self.timeout = timeout
+        self._in_step = True  # every rank has left request _req, or rank 0 has answered it
+        self._failure = ""  # the first error in request _req, until the ranks are in step
+        self._sent = 0.0
         self.state_buckets = (
             *(b for b in STATE_BUCKETS if b < max_length),
             _bucket(max_length, STATE_BUCKETS),
@@ -297,40 +317,100 @@ class NeuronBackend:
 
         deadline = time.time() + timeout
         while True:
-            ready: list[Any] = wait(self._conns, timeout=5)
+            ready: list[Any] = wait(self._conns, timeout=min(5.0, max(0.0, deadline - time.time())))
             if ready:
                 try:
                     return ready[0].recv()
-                except EOFError:  # that rank's process is gone
+                except (EOFError, OSError):  # that rank's process is gone
                     time.sleep(1)
             dead = [r for r, p in enumerate(self._procs) if not p.is_alive()]
             if dead:
-                raise RuntimeError(f"Neuron rank(s) {dead} exited") from None
+                raise self._shut_down(f"Neuron rank(s) {dead} exited") from None
             if time.time() > deadline:
                 raise TimeoutError("no answer from the Neuron ranks") from None
-
-    def _answer(self, kind: str) -> Any:
-        """The next `kind` message for the current request; a rank's error in it is raised. A
-        request ends at its first error, so what the other ranks still send for it arrives during
-        a later one: messages of earlier requests are skipped, their errors logged."""
-        deadline = time.time() + self.timeout
-        while True:
-            msg = self._get(deadline - time.time())
-            if msg[0] == "error":
-                _, req, rank, trace = msg
-                if req == self._req:
-                    raise RuntimeError(f"Neuron rank {rank} failed:\n{trace}")
-                last = trace.strip().splitlines()[-1]
-                logger.warning("late error of Neuron rank %d, request %d: %s", rank, req, last)
-            elif msg[0] == kind and msg[1] == self._req:
-                return msg
 
     def _send(self, msg: tuple[Any, ...]) -> None:
         from multiprocessing.reduction import ForkingPickler
 
         buf = bytes(ForkingPickler.dumps(msg))
         for c in self._conns:
-            c.send_bytes(buf)
+            with contextlib.suppress(OSError):  # that rank's process is gone: _get reports it
+                c.send_bytes(buf)
+
+    def _request(self, kind: str, *args: Any, answer: str = "result", n: int = 1) -> list[Any]:
+        """Sends the ranks one request (the lock held) and returns their `n` answers; a rank's
+        error in it is raised. A rank that fails alone leaves the others blocked in a collective,
+        and its next request would pair with them there and give wrong rows. So unless the last
+        request was answered, nothing is sent before every rank has left it (`_sync`)."""
+        if self._closed:
+            raise self._closed_error()
+        if not self._in_step:
+            self._sync()
+        self._in_step = False
+        self._req += 1
+        self._sent = time.time()
+        self._send((kind, self._req, *args))
+        out: list[Any] = []
+        while len(out) < n:
+            msg = self._get(self._sent + self.timeout - time.time())
+            if msg[0] == "error":
+                self._note(*msg[1:])
+                if msg[1] == self._req:
+                    with contextlib.suppress(RuntimeError):  # shut down: later calls say so
+                        self._sync()
+                    raise RuntimeError(f"Neuron rank {msg[2]} failed:\n{msg[3]}")
+            elif msg[0] == answer and msg[1] == self._req:
+                out.append(msg)
+        self._in_step = True
+        return out
+
+    def _note(self, req: int, rank: int, trace: str) -> None:
+        """Logs a rank's error. An error of an earlier request is only logged: rank 0 had answered
+        that request, so the rank failed after its last collective."""
+        # The exception's own first line: the one after the last frame, whose lines are indented.
+        rest = trace.strip().rpartition('\n  File "')[2].splitlines()
+        error = next((line for line in rest[1:] if not line.startswith(" ")), rest[-1])
+        what = f"Neuron rank {rank} failed in request {req} ({error})"
+        logger.warning(what)
+        if req == self._req:
+            self._failure = self._failure or what
+
+    def _sync(self) -> None:
+        """Waits until every rank has left request `_req`. If a rank failed in it and another
+        doesn't leave it in time (SYNC_S), that one is blocked, and the backend shuts down. Ranks
+        that are only slow raise TimeoutError and may still recover."""
+        self._send(("sync", self._req))
+        left = set(range(self.tp))
+        while left:
+            wait = self.timeout
+            if self._failure:
+                wait = min(wait, max(SYNC_S, time.time() - self._sent))
+            try:
+                msg = self._get(wait)
+            except TimeoutError:
+                if not self._failure:
+                    raise
+                raise self._shut_down(f"rank(s) {sorted(left)} never left it") from None
+            if msg[0] == "error":
+                self._note(*msg[1:])
+            elif msg[0] == "synced" and msg[1] == self._req:
+                left.discard(msg[2])
+        self._in_step, self._failure = True, ""
+
+    def _shut_down(self, why: str) -> RuntimeError:
+        """Stops the ranks, which can't serve another request, and returns the error to raise."""
+        if not self._closed:
+            self._broken = f"{self._failure}, {why}" if self._failure else why
+            logger.error("%s", self._closed_error())
+            self.close()
+        return self._closed_error()
+
+    def _closed_error(self) -> RuntimeError:
+        """What every call raises once the backend is closed."""
+        closed = "the Neuron backend is closed"
+        return RuntimeError(
+            f"{self._broken}: {closed}, restart the server" if self._broken else closed
+        )
 
     @property
     def takes_images(self) -> bool:
@@ -409,9 +489,7 @@ class NeuronBackend:
         )
 
     def _run(self, batch: dict[str, Any]) -> tuple[np.ndarray, dict[str, float]]:
-        self._req += 1
-        self._send(("forward", self._req, batch))
-        _, _, out, timings = self._answer("result")
+        _, _, out, timings = self._request("forward", batch)[0]
         return out, timings
 
     def warm(self, shapes: Sequence[tuple[int, int, int]]) -> dict[str, float]:
@@ -437,17 +515,15 @@ class NeuronBackend:
         """One pass of `questions` over `state`, profiled on rank 0 into `outdir`."""
         batch = self._pack(state, questions)
         with self._lock:
-            self._req += 1
-            self._send(("profile", self._req, batch, outdir, list(modes), reps))
-            report: dict[str, Any] = self._answer("result")[3]
+            msg = self._request("profile", batch, outdir, list(modes), reps)[0]
+            report: dict[str, Any] = msg[3]
             return report
 
     def stats(self) -> list[dict[str, Any]]:
         """Each rank's compile times and device memory peaks."""
         with self._lock:
-            self._req += 1
-            self._send(("stats", self._req))
-            out: list[dict[str, Any]] = [self._answer("stats")[3] for _ in range(self.tp)]
+            msgs = self._request("stats", answer="stats", n=self.tp)
+            out: list[dict[str, Any]] = [m[3] for m in msgs]
         return sorted(out, key=lambda d: d["rank"])
 
     def close(self) -> None:
@@ -459,10 +535,16 @@ class NeuronBackend:
                 self._send(("stop",))
             except (OSError, ValueError):  # a rank already gone
                 pass
-        for p in getattr(self, "_procs", []):
-            p.join(timeout=30)
-            if p.is_alive():
-                p.terminate()
+        # A rank blocked in a collective doesn't read the stop message and may not end on SIGTERM.
+        # The ranks share each wait, however many are blocked.
+        procs = getattr(self, "_procs", [])
+        if not self._broken:
+            _join(procs, STOP_S)
+        for end in ("terminate", "kill"):
+            for p in procs:
+                if p.is_alive():
+                    getattr(p, end)()
+            _join(procs, KILL_S)
         if d := getattr(self, "_store_dir", None):
             shutil.rmtree(d, ignore_errors=True)
 
