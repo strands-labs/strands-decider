@@ -7,6 +7,9 @@ primes 11 and 19), so n may be any power of two times 1, 12 or 20: Gemma 4 E4B's
 10240 are 20 x 128 and 20 x 512. The power-of-two factor runs as a fast Walsh-Hadamard transform
 (`hadamard`, which the encoder uses), or as one or two matrix products (`products`): more
 arithmetic in far fewer GPU kernels, which is faster for the few rows of a request.
+
+Both run in their input's dtype, also under autocast: the sums before the division by sqrt(n) can
+overflow float16.
 """
 
 from __future__ import annotations
@@ -65,7 +68,8 @@ def hadamard(x: torch.Tensor, transpose: bool = False) -> torch.Tensor:
     y = _fwht(x.reshape(*x.shape[:-1], m, p))  # the power-of-two factor, symmetric
     if m > 1:
         h = _paley(m).to(x.device, x.dtype)
-        y = torch.einsum("ij,...jp->...ip", h.T if transpose else h, y)
+        with torch.autocast(x.device.type, enabled=False):
+            y = torch.einsum("ij,...jp->...ip", h.T if transpose else h, y)
     return y.reshape(x.shape) / math.sqrt(n)
 
 
@@ -87,12 +91,13 @@ def products(x: torch.Tensor, transpose: bool = False) -> torch.Tensor:
     """`hadamard` as matrix products with H_n's Kronecker factors: the same up to rounding."""
     n = x.shape[-1]
     y = x.reshape(-1, n)
-    for f in _factors(n, x.device, x.dtype):
-        # The first axis of what is left moves to the end, transformed; after all, they are back
-        # in order.
-        k = f.shape[0]
-        y = y.reshape(y.shape[0], k, n // k).transpose(1, 2) @ (f if transpose else f.T)
-        y = y.reshape(-1, n)
+    with torch.autocast(x.device.type, enabled=False):
+        for f in _factors(n, x.device, x.dtype):
+            # The first axis of what is left moves to the end, transformed; after all, they are
+            # back in order.
+            k = f.shape[0]
+            y = y.reshape(y.shape[0], k, n // k).transpose(1, 2) @ (f if transpose else f.T)
+            y = y.reshape(-1, n)
     return y.reshape(x.shape) / math.sqrt(n)
 
 

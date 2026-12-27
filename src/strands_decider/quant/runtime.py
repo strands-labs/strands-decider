@@ -87,7 +87,8 @@ def _fused() -> Callable[..., torch.Tensor]:
     to make it, `_decode` itself."""
     if importlib.util.find_spec("triton") is None:
         return _decode
-    return torch.compile(_decode, dynamic=True)
+    fused: Callable[..., torch.Tensor] = torch.compile(_decode, dynamic=True)
+    return fused
 
 
 class CPTCLinear(nn.Module):

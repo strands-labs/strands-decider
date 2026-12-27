@@ -241,6 +241,43 @@ def test_cptc_linear_computes_the_decoded_weight(code):
     assert per.weight is None and per.words.numel() * 32 == 32 * 48 * code.bits
 
 
+@pytest.mark.parametrize(("m", "n"), [(64, 64), (80, 80), (48, 80)])
+def test_the_rotations_run_in_float32_under_autocast(code, monkeypatch, m, n):
+    """An input whose rotation overflows float16 before its division by sqrt(n), and whose output
+    does not: the layer answers as it does without autocast, and its linear still runs in float16."""
+    flat = cptc.Code(code.bits, code.depth, code.a0, code.a1, torch.full_like(code.table, 0.01))
+    words = torch.zeros(m * n // 256, 8 * code.bits, dtype=torch.int32)
+    ran, linear = [], F.linear
+
+    def spy(*args):
+        ran.append(linear(*args))
+        return ran[-1]
+
+    monkeypatch.setattr(runtime.F, "linear", spy)
+    x = torch.full((1, n), 1500.0)
+    for mode in runtime.MODES:
+        layers, outs = [], []
+        for autocast in (False, True):
+            with torch.autocast("cpu", dtype=torch.float16, enabled=autocast):
+                layers.append(
+                    runtime.CPTCLinear(
+                        words, torch.ones(n), torch.ones(m), 1.0, flat, mode=mode, dtype=x.dtype
+                    )
+                )
+                outs.append(layers[-1](x))
+            assert ran[-1].dtype == (torch.float16 if autocast else torch.float32), mode
+        assert torch.allclose(outs[1].float(), outs[0], rtol=2e-3, atol=2.0), mode
+        if mode == "dequantized":  # decoded while autocast was on
+            assert torch.equal(layers[1].weight, layers[0].weight)
+    big = torch.full((2, n), 1500.0)
+    for transform in (hadamard.hadamard, hadamard.products):
+        for transpose in (False, True):
+            want = transform(big, transpose)
+            with torch.autocast("cpu", dtype=torch.float16):
+                got = transform(big, transpose)
+            assert got.dtype == torch.float32 and torch.equal(got, want)
+
+
 @pytest.mark.parametrize("fill", [0.0, float("nan"), float("inf")])
 def test_gptq_refuses_a_hessian_without_statistics(fill):
     w, h = torch.randn(16, 64), torch.full((64, 64), fill)
