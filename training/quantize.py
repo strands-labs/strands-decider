@@ -27,6 +27,8 @@ A checkpoint and a set of Hessians are known by content, not by path. Each outpu
 source's digest (`source_digest`), and what is joined, or used with Hessians, must have the same
 one, so a source may move but not change. Each `hessians` pass is one directory in `--out`, its
 factors beside the record of the run they are from, and appears there only when it is finished.
+A pass that no sequence reached holds no statistics: it is not written, and `cptc` and `gptq`
+refuse one that is there.
 
 Hessians (`hessians`): YAQA's Sketch B (Tseng et al., arXiv 2505.22988, Section 3.2.2), one round
 of power iteration on the Fisher of the decision loss from identity factors. For each sequence s,
@@ -339,7 +341,7 @@ def hessians_cmd(
     checkpoint: str = typer.Argument(...),
     data: str = typer.Option(..., "--data", help="Rows (training Examples) to collect over."),
     out: str = typer.Option(..., "--out"),
-    n: int = typer.Option(2048, "--n", help="Sequences (one question each)."),
+    n: int = typer.Option(2048, "--n", min=1, help="Sequences (one question each)."),
     layers_range: str = typer.Option(
         "", "--layers", help="a:b, the decoder layer indices of this pass."
     ),
@@ -365,6 +367,11 @@ def hessians_cmd(
 
     run = this_run()
     admit_pass(out, name, checkpoint, run)
+    examples: list[Example] = list(read_jsonl(data))
+    if not examples:
+        raise typer.BadParameter(f"{data} holds no rows")
+    random.Random(seed).shuffle(examples)
+    examples = examples[:n]
     # TF32 products: their error is far below the 1% damping that rounding adds to H.
     torch.set_float32_matmul_precision("high")
     model = load(checkpoint, device)
@@ -374,9 +381,6 @@ def hessians_cmd(
     _admit_layers(layers)
     for lin in layers.values():  # the hooks need a graph through every layer's input
         lin.weight.requires_grad_(True)
-    examples: list[Example] = list(read_jsonl(data))
-    random.Random(seed).shuffle(examples)
-    examples = examples[:n]
     coll = SystemOneCollator(
         model.tokenizer,
         CollatorConfig(max_length=model.config.max_length, render="strands-chat"),
@@ -385,11 +389,12 @@ def hessians_cmd(
     taps = _Taps(layers)
     _recompute(list(model.torso.get_submodule("layers").children())[last:])
     gen = torch.Generator(device=device).manual_seed(seed)
-    t0, done = time.time(), 0
+    t0, done, refusal = time.time(), 0, ""
     for ex in examples:
         try:
             batch = coll([ex])
-        except ValueError:
+        except ValueError as exc:
+            refusal = str(exc)
             continue
         batch = {k: v.to(device) for k, v in batch.items()}
         out_ = model(
@@ -407,6 +412,10 @@ def hessians_cmd(
         if done % 128 == 0:
             print(f"[hessians] {done}/{len(examples)} {time.time() - t0:.0f}s", flush=True)
     taps.close()
+    if not done:
+        raise typer.BadParameter(
+            f"none of the {len(examples)} sequences drawn from {data} is usable: {refusal}"
+        )
     by_index: dict[int, list[str]] = {}
     for layer in layers:
         by_index.setdefault(_block(layer), []).append(layer)
@@ -461,6 +470,10 @@ class Hessians:
             raise typer.BadParameter(f"{path} does not hold the Hessians of this checkpoint")
         self._open: dict[int, Any] = {}
         for held, meta in passes.items():
+            if meta.get("sequences", 0) < 1:
+                raise typer.BadParameter(
+                    f"{held} was collected over no sequences: collect it again"
+                )
             for idx in meta["blocks"]:
                 if idx not in self._open:
                     f = os.path.join(held, f"layer{idx}.safetensors")
@@ -542,8 +555,8 @@ def tables_cmd(
     out: str = typer.Argument(..., help="A JSON file for the codes."),
     bits: str = typer.Option("4,3", "--bits", help="Comma-separated K."),
     depth: int = typer.Option(16, "--depth"),
-    samples: int = typer.Option(1 << 20, "--samples"),
-    rounds: int = typer.Option(12, "--rounds"),
+    samples: int = typer.Option(1 << 20, "--samples", min=cptc.BLOCK),
+    rounds: int = typer.Option(12, "--rounds", min=1),
     device: str = typer.Option("cuda", "--device"),
 ) -> None:
     """Generate CPTC tables once, for `cptc --tables`: every shard then codes with the same one."""
@@ -571,8 +584,8 @@ def cptc_cmd(
         "", "--skip", help="Comma-separated layer-name substrings to keep in bf16."
     ),
     bits_of: str = typer.Option("", "--bits-of", help="name-substring=K,... per-layer overrides."),
-    table_samples: int = typer.Option(1 << 20, "--table-samples"),
-    table_rounds: int = typer.Option(12, "--table-rounds"),
+    table_samples: int = typer.Option(1 << 20, "--table-samples", min=cptc.BLOCK),
+    table_rounds: int = typer.Option(12, "--table-rounds", min=1),
     tables: str | None = typer.Option(None, "--tables", help="From `tables`; else generated."),
     layers_range: str = typer.Option("", "--layers", help="a:b, the decoder layers of a shard."),
     seed: int = typer.Option(0, "--seed", help="The RHT sign vectors."),

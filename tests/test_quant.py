@@ -215,6 +215,21 @@ def test_cptc_linear_computes_the_decoded_weight(code):
     assert per.weight is None and per.words.numel() * 32 == 32 * 48 * code.bits
 
 
+@pytest.mark.parametrize("fill", [0.0, float("nan"), float("inf")])
+def test_gptq_refuses_a_hessian_without_statistics(fill):
+    w, h = torch.randn(16, 64), torch.full((64, 64), fill)
+    with pytest.raises(ValueError, match="no inputs were collected"):
+        rounding.gptq(w, h, group=32, block=32)
+    one_input = torch.zeros(64, 64)
+    one_input[0, 0] = 1.0  # the others are dead: a real activation pattern
+    assert rounding.gptq(w, one_input, group=32, block=32)[3][:, 0].abs().sum() > 0
+
+
+def test_a_table_needs_samples():
+    with pytest.raises(ValueError, match="at least one block"):
+        cptc.generate_table(8, 4, samples=cptc.BLOCK - 1)
+
+
 def test_int_group_linear_computes_the_gptq_weight():
     g = torch.Generator().manual_seed(0)
     w = torch.randn(16, 64, generator=g)

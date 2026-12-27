@@ -177,7 +177,9 @@ def gptq(
     damp: float = 0.01,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """GPTQ with asymmetric min-max integer groups of `group` input columns, in column order,
-    for H = X^T X. Returns (codes [m, n] uint8, scales [m, n/group], zeros [m, n/group], W^)."""
+    for H = X^T X, refused if it holds no statistics (all zero, or not finite: every weight
+    would round to 0 or to nothing). Returns (codes [m, n] uint8, scales [m, n/group],
+    zeros [m, n/group], W^)."""
     m, n = w.shape
     if n % group or block % group:
         raise ValueError(
@@ -186,6 +188,8 @@ def gptq(
     w = w.float().clone()
     h = h.double().to(w.device).clone()
     dead = h.diagonal() == 0
+    if bool(dead.all()) or not bool(torch.isfinite(h).all()):
+        raise ValueError("the input Hessian is all zero or not finite: no inputs were collected")
     h[dead, dead] = 1
     w[:, dead] = 0
     h += damp * h.diagonal().mean() * torch.eye(n, dtype=h.dtype, device=h.device)

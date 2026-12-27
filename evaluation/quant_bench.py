@@ -263,7 +263,9 @@ def run_cmd(
     out: str = typer.Option(..., "--out"),
     quant_mode: str = typer.Option("per-forward", "--quant-mode", help=" | ".join(quant.MODES)),
     batch_size: int = typer.Option(16, "--batch-size"),
-    limit: int = typer.Option(0, "--limit", help="Cases per split (0: all), for a smoke run."),
+    limit: int = typer.Option(
+        0, "--limit", min=0, help="Cases per split (0: all), for a smoke run."
+    ),
     write: bool = typer.Option(
         False,
         "--write-temperature",

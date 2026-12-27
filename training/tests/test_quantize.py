@@ -332,6 +332,10 @@ def test_options_the_loader_cannot_load_are_refused(checkpoint, tmp_path):
         ([*cptc, "--layers", "2:2"], "a:b"),
         ([*cptc, "--bits", "7"], "1 to 6 bits"),
         ([*cptc, "--sides", "both"], "two or in"),
+        ([*cptc, "--table-samples", "0"], "--table-samples"),
+        ([*cptc, "--table-rounds", "-5"], "--table-rounds"),
+        (["tables", out, "--samples", "0", "--device", "cpu"], "--samples"),
+        (["tables", out, "--rounds", "-5", "--device", "cpu"], "--rounds"),
         ([*cptc, "--tables", str(swapped)], "holds K=3"),
     ]:
         res = CliRunner().invoke(quantize.app, args, env={"COLUMNS": "400"})
@@ -679,6 +683,63 @@ def test_hessians_of_inputs_changed_during_the_pass_are_not_kept(checkpoint, tmp
     monkeypatch.setattr(quantize, "load", load_then_change)
     args = ["--data", rows, "--out", str(h), "--n", "2", "--layers", "0:1", "--device", "cpu"]
     _refused("changed during the pass", str(h), "hessians", checkpoint, *args)
+
+
+def test_hessians_of_no_sequences_are_not_published(checkpoint, tmp_path):
+    """Their X^T X is all zero, from which gptq once wrote a checkpoint of zero weights."""
+    rows, h = _rows(tmp_path / "rows.jsonl"), str(tmp_path / "h")
+    empty, blank, long = (tmp_path / f"{n}.jsonl" for n in ("empty", "blank", "long"))
+    empty.write_text("")
+    blank.write_text("\n\n")
+    row = json.loads(open(rows).readline())
+    long.write_text((json.dumps({**row, "state": "word " * 5000}) + "\n") * 2)
+
+    def collect(data, *args):
+        return ["hessians", checkpoint, "--data", str(data), "--out", h, "--device", "cpu", *args]
+
+    _refused("holds no rows", h, *collect(empty))
+    _refused("holds no rows", h, *collect(blank))
+    _refused("none of the 2 sequences", h, *collect(long))
+    for n in ("0", "-1"):
+        _refused("--n", h, *collect(rows, "--n", n))
+
+    # One usable row among the refused ones is a pass, over that row.
+    with open(long, "a") as fh:
+        fh.write(json.dumps(row) + "\n")
+    _made(*collect(long, "--layers", "0:1"))
+    with open(os.path.join(h, "blocks-0-1", quantize.PASS_FILE)) as fh:
+        assert json.load(fh)["sequences"] == 1
+
+
+@pytest.mark.parametrize("consumer", CONSUMERS)
+def test_a_pass_over_no_sequences_is_not_used(consumer, checkpoint, tmp_path, monkeypatch):
+    """One that an earlier version published, beside a good pass of the same run."""
+    from safetensors.torch import load_file
+
+    rows, h, no = _rows(tmp_path / "rows.jsonl"), tmp_path / "h", str(tmp_path / "no")
+    for span in ("0:2", "2:4"):
+        _made("hessians", checkpoint, "--data", rows, "--out", str(h), "--n", "2", "--layers", span,
+              "--device", "cpu")  # fmt: skip
+    args = CONSUMERS[consumer]
+    out = str(tmp_path / "out")
+    _made(*args(checkpoint, out, str(h), "0:1"))
+    assert _weight(out, "layers.0.self_attn.q_proj").abs().sum() > 0
+
+    held = h / "blocks-0-2"
+    for i in (0, 1):
+        f = held / f"layer{i}.safetensors"
+        save_file({k: torch.zeros_like(v) for k, v in load_file(f).items()}, f)
+    good = json.loads((held / quantize.PASS_FILE).read_text())
+
+    def no_rounding(*args, **kwargs):
+        raise AssertionError("rounding started before the pass was admitted")
+
+    monkeypatch.setattr(quantize.rounding, "gptq", no_rounding)
+    monkeypatch.setattr(quantize.rounding, "Rounding", no_rounding)
+    unrecorded = {k: v for k, v in good.items() if k != "sequences"}
+    for meta in ({**good, "sequences": 0}, unrecorded):
+        (held / quantize.PASS_FILE).write_text(json.dumps(meta))
+        _refused("over no sequences", no, *args(checkpoint, no, str(h), "0:1"))
 
 
 # ---------------------------------------------------------------- the refitted temperature

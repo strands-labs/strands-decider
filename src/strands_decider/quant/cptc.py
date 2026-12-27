@@ -327,6 +327,8 @@ def generate_table(
     it (mirrored cells pooled), and keep the table that scores best on held-out samples. Returns
     the code and its held-out effective bits. The paper runs 2**22 samples for 30 rounds and 20
     damped ones; `samples` and `rounds` trade that fidelity for time."""
+    if samples < BLOCK:
+        raise ValueError(f"a table needs at least one block of {BLOCK} samples, not {samples}")
     g = torch.Generator(device="cpu").manual_seed(seed)
     train = torch.randn(samples // BLOCK, BLOCK, generator=g).to(device)
     held = torch.randn(max(samples // (4 * BLOCK), 64), BLOCK, generator=g).to(device)
