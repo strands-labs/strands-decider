@@ -171,8 +171,8 @@ def reuse_decoded(model: torch.nn.Module) -> None:
     outputs are bit-identical to decoding again; only the time and the memory change."""
     for m in model.modules():
         if isinstance(m, quant.runtime.CPTCLinear) and m.words is not None:
-            w = m._rotated(m.words).to(m.s_in.dtype)
-            m._rotated = lambda _, w=w: w  # type: ignore[method-assign]
+            w = m._rotated(m.words, m.s_in.dtype)
+            m._rotated = lambda *_, w=w: w  # type: ignore[method-assign]
         elif isinstance(m, quant.runtime.IntGroupLinear) and m.packed is not None:
             w = m._weight(m.packed).to(m.scales.dtype)
             m._weight = lambda _, w=w: w  # type: ignore[method-assign]
@@ -199,7 +199,12 @@ def _peak(device: str) -> int | None:
 
 
 def latency(
-    checkpoint: str, cases: list[dict[str, Any]], device: str, quant_mode: str, n: int = 30
+    checkpoint: str,
+    cases: list[dict[str, Any]],
+    device: str,
+    quant_mode: str,
+    n: int = 30,
+    host_embeddings: bool = False,
 ) -> dict[str, Any]:
     """Seconds per single-case request through the serving path (`load_decision_engine`, the
     engine `strands-decider serve` builds for a model checkpoint), after 3 warm-ups; and the
@@ -209,7 +214,9 @@ def latency(
 
     gc.collect()  # torchao weights sit in reference cycles: free the evaluated model for real
     _reset_peak(device)
-    engine = load_decision_engine(checkpoint, device=device, quant_mode=quant_mode)
+    engine = load_decision_engine(
+        checkpoint, device=device, quant_mode=quant_mode, host_embeddings=host_embeddings
+    )
     resident = _allocated(device)
     times = []
     for i in range(n + 3):
@@ -283,6 +290,11 @@ def run_cmd(
         help="Score quality with weights decoded once: same outputs, faster. Memory after load, "
         "serving memory and latency still use the real path; the evaluation peak is left out.",
     ),
+    host_embeddings: bool = typer.Option(
+        False,
+        "--host-embeddings",
+        help="Keep the per-layer embedding table in host memory (E2B and E4B).",
+    ),
 ) -> None:
     """Load, fit the temperature on the train split, evaluate on the test split."""
     held, real = os.path.realpath(checkpoint), os.path.realpath(out)
@@ -299,7 +311,9 @@ def run_cmd(
     calib, test = to_examples(calib_cases), to_examples(test_cases)
 
     t0 = time.perf_counter()
-    model = StrandsDeciderModel.load(checkpoint, quant_mode=quant_mode, bf16_readout=True)
+    model = StrandsDeciderModel.load(
+        checkpoint, quant_mode=quant_mode, bf16_readout=True, host_embeddings=host_embeddings
+    )
     model = model.to(device).eval()
     readout_dtype = str(next(model.head.parameters()).dtype)
     _sync(device)
@@ -327,7 +341,7 @@ def run_cmd(
     pre = predictions_from_logits(tl, ty, ts, tex, shipped, eps)
     post = predictions_from_logits(tl, ty, ts, tex, fitted, eps)
     del model
-    lat = latency(checkpoint, test_cases, device, quant_mode, latency_n)
+    lat = latency(checkpoint, test_cases, device, quant_mode, latency_n, host_embeddings)
     installed = write_temperature(checkpoint, fitted) if write else shipped
 
     q = quant.runtime.read_config(checkpoint) if quant.is_quantized(checkpoint) else None
@@ -340,6 +354,7 @@ def run_cmd(
         "gpu": torch.cuda.get_device_name(device) if device.startswith("cuda") else device,
         "readout_dtype": readout_dtype,
         "reuse_decoded": reuse,
+        "host_embeddings": host_embeddings,
         "dataset_revision": REVISION,
         "torch": torch.__version__,
         "memory": {

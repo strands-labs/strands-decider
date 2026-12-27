@@ -474,6 +474,12 @@ def test_a_device_map_goes_to_transformers_and_the_model_stays_put(ckpt, monkeyp
     assert _rel(_numbers(ckpt, request(), one), _numbers(ckpt, request(), split)) < 1e-6
 
 
+@pytest.mark.parametrize("other", [{"device_map": "auto"}, {"quantization": "4bit"}])
+def test_host_embeddings_are_refused_with_loaders_that_place_the_model(ckpt, other):
+    with pytest.raises(ValueError, match="does not combine"):
+        load_backend(str(ckpt), device="cuda", host_embeddings=True, **other)
+
+
 @needs_cuda
 def test_a_device_map_takes_its_gpus_from_cuda_visible_devices(ckpt):
     with pytest.raises(ValueError, match="CUDA_VISIBLE_DEVICES"):

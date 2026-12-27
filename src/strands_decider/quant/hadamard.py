@@ -4,7 +4,9 @@ i.i.d. Gaussian, the source CPTC's tables are built for (incoherence processing,
 
 H_n is built as H_m (x) H_{2**k}, with m one of 1, 12 or 20 (the Paley constructions for the
 primes 11 and 19), so n may be any power of two times 1, 12 or 20: Gemma 4 E4B's widths 2560 and
-10240 are 20 x 128 and 20 x 512. The power-of-two factor runs as a fast Walsh-Hadamard transform.
+10240 are 20 x 128 and 20 x 512. The power-of-two factor runs as a fast Walsh-Hadamard transform
+(`hadamard`, which the encoder uses), or as one or two matrix products (`products`): more
+arithmetic in far fewer GPU kernels, which is faster for the few rows of a request.
 """
 
 from __future__ import annotations
@@ -64,6 +66,33 @@ def hadamard(x: torch.Tensor, transpose: bool = False) -> torch.Tensor:
     if m > 1:
         h = _paley(m).to(x.device, x.dtype)
         y = torch.einsum("ij,...jp->...ip", h.T if transpose else h, y)
+    return y.reshape(x.shape) / math.sqrt(n)
+
+
+_LARGEST = 512  # a larger power of two is split in two factors, so no factor is over 1 MB
+
+
+@functools.cache
+def _factors(n: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
+    """Matrices A, B, ... with H_n = A (x) B (x) ... / sqrt(n), kept on `device`."""
+    m, p = split(n)
+    a = 1 << (p.bit_length() // 2) if p > _LARGEST else 1
+    with torch.inference_mode(False):  # kept for later calls, which may record gradients
+        paley = [_paley(m).to(device, dtype)] if m > 1 else []
+        powers = [_fwht(torch.eye(k, device=device, dtype=dtype)) for k in (a, p // a) if k > 1]
+    return (*paley, *powers)
+
+
+def products(x: torch.Tensor, transpose: bool = False) -> torch.Tensor:
+    """`hadamard` as matrix products with H_n's Kronecker factors: the same up to rounding."""
+    n = x.shape[-1]
+    y = x.reshape(-1, n)
+    for f in _factors(n, x.device, x.dtype):
+        # The first axis of what is left moves to the end, transformed; after all, they are back
+        # in order.
+        k = f.shape[0]
+        y = y.reshape(y.shape[0], k, n // k).transpose(1, 2) @ (f if transpose else f.T)
+        y = y.reshape(-1, n)
     return y.reshape(x.shape) / math.sqrt(n)
 
 

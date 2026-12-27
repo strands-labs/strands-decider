@@ -82,6 +82,12 @@ Metal through mlx-lm.
   little. It saves memory, not time: a request takes about 1.2 times as long
   as in bfloat16 in 4 bits, and about 2.2 times in 8 bits. Measurements are in
   [issue 172](https://github.com/strands-agents/strands-decider/issues/172).
+- `--host-embeddings` keeps the per-layer embedding table of a v2 E2B or E4B
+  model in host memory, on `--device cuda`. The table is only looked up by
+  token, so the answers are the same, and E4B needs 5.25 GiB less GPU memory.
+  It does not combine with `--device-map` or `--quantization`; it does with a
+  checkpoint from `training.quantize`
+  ([measurements](../evaluation/quantization.md#memory-below-8-gib)).
 
 ## Shared-prefix cache
 

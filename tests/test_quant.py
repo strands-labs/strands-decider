@@ -164,6 +164,32 @@ def test_round_many_equals_one_at_a_time(code):
         assert torch.equal(ri.payload, payload)
 
 
+@pytest.mark.parametrize("n", [1, 16, 20, 48, 256, 1024, 2560, 4096, 10240])
+def test_products_are_the_hadamard_transform(n):
+    x = torch.randn(2, 3, n, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    for transpose in (False, True):
+        want = hadamard.hadamard(x, transpose)
+        assert torch.allclose(hadamard.products(x, transpose), want, atol=1e-10)
+    # Made while serving, the kept factors must also do for a call that records gradients.
+    hadamard._factors.cache_clear()
+    with torch.inference_mode():
+        hadamard.products(x)
+    y = x.clone().requires_grad_()
+    hadamard.products(y).sum().backward()
+    assert y.grad is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_the_fused_decode_has_the_same_bits(code):
+    c3, _ = cptc.generate_table(8, 3, samples=1 << 14, rounds=2, damped=1)
+    for c, m, n in ((code, 32, 64), (c3, 32, 64), (code, 48, 32), (c3, 256, 512)):
+        words = torch.randint(-(2**31), 2**31, (m * n // 256, 8 * c.bits), dtype=torch.int32)
+        for scale in (0.3, 1.7):
+            layer = runtime.CPTCLinear(words, torch.ones(n), torch.ones(m), scale, c)
+            plain = layer._rotated(words, torch.bfloat16)
+            assert torch.equal(layer.cuda()._rotated(words.cuda(), torch.bfloat16).cpu(), plain)
+
+
 def test_gptq_beats_round_to_nearest_groups():
     g = torch.Generator().manual_seed(0)
     w = torch.randn(32, 64, generator=g)
@@ -477,7 +503,7 @@ def test_the_benchmark_measures_the_gpu_it_loads(tmp_path, monkeypatch):
         def evaluate(self, request):
             return None
 
-    def load_engine(checkpoint, *, device, quant_mode):
+    def load_engine(checkpoint, *, device, quant_mode, host_embeddings):
         seen.append(("engine", device))
         return Engine()
 

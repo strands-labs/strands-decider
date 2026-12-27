@@ -128,7 +128,9 @@ def test_quantize_then_serve_and_evaluate(checkpoint, tmp_path):
     rows = _rows(tmp_path / "rows.jsonl")
     hess = str(tmp_path / "hess")
     args = ["hessians", checkpoint, "--data", rows, "--out", hess, "--n", "4", "--device", "cpu"]
+    precision = torch.get_float32_matmul_precision()
     assert run(quantize.app, args).exit_code == 0
+    assert torch.get_float32_matmul_precision() == precision  # what runs next is not TF32
     (held,) = os.listdir(hess)
     files = {*(f"layer{i}.safetensors" for i in range(4)), quantize.PASS_FILE}
     assert set(os.listdir(os.path.join(hess, held))) == files
@@ -172,6 +174,23 @@ def test_quantize_then_serve_and_evaluate(checkpoint, tmp_path):
         assert not isinstance(
             model.torso.embed_tokens, (runtime.CPTCLinear, runtime.IntGroupLinear)
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("quantized", [False, True])
+def test_the_served_embedding_table_can_stay_in_host_memory(checkpoint, shard, quantized):
+    path = shard if quantized else checkpoint
+    engines = [load_decision_engine(path, device="cuda", host_embeddings=h) for h in (False, True)]
+    probs = [_probs(e.evaluate(REQUEST).answers) for e in engines]
+    assert torch.equal(*probs)
+    on_gpu, on_host = (e.backend.model.model.language_model for e in engines)
+    assert on_gpu.embed_tokens_per_layer.weight.is_cuda
+    assert isinstance(on_host.embed_tokens_per_layer, HostEmbedding)
+    assert not on_host.embed_tokens_per_layer.weight.is_cuda
+    assert on_host.embed_tokens.weight.is_cuda
+    described = [e.describe() for e in engines]
+    assert "host_embeddings" not in described[0] and described[1]["host_embeddings"] is True
+    assert "devices" not in described[1]  # one GPU, not a split model
 
 
 def test_hessians_of_a_layer_range_equal_the_whole_pass(checkpoint, tmp_path):

@@ -336,7 +336,19 @@ def admit_pass(out: str, name: str, checkpoint: str, run: dict[str, Any]) -> Non
         raise typer.BadParameter(f"{out} already holds the pass {name}")
 
 
+@contextlib.contextmanager
+def _tf32() -> Iterator[None]:
+    """TF32 matrix products, for the call only: the setting is the whole process's."""
+    before = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("high")
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(before)
+
+
 @app.command("hessians")
+@_tf32()  # its error is far below the 1% damping that rounding adds to H
 def hessians_cmd(
     checkpoint: str = typer.Argument(...),
     data: str = typer.Option(..., "--data", help="Rows (training Examples) to collect over."),
@@ -372,8 +384,6 @@ def hessians_cmd(
         raise typer.BadParameter(f"{data} holds no rows")
     random.Random(seed).shuffle(examples)
     examples = examples[:n]
-    # TF32 products: their error is far below the 1% damping that rounding adds to H.
-    torch.set_float32_matmul_precision("high")
     model = load(checkpoint, device)
     for p in model.parameters():
         p.requires_grad_(False)

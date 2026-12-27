@@ -19,13 +19,16 @@ Two runtimes (`mode`):
   speed as bf16 at inference; the saving is on disk only.
 - `per-forward`: keep the stored form and decode the weight inside each forward, then drop it.
   The memory saving is realised at inference, at the cost of a decode per layer per forward.
+  On CUDA torch.compile fuses CPTC's decode into one kernel, compiled at the first forward.
 """
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import torch
@@ -33,7 +36,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import cptc
-from .hadamard import hadamard
+from .hadamard import hadamard, products
 
 QUANT_DIR = "quant"
 CONFIG_FILE = "quant.json"
@@ -63,6 +66,30 @@ def matrix_to_tiles(w: torch.Tensor) -> torch.Tensor:
     return w.view(m // TILE, TILE, n // TILE, TILE).permute(0, 2, 1, 3).reshape(-1, TILE * TILE)
 
 
+def _decode(
+    words: torch.Tensor,
+    table: torch.Tensor,
+    a0: int,
+    a1: int,
+    bits: int,
+    m: int,
+    n: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """The matrix [m, n] that `words` codes with the values of `table`, in `dtype`."""
+    vals = table[cptc.table_index(cptc.windows(words, bits), a0, a1)]
+    return tiles_to_matrix(vals, m, n).to(dtype)
+
+
+@functools.cache
+def _fused() -> Callable[..., torch.Tensor]:
+    """`_decode` as one GPU kernel, with the same bits. Without Triton, which torch.compile needs
+    to make it, `_decode` itself."""
+    if importlib.util.find_spec("triton") is None:
+        return _decode
+    return torch.compile(_decode, dynamic=True)
+
+
 class CPTCLinear(nn.Module):
     """y = x W^T for a CPTC-coded W~ = U W V^T / scale, U = H_m diag(s_out), V = H_n diag(s_in)."""
 
@@ -83,10 +110,9 @@ class CPTCLinear(nn.Module):
         self.in_features, self.out_features = s_in.numel(), s_out.numel()
         self.code = code
         self.mode = mode
-        self.scale = float(scale)
         self.register_buffer("s_in", s_in.to(dtype))
         self.register_buffer("s_out", s_out.to(dtype))
-        self.register_buffer("table", code.table.float().clone())
+        self.register_buffer("table", code.table.float() * float(scale))
         self.s_in: torch.Tensor
         self.s_out: torch.Tensor
         self.table: torch.Tensor
@@ -99,10 +125,11 @@ class CPTCLinear(nn.Module):
             self.register_buffer("words", words.contiguous())
             self.weight = None
 
-    def _rotated(self, words: torch.Tensor) -> torch.Tensor:
-        q = cptc.windows(words, self.code.bits)
-        vals = self.table.to(words.device)[cptc.table_index(q, self.code.a0, self.code.a1)]
-        return tiles_to_matrix(vals, self.out_features, self.in_features) * self.scale
+    def _rotated(self, words: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        """W~, decoded."""
+        c, m, n = self.code, self.out_features, self.in_features
+        decode = _fused() if words.is_cuda else _decode
+        return decode(words, self.table.to(words.device), c.a0, c.a1, c.bits, m, n, dtype)
 
     def _weight(self, words: torch.Tensor) -> torch.Tensor:
         """W = U^T W~ V, in float32."""
@@ -115,9 +142,9 @@ class CPTCLinear(nn.Module):
             return F.linear(x, self.weight)
         assert self.words is not None
         # The two transforms run in float32; only the product runs in the activations' dtype.
-        xr = hadamard(x.float() * self.s_in.float()).to(x.dtype)  # x V^T
-        y = F.linear(xr, self._rotated(self.words).to(x.dtype))
-        return (hadamard(y.float(), transpose=True) * self.s_out.float()).to(x.dtype)  # y U
+        xr = products(x.float() * self.s_in.float()).to(x.dtype)  # x V^T
+        y = F.linear(xr, self._rotated(self.words, x.dtype))
+        return (products(y.float(), transpose=True) * self.s_out.float()).to(x.dtype)  # y U
 
     def extra_repr(self) -> str:
         c = self.code

@@ -219,6 +219,11 @@ def test_serve_command_options(ckpt, tmp_path, monkeypatch):
             [str(tmp_path), "--quantization", "4bit"],
             "--quantization is not supported for v1 model checkpoints",
         ),
+        (
+            [str(tmp_path), "--host-embeddings"],
+            "--host-embeddings is not supported for v1 model checkpoints",
+        ),
+        ([str(ckpt), "--device", "cpu", "--host-embeddings"], "use it with cuda"),
         ([str(ckpt), "--dtype", "float16"], "--dtype is one of"),
         ([str(ckpt), "--quantization", "2bit"], "--quantization is one of"),
         ([str(ckpt), "--device", "cpu", "--quantization", "4bit"], "needs a CUDA device"),
@@ -274,6 +279,11 @@ def test_ask_on_a_model_checkpoint(ckpt, text_only, tmp_path):
             "--quantization is not supported for v1 model checkpoints",
         ),
         ([str(ckpt), "--device", "cpu", "--quantization", "8bit"], "needs a CUDA device"),
+        (
+            [str(tmp_path), "--device", "cpu", "--host-embeddings"],
+            "--host-embeddings is not supported for v1 model checkpoints",
+        ),
+        ([str(ckpt), "--device", "cpu", "--host-embeddings"], "use it with cuda"),
     ):
         code, out = _cli("ask", args[0], "--state", "x", "--noul", "y?", *args[1:])
         assert code == 2 and hint in out, out

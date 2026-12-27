@@ -21,6 +21,7 @@ from transformers.utils import logging as hf_logging
 
 from ..core import RenderedImage
 from ..cpu_kernels import init_vml
+from ..modeling import HostEmbedding
 from .images import image_pixels, load_image_processor
 from .transformers_attention import StateCache, StateSplit, use_prefix_bidir
 
@@ -50,6 +51,7 @@ def load_backend(
     max_batch_tokens: int | None = None,
     device_map: str | dict[str, int | str] | None = None,
     quant_mode: str = "per-forward",
+    host_embeddings: bool = False,
 ) -> TransformersBackend:
     """The model checkpoint in directory `path` on `device`, in `dtype` (the device's own by
     default). The vision encoder is built only with the image processor (`load_image_processor`),
@@ -65,7 +67,16 @@ def load_backend(
     `device_map` (CUDA only, such as "auto") splits the model across the visible GPUs, for a
     model larger than one: transformers places each layer, and the model is not moved after.
     CUDA_VISIBLE_DEVICES chooses the GPUs. A model that doesn't fit on them is refused, where
-    transformers would offload layers to the CPU or disk."""
+    transformers would offload layers to the CPU or disk.
+
+    `host_embeddings` (CUDA only) keeps the per-layer embedding table of E2B and E4B in host
+    memory (`HostEmbedding`): 5.25 GiB less on the GPU for E4B, and the same answers. It is refused
+    for a model without that table, and with the loaders that place the weights themselves
+    (`device_map`, `quantization`)."""
+    if host_embeddings and torch.device(device).type != "cuda":
+        raise ValueError("--host-embeddings saves GPU memory: use it with cuda")
+    if host_embeddings and (device_map is not None or quantization is not None):
+        raise ValueError("--host-embeddings does not combine with --device-map or --quantization")
     if device_map is not None:
         if torch.device(device).type != "cuda":
             raise ValueError("device_map splits the model across CUDA GPUs: use it with cuda")
@@ -105,6 +116,11 @@ def load_backend(
     )
     if device_map is not None:
         _check_on_gpus(path, model)
+    if host_embeddings:  # before the move: the table never goes to the GPU
+        text = model.model.language_model
+        if getattr(text, "embed_tokens_per_layer", None) is None:
+            raise ValueError(f"{path} has no per-layer embedding table: drop --host-embeddings")
+        text.embed_tokens_per_layer = HostEmbedding(text.embed_tokens_per_layer)
     if quantized:  # before the move: the stored form goes to the device, not bf16
         quant.apply(model.model.language_model, path, mode=quant_mode)
     use_prefix_bidir(model)
@@ -221,7 +237,10 @@ class TransformersBackend:
         # Where the inputs go: the input embeddings' device, the first GPU of a split model (whose
         # hooks move each layer's inputs to its GPU). The hidden states come back on the last.
         self.device: torch.device = model.get_input_embeddings().weight.device
-        self._devices = sorted({str(p.device) for p in model.parameters()})
+        tables = [m for m in model.modules() if isinstance(m, HostEmbedding)]
+        self._host_embeddings = bool(tables)
+        on_host = {id(t.weight) for t in tables}
+        self._devices = sorted({str(p.device) for p in model.parameters() if id(p) not in on_host})
         text = model.config.get_text_config()
         self._layer_types = sorted(set(text.layer_types))
         self._pad_id = int(text.pad_token_id or 0)
@@ -239,6 +258,7 @@ class TransformersBackend:
             "device": str(self.device),
             # A split model: every GPU its layers are on.
             **({"devices": self._devices} if len(self._devices) > 1 else {}),
+            **({"host_embeddings": True} if self._host_embeddings else {}),
             "dtype": str(self.model.dtype).removeprefix("torch."),
             "reuse_state": self.reuse_state,
         }
