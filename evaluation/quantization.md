@@ -1,13 +1,13 @@
 # Quantizing the Decider v2 decoder
 
-**Result: the retained E4B variant is CPTC with 21 decoder blocks at 4-bit and 21 at 3-bit.** It holds 8.48 GiB on the GPU against 14.22 GiB for bf16 (−40%), with accuracy 0.7470 (floor 0.7320) and ECE 0.0867 (bound 0.0904).
+**Result: the retained E4B variant is CPTC with 21 decoder blocks at 4-bit and 21 at 3-bit.** It holds 8.48 GiB on the GPU against 14.22 GiB for bf16 (−40%), or 3.23 GiB with one lookup table kept in host memory. With the current decoder its accuracy is 0.7475 (floor 0.7320), its ECE 0.0875 (bound 0.0904), and a request takes 0.57 s.
 
 It is not the smallest variant that passes. CPTC 3-bit with Hessians from 2,048 examples holds 0.23 GiB less, and the rule below would keep that one. The operator chose the mix on 2026-12-27: both need more than 8 GiB, so the smaller one fits no smaller GPU, and the mix answers better, by +0.0125 [+0.0020, +0.0240] on the same decisions. What to know about it:
 
-- **It passes only at its refitted temperature, 1.286.** `training.quantize` gives every checkpoint its source's temperature, 1.405, and at that one this variant's ECE is 0.1114, which fails. `quant_bench run --write-temperature` installs the refitted one, as [the commands](#making-the-retained-variant) do. The same holds for every other CPTC and GPTQ variant.
-- **The test set helped choose it.** Nine variants were scored on the same 2,000 decisions. Its accuracy margin is 30 of them, against 5 for the 3-bit variant; its ECE margin is narrower, 0.0037 against 0.0088. Confirm it on a second test set before relying on it.
-- **Most of what is left is one lookup table.** With `StrandsDeciderModel.load(path, host_embeddings=True)` the per-layer embedding table stays in host memory, and the GPU holds [2.92 GiB instead of 8.17](#memory-below-8-gib), with the same answers. The serving engine does not have that option yet.
-- **It is not ready to serve.** The plain PyTorch decoder takes 3.19 s per request, 30 times bf16. A prototype with fused kernels takes [0.60 s](#where-the-time-goes). With the decoders in this repository, 4-bit GPTQ holds 0.34 GiB more and answers in 0.41 s. FP8 has the best calibration (ECE 0.0703, better than bf16 by less than the noise), at 10.55 GiB and 0.30 s.
+- **It passes only at its refitted temperature, 1.287.** `training.quantize` gives every checkpoint its source's temperature, 1.405, and at that one this variant's ECE is 0.1120, which fails. `quant_bench run --write-temperature` installs the refitted one, as [the commands](#making-the-retained-variant) do. The same holds for every other CPTC and GPTQ variant.
+- **The test set helped choose it.** Nine variants were scored on the same 2,000 decisions. Its accuracy margin is 31 of them, against 5 for the 3-bit variant; its ECE margin is narrower, 0.0029 against 0.0088. Confirm it on a second test set before relying on it.
+- **Most of what is left on the GPU is one lookup table.** `--host-embeddings` keeps it [in host memory](#memory-below-8-gib): the server then holds 3.23 GiB instead of 8.48, with the same answers and at the same speed.
+- **It is still slower than the alternatives.** A request takes 0.57 s, 5.5 times bf16; it took 3.19 s before [the decode was fused](#where-the-time-goes). 4-bit GPTQ holds 0.34 GiB more and answers in 0.41 s. FP8 has the best calibration (ECE 0.0703, better than bf16 by less than the noise), at 10.55 GiB and 0.30 s.
 
 Every number below is E4B on one GPU model and one test set.
 
@@ -49,11 +49,11 @@ python -m evaluation.quant_bench run <variant> --device cuda --batch-size 16 --w
 
 `--write-temperature` changes the variant's own `decision_config.json`, which is a copy, and not the source; don't pass it for the bf16 control. Without it the variant still loads at its source's temperature, not the one that its scores after the refit used. `temperature.installed` in `result.json` says which one the checkpoint loads at. `quant_bench compare bf16-r1 <out>` adds paired differences and KL(bf16 ‖ variant). Test layer exclusions, mixed bit widths or refit size only as separately logged variants under the same bounds.
 
-`StrandsDeciderModel.load(path)` installs `quant/` layers in the merged model and answers at the temperature in `decision_config.json`. `strands-decider serve <path>` loads the same format. The PyTorch `per-forward` path stores packed codes and temporarily decodes each weight during its forward; `quant_mode="dequantized"` materializes bf16 weights at load. Neither is a fused kernel. `quant_disk_bytes` counts the packed weights file only: these checkpoint directories **also need the linked original model files**. It is not a standalone footprint or a measurement of GPU savings. Serving latency is p50/p95 across 30 single-case requests after three warm-ups, separate from batched evaluation throughput.
+`StrandsDeciderModel.load(path)` installs `quant/` layers in the merged model and answers at the temperature in `decision_config.json`. `strands-decider serve <path>` loads the same format. The PyTorch `per-forward` path stores packed codes and temporarily decodes each weight during its forward; `quant_mode="dequantized"` materializes bf16 weights at load. On CUDA the CPTC decode is one compiled kernel per layer; the products are PyTorch's own. `quant_disk_bytes` counts the packed weights file only: these checkpoint directories **also need the linked original model files**. It is not a standalone footprint or a measurement of GPU savings. Serving latency is p50/p95 across 30 single-case requests after three warm-ups, separate from batched evaluation throughput.
 
 ## E4B results log
 
-Memory columns are serving allocated after load / peak allocated; both are allocator measurements, not total board VRAM. Accuracy and ECE are reported before / after the refit.
+The CPTC rows were measured with the first decoder, before its decode was fused; the last two rows are the retained variant with the current one. Memory columns are serving allocated after load / peak allocated; both are allocator measurements, not total board VRAM. Accuracy and ECE are reported before / after the refit.
 
 | Variant | Runtime | Resident / peak GiB | Quant file GiB | ECE pre / post | Accuracy pre / post | p50 / p95 s | Decision and reason |
 |---|---|---|---|---|---|---|---|
@@ -67,6 +67,8 @@ Memory columns are serving allocated after load / peak allocated; both are alloc
 | CPTC 3-bit, blocks 0 and 41 in bf16 | PyTorch per-forward | 8.54 / 9.41 | 1.31 | 0.0938 / 0.0822 | 0.7190 / 0.7190 | 3.012 / 3.023 | **Discard.** Fails on accuracy, and holds more than either mix. |
 | CPTC 3-bit, blocks 13 and 15 in bf16 | PyTorch per-forward | 8.53 / 9.39 | 1.32 | 0.0971 / 0.0822 | 0.7270 / 0.7270 | 3.014 / 3.123 | **Discard.** Fails on accuracy, and holds more than either mix. |
 | CPTC 3-bit, 2,048-example Hessians | PyTorch per-forward | 8.25 / 9.11 | 1.38 | 0.1132 / 0.0816 | 0.7345 / 0.7345 | 3.176 / 3.374 | The smallest that passes. Not retained: 0.0125 less accurate than the 21-block mix, for 0.23 GiB. ECE 0.0816 against 0.0904, accuracy 0.7345 against 0.7320, a margin of 0.0025. |
+| **CPTC 3/4-bit, 21 blocks at 4-bit** | per-forward, fused decode | 8.48 / 8.81 | 1.61 | 0.1120 / 0.0875 | 0.7475 / 0.7475 | 0.574 / 0.580 | **Retained.** Passes, by 0.0155 on accuracy and 0.0029 on ECE. |
+| the same, `--host-embeddings` | per-forward, fused decode | **3.23 / 3.56** | 1.61 | 0.1120 / 0.0875 | 0.7475 / 0.7475 | 0.573 / 0.606 | The same predictions. |
 
 Paired differences from bf16 after the refit, with 95% case-bootstrap intervals:
 
@@ -81,6 +83,7 @@ Paired differences from bf16 after the refit, with 95% case-bootstrap intervals:
 | CPTC 3-bit, blocks 0 and 41 in bf16 | 1.346 | **−0.0230 [−0.0365, −0.0100]** | +0.0083 [−0.0084, +0.0262] | 0.0411 |
 | CPTC 3-bit, blocks 13 and 15 in bf16 | 1.333 | **−0.0150 [−0.0285, −0.0020]** | +0.0083 [−0.0104, +0.0232] | 0.0316 |
 | CPTC 3-bit, 2,048-example Hessians | 1.255 | −0.0075 [−0.0200, +0.0040] | +0.0076 [−0.0079, +0.0224] | 0.0341 |
+| CPTC 3/4-bit, 21 blocks at 4-bit, fused decode | 1.287 | +0.0055 [−0.0035, +0.0150] | +0.0136 [+0.0008, +0.0268] | 0.0115 |
 
 bf16 ships with temperature 1.405 and refits to 1.263.
 
@@ -126,36 +129,37 @@ python -m evaluation.quant_bench run cptc-mix --batch-size 16 --reuse-decoded --
 
 For the 10-block mix, take blocks 10 to 19. For the smallest variant that passes, collect the Hessians with `--n 2048`, encode at 3 bits only and skip the mix.
 
-The run recorded in the table did not pass `--write-temperature`. Its fitted temperature was installed in the finished checkpoint afterwards, and a plain `StrandsDeciderModel.load` of that checkpoint, scored on the same 2,000 decisions at the temperature it loaded, passes the guard: ECE 0.0875, accuracy 0.7480. This check used `quant_mode="dequantized"`, so its scores differ slightly from the `per-forward` row.
+The last two rows of the results table are this last command on the finished mix, without `--reuse-decoded`, which gives the same scores.
 
 ### Memory below 8 GiB
 
-Gemma 4 E4B's per-layer embedding table is 5.25 GiB in bf16, and it is only looked up by token. `StrandsDeciderModel.load(path, host_embeddings=True)` keeps it in host memory. For the retained variant, `per-forward`, on 50 test decisions in batches of 5:
+Gemma 4 E4B's per-layer embedding table is 5.25 GiB in bf16, and it is only looked up by token. `strands-decider serve <path> --host-embeddings` keeps it in host memory, as does `StrandsDeciderModel.load(path, host_embeddings=True)`. Both were scored on all 2,000 test decisions, with the same predictions:
 
-| Per-layer embedding table | Resident GiB | Peak GiB | Time per batch | Answers |
-|---|---|---|---|---|
-| On the GPU | 8.17 | 9.07 | 2.27 s | |
-| In host memory | **2.92** | **3.82** | 2.32 s | identical |
+| Per-layer embedding table | Server, resident / peak GiB | Evaluation, resident / peak GiB (batch 16) | p50 request |
+|---|---|---|---|
+| On the GPU | 8.48 / 8.81 | 8.17 / 10.87 | 0.574 s |
+| In host memory | **3.23 / 3.56** | **2.92 / 5.62** | 0.573 s |
 
-So this, not the step from 4 to 3 bits, decides which GPU the model fits. These are allocator figures for the evaluation model; the serving engine holds 0.3 GiB more, and does not take the option yet. No GPU of 8 GiB or less was tried.
+So this, not the step from 4 to 3 bits, decides which GPU the model fits. These are allocator figures: the CUDA context and long prompts come on top. No GPU of 8 GiB or less was tried.
 
 ### Where the time goes
 
-Measured on 2026-12-27 on the retained variant, one RTX PRO 4500. The faster forms are prototypes, **not in this repository**: they show what a port would gain, before anyone writes one.
-
-A request decodes each of the 342 layers twice, once for the shared state and once for its questions. The median of 20 requests:
+Measured on 2026-12-27 on the retained variant, one RTX PRO 4500. A request decodes each of the 342 layers twice, once for the shared state and once for its questions. The first decoder spent its time in unfused PyTorch operations. The median of 20 requests:
 
 | Decoder | p50 request | Largest change in a probability |
 |---|---|---|
-| As committed | 3.17 s | |
-| Bit decoding fused into one GPU kernel per layer (`torch.compile`) | 0.97 s | 0 |
+| First | 3.17 s | |
+| Decode fused into one GPU kernel per layer (`torch.compile`) | 0.97 s | 0 |
 | Hadamard transforms as two or three small matrix products | 2.87 s | 0.017 |
-| Both | 0.60 s | 0.017 |
+| Both, as committed | 0.57 s | |
 
-- **Inference is GPU work, and most of the loss is unfused PyTorch operations.** One decode of all layers falls from 1.23 s to 0.09 s once fused, with bit-identical weights. `torch.compile` generates that kernel, so no C++ or Rust is needed for it. Compiling costs about 13 s at the first request. The transforms change the order of float32 operations, so the guard has to be run again before they are used.
-- **Encoding is almost all trellis search.** At 5,150 tiles per second (K=4) the search alone accounts for the 49 minutes that E4B took. It already runs through `torch.compile`.
-- **A native encoder is the one place where C++ or Rust could pay.** A one-thread AVX-512 port in C++ gives the same codes on all 256 tiles tried, at 278 tiles per second for K=4 and 185 for K=3, against 5,150 and 3,817 on the GPU. About 20 cores would match this GPU if it scaled perfectly, which was not tried.
-- **The Hessians are forward and backward passes of the model,** 72 minutes for 1,024 examples. A native port does not help them.
+The two single changes were timed as prototypes. The fused decode gives the same bits. The transforms change the order of float32 operations, so the guard was run again: against the first decoder, accuracy moves by +0.0005 [−0.0030, +0.0040] and ECE by +0.0008 [−0.0047, +0.0065]. The kernel is compiled at the first request, about 4 s, which `serve` does before it starts to listen.
+
+Would C++ or Rust help?
+
+- **Not at inference.** It is GPU work, and `torch.compile` already generates the kernel. What is left above bf16's 0.10 s is mostly the two transforms of each layer.
+- **Perhaps for the encoder.** Encoding is almost all trellis search, already compiled for the GPU: at 5,150 tiles per second (K=4) the search alone accounts for the 49 minutes that E4B took. A one-thread AVX-512 port in C++ gives the same codes on all 256 tiles tried, at 278 tiles per second for K=4 and 185 for K=3, against 5,150 and 3,817 on the GPU. About 20 cores would match this GPU if it scaled perfectly, which was not tried. The port is not in this repository.
+- **Not for the Hessians.** They are forward and backward passes of the model, 72 minutes for 1,024 examples.
 
 ### How the runs were made
 
@@ -167,7 +171,7 @@ One `g7.8xlarge` (RTX PRO 4500 Blackwell, 32 GB), 2026-12-25 and 26, torch 2.16.
 - The FP8 row joins two runs of the same model. The first gives the scores before the refit; its serving memory was wrong, because the harness had not freed the evaluated model. The second, after that fix, gives memory and latency. The scores after the refit are the same in both.
 - GPTQ was encoded on the CPU, from the same activation statistics.
 
-Not measured: E2B, 12B, 31B and 26B-A4B; upstream's bitsandbytes loader (`--quantization`) under this guard; a fused CPTC kernel under the guard; a second test set for the retained variant; a mix with fewer than ten blocks at 4-bit.
+Not measured: E2B, 12B, 31B and 26B-A4B; upstream's bitsandbytes loader (`--quantization`) under this guard; the other CPTC variants with the fused decode; a second test set for the retained variant; a mix with fewer than ten blocks at 4-bit.
 
 ## Claims checked
 
@@ -177,7 +181,7 @@ Not measured: E2B, 12B, 31B and 26B-A4B; upstream's bitsandbytes loader (`--quan
 | `python -m training.evaluate calibrate <dir> --data <rows>` | **Holds.** For v2 it writes the global `temperature` into `decision_config.json`. `--split calib` is the CLI default, not a required extra flag. The benchmark uses the same fitter with an explicit, separate train split. |
 | CPTC is within 0.07 bits of ideal and has the lowest KL | **The bit figure reproduces; "lowest KL" holds only against GPTQ here.** This port gets 3.934 effective bits on a Gaussian source at K=4, L=16, 0.066 from ideal. On E4B, CPTC 4-bit has a lower KL to bf16 than GPTQ 4-bit (0.0101 and 0.0252); FP8 is lower still, at twice the bits. The paper: [Computed Permutation Trellis Coding, Muhammed Fatih Balın](https://huggingface.co/papers/2611.22019), [paper](https://arxiv.org/pdf/2611.22019): 3.93 effective bits on a Gaussian source at K=4, L=16. Lower KL than the tested QTIP codebooks on Llama 3.1 8B/70B Instruct is not a KL, ECE or accuracy result on Gemma. No author encoder/kernel link found on the paper page or in the paper. |
 | Latest Neuron SDK includes CPTC | **Compiler names found; no usable public path identified.** AWS lists [Neuron 2.34.0, November 30, 2026](https://github.com/aws-neuron/aws-neuron-sdk/blob/300fb9d1dc0ec63a53a0ff94cccb2cbb44a92592/about-neuron/whats-new.rst). In the inspected [Neuron wheels](https://pip.repos.neuron.amazonaws.com/), `neuronx-cc` 2.29.16866.0 contains `Dtype CPTC1`…`CPTC7` and `DequantFmt CPTC` in `neuronxcc/starfish/lib/libwalrus.so`. These names are not an encoder, supported API, or runnable kernel. No exposed encoder or dequantization path was found in the inspected SDK/compiler/NKI sources and packages. |
-| Needs custom GPU kernels unless on Trainium 4 | **Not for correctness.** Plain PyTorch can encode and decode the format. The paper's GPU timing used fused kernels; its Trn4 encoder timing was cycle-level simulation, not a silicon run. The inspected Neuron compiler exposes Trn1–3 targets; the local host has no Neuron device. For speed, yes: unfused, a request takes 30 times as long as in bf16. A `torch.compile` prototype brings that to about 6 times ([where the time goes](#where-the-time-goes)). |
+| Needs custom GPU kernels unless on Trainium 4 | **Not for correctness.** Plain PyTorch can encode and decode the format. The paper's GPU timing used fused kernels; its Trn4 encoder timing was cycle-level simulation, not a silicon run. The inspected Neuron compiler exposes Trn1–3 targets; the local host has no Neuron device. For speed a fused kernel matters, but `torch.compile` can make it: a request takes 5.5 times as long as in bf16, against 30 times unfused ([where the time goes](#where-the-time-goes)). |
 | CPTC saves 75–80%; AWQ/GPTQ saves 70–75% | **Holds for the quantized layers, not for the model.** Those layers shrink by 75.0% (CPTC 4-bit), 81.2% (CPTC 3-bit) and 73.5% (GPTQ). Serving memory falls by 38.7%, 42.0% and 38.0% (40.4% for the retained mix), because about half of the E4B decoder is embeddings and other weights that stay in bf16. AWQ was not run. |
 | FP8 on 205 linears shifts ECE by 0.006–0.015 | **Did not hold.** E4B has 342 converted linears. FP8 moved ECE by +0.002 before the refit and −0.004 after, both inside the noise. |
 | 4-bit AWQ/GPTQ drifts more on E2B/E4B than on 12B/31B | **Not checked.** Only E4B was run. |
