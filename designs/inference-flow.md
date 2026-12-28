@@ -95,7 +95,7 @@ The merged embeddings go through Gemma 4's decoder layers under the `prefix_bidi
 - The state attends to itself bidirectionally.
 - Each question attends to the full state plus itself, never to another question.
 
-To avoid redundant work, the state is encoded once into a `StateCache`; each question batch then runs with the state's keys/values frozen. The backend returns the final-norm hidden state at each question's last token, as `[questions, hidden]` float32.
+To avoid redundant work, the state is encoded once into a `StateCache`; each question batch then runs with the state's keys/values frozen. A batch holds questions of similar length, the longest at most 1.25 times the shortest, so a short question is not padded to a much longer one. The backend returns the final-norm hidden state at each question's last token, as `[questions, hidden]` float32.
 
 ## 7. Readout (core)
 
