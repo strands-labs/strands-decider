@@ -125,7 +125,12 @@ def host_threads(n: int) -> None:
     several OpenMP threads, about 1 process in 100 at 4 threads (1 in 10 at 12; torch 2.14, MKL
     2024.2) computes one thread's chunk at VML's reduced accuracy. A rank's first VML call is its
     rope tables' cos: that chunk's values then round to a neighbouring bf16 at ~1.5 % of its
-    elements, and every pass of that backend gives different rows."""
+    elements, and every pass of that backend gives different rows.
+
+    This is pytorch/pytorch#188792, a race in oneMKL's first-call kernel dispatch (the MKL side is
+    analysed in pytorch/pytorch#209450). torch 2.16 makes that first call on one thread itself
+    (pytorch/pytorch#207512). The Neuron SDK's torch 2.14 doesn't, so the call here stays until
+    the SDK ships torch 2.16 or later."""
     import torch
 
     torch.set_num_threads(1)
