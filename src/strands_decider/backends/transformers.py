@@ -10,6 +10,7 @@ the questions run in batches over its keys and values.
 from __future__ import annotations
 
 import contextlib
+import sys
 import threading
 from collections.abc import Iterator, Sequence
 from typing import Any
@@ -136,7 +137,10 @@ def _image_processor(path: str, model_type: str) -> Any:
 
 def _cpu_has_bf16() -> bool:
     amx = torch.cpu._is_amx_tile_supported()  # noqa: SLF001
-    return amx or torch.cpu._is_avx512_bf16_supported()  # noqa: SLF001
+    if amx or torch.cpu._is_avx512_bf16_supported():  # noqa: SLF001
+        return True
+    capabilities = getattr(torch.cpu, "get_capabilities", None)
+    return sys.platform == "linux" and capabilities is not None and bool(capabilities().get("bf16"))
 
 
 # Kept in the model's own dtype under `quantization`: the LM head, which shares its weight with

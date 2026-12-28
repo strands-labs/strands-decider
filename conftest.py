@@ -37,4 +37,5 @@ def _cpu_without_bf16():
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(torch.cpu, "_is_amx_tile_supported", lambda: False)
         mp.setattr(torch.cpu, "_is_avx512_bf16_supported", lambda: False)
+        mp.setattr(torch.cpu, "get_capabilities", lambda: {}, raising=False)
         yield

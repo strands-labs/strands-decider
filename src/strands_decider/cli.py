@@ -130,8 +130,9 @@ def serve_cmd(
     dtype: str | None = typer.Option(
         None,
         "--dtype",
-        help="float32 or bfloat16. Default: bfloat16 on cuda, mps and x86 CPUs with AMX or "
-        "AVX512-BF16, float32 on other CPUs. Not supported for v1 model checkpoints.",
+        help="float32 or bfloat16. Default: bfloat16 on cuda and mps, on x86 CPUs with AMX or "
+        "AVX512-BF16, and on Linux ARM CPUs with BF16 (torch 2.11 or later). float32 on other "
+        "CPUs. Not supported for v1 model checkpoints.",
     ),
     quantization: str | None = typer.Option(
         None,
@@ -296,8 +297,9 @@ def ask_cmd(
     dtype: str | None = typer.Option(
         None,
         "--dtype",
-        help="float32 or bfloat16. Default: bfloat16 on cuda, mps and x86 CPUs with AMX or "
-        "AVX512-BF16, float32 on other CPUs. Not supported for v1 model checkpoints.",
+        help="float32 or bfloat16. Default: bfloat16 on cuda and mps, on x86 CPUs with AMX or "
+        "AVX512-BF16, and on Linux ARM CPUs with BF16 (torch 2.11 or later). float32 on other "
+        "CPUs. Not supported for v1 model checkpoints.",
     ),
     quantization: str | None = typer.Option(
         None,
