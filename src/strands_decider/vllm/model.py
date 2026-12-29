@@ -198,7 +198,8 @@ class _Processor(Gemma4MultiModalProcessor):
     of those again can come out a block larger: a 1104 x 528 image is counted as 1152 x 528, 264
     placeholders for the encoder's 253 embeddings, and vLLM stops its engine. Here an image the
     core sized (both sides multiples of 48, within the budget) gets exactly the encoder's count;
-    any other prompt keeps vLLM's."""
+    any other prompt keeps vLLM's. Fixed upstream in vLLM 0.35 (vllm-project/vllm#67168); drop
+    this class when the plugin moves past 0.34."""
 
     def _get_prompt_updates(
         self,

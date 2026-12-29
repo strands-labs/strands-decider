@@ -37,8 +37,8 @@ def test_core_sized_image_gets_the_cores_count(width, height):
 
 def test_vllm_overcounts_a_wide_core_sized_image():
     # Why the processor is overridden: a 2000 x 1000 image is 1104 x 528 after the core's resize,
-    # 253 embeddings, but vLLM 0.34 resizes it again in its count. When this fails, vLLM counts
-    # an unresized image correctly and the override in model.py can go.
+    # 253 embeddings, but vLLM 0.34 resizes it again in its count. vLLM 0.35 fixes this
+    # (vllm-project/vllm#67168); when this fails, the override in model.py can go.
     assert core.resized_size(2000, 1000) == (1104, 528)
     assert unresized_soft_tokens(1104, 528, UNIT, BUDGET) == 253
     assert vllm_count(1104, 528) == 264
