@@ -106,6 +106,18 @@ def test_each_image_reaches_vllm_as_one_placeholder(server, image_checkpoint, ex
         assert params.extra_args == {"prefix_end": question.state_len}
 
 
+@pytest.mark.parametrize(("width", "height"), [(2000, 1000), (300, 900), (90, 1800)])
+def test_wide_and_tall_images_are_answered(server, image_checkpoint, width, height):
+    # Shapes whose core size vLLM 0.34 would count a block too many (2:1, 1:3, 1:20).
+    service = server(path=image_checkpoint)
+    body = {"state": "Look.", "images": [_png(width, height)], "questions": QUESTIONS}
+    with service.client as client:
+        response = client.post("/v1/systemone", json=body)
+    assert response.status_code == 200
+    prompt, _ = service.engine.calls[0]
+    assert prompt["multi_modal_data"]["image"][0].size == core.resized_size(width, height)
+
+
 def test_vllm_ids_keeps_the_text_around_each_image(image_checkpoint):
     tokenizer = settings(parser().parse_args(["serve", image_checkpoint])).tokenizer
     body = {

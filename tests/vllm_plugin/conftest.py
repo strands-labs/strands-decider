@@ -30,6 +30,7 @@ from tokenizers import AddedToken, Regex, Tokenizer, models, pre_tokenizers
 
 from strands_decider import core
 from strands_decider.vllm.cli import parser
+from strands_decider.vllm.model import resize_is_off, unresized_soft_tokens
 from strands_decider.vllm.server import build_app
 from strands_decider.vllm.settings import settings
 
@@ -101,13 +102,18 @@ _OPEN, _SOFT, _CLOSE = (
 
 
 def expand_images(prompt):
-    """What vLLM's Gemma 4 processor does to the ids: each `<|image|>` becomes its image's open
-    token, one placeholder per soft token, and close token."""
+    """What the plugin's Gemma 4 processor does to the ids: each `<|image|>` becomes its image's
+    open token, one placeholder per soft token, and close token. With resize off, an image is
+    counted at its own size (`model._Processor`); otherwise at the size a resize would give it."""
     images = iter(prompt.get("multi_modal_data", {}).get("image", ()))
+    off = resize_is_off(prompt.get("mm_processor_kwargs", {}))
     out = []
     for token in prompt["prompt_token_ids"]:
         if token == _SOFT and "multi_modal_data" in prompt:
-            out += [_OPEN, *[_SOFT] * core.soft_tokens(*next(images).size), _CLOSE]
+            size = next(images).size
+            tokens = unresized_soft_tokens(*size, 48, 280) if off else None
+            tokens = core.soft_tokens(*size) if tokens is None else tokens
+            out += [_OPEN, *[_SOFT] * tokens, _CLOSE]
         else:
             out.append(token)
     return out
