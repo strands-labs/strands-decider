@@ -8,8 +8,9 @@ public tasks rendered by its typesafe adapter), optionally asks each body's sing
      buckets these requests use);
   2. a serial pass: one copy at a time, one request in flight (the per-copy latency, comparable to a
      one-request-per-GPU figure);
-  3. a loaded pass: all copies at once, `--clients` closed-loop clients per copy, each sending the
-     requests in turn until every client has sent `--rounds` x len(requests) / clients of them.
+  3. a loaded pass: all copies at once, `--clients` closed-loop clients per copy. A copy's clients
+     take the next request from one shared list, so each copy answers every request exactly
+     `--rounds` times, whatever the number of clients.
 
 Prints and writes requests per second over the whole instance and p50/p95 latency per pass.
 
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import statistics
 import threading
 import time
@@ -69,6 +71,17 @@ def bodies(path: str, questions: int) -> list[bytes]:
     return out
 
 
+def schedule(copy: int, n: int, rounds: int) -> queue.SimpleQueue[int]:
+    """The request indices that one copy's clients share: each of the `n` exactly `rounds` times.
+
+    Copies start at different requests, so they don't all send the same one at the same time.
+    """
+    todo: queue.SimpleQueue[int] = queue.SimpleQueue()
+    for j in range(rounds * n):
+        todo.put((copy * 7919 + j) % n)
+    return todo
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--requests", required=True)
@@ -113,22 +126,25 @@ def main() -> None:
     lat: list[float] = []
     lock = threading.Lock()
     errors: list[str] = []
-    n_each = max(1, args.rounds * len(reqs) // args.clients)
 
-    def client(u: str, k: int) -> None:
+    def client(u: str, todo: queue.SimpleQueue[int]) -> None:
         mine = []
         try:
-            for j in range(n_each):
-                mine.append(post(u, reqs[(k * 7919 + j) % len(reqs)], args.timeout))
+            while True:
+                try:
+                    i = todo.get_nowait()
+                except queue.Empty:
+                    break
+                mine.append(post(u, reqs[i], args.timeout))
         except Exception as e:
             errors.append(repr(e))
         with lock:
             lat.extend(mine)
 
     th = [
-        threading.Thread(target=client, args=(u, i * args.clients + c))
-        for i, u in enumerate(urls)
-        for c in range(args.clients)
+        threading.Thread(target=client, args=(u, todo))
+        for u, todo in ((u, schedule(i, len(reqs), args.rounds)) for i, u in enumerate(urls))
+        for _ in range(args.clients)
     ]
     t = time.perf_counter()
     [x.start() for x in th]
