@@ -47,7 +47,7 @@ Training, evaluation, calibration, soups and the corpus tools are modules under 
 `python -m training.<module>` from the checkout root.
 
 ```bash
-git clone https://github.com/strands-labs/strands-decider && cd strands-decider
+git clone https://github.com/strands-agents/strands-decider && cd strands-decider
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[train,dev]"        # serving only: pip install -e .
 ```

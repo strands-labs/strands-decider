@@ -462,14 +462,14 @@ def test_scrub_removes_host_and_cloud_details_and_keeps_the_rest():
         "ckpt /opt/work/v19/checkpoints/recipe-w3072 and /home/me/x.csv and /Users/me/y/ "
         "on i-0123456789abcdef0 in us-west-2 (s3://my-bucket-123456789012-us-west-2/results/) "
         "account 123456789012; keep p5.48xlarge, 0.722943722943, data/raw/x.zip, ./cfg.json, "
-        "https://github.com/strands-labs/strands-decider and commit abc1234"
+        "https://github.com/strands-agents/strands-decider and commit abc1234"
     )
     got = hf_export.scrub(text, ["abc1234"])
     assert got == (
         "ckpt <redacted>/recipe-w3072 and <redacted>/x.csv and <redacted>/y "
         "on <redacted> in <redacted> (<redacted>) "
         "account <redacted>; keep p5.48xlarge, 0.722943722943, data/raw/x.zip, ./cfg.json, "
-        "https://github.com/strands-labs/strands-decider and commit <redacted>"
+        "https://github.com/strands-agents/strands-decider and commit <redacted>"
     )
     assert hf_export.scrub_json(
         {

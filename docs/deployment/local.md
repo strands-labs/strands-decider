@@ -38,4 +38,4 @@ for the full matrix of device × model combinations.
 
 ## See also
 
-- Source: [`deploy/README.md`](https://github.com/strands-labs/strands-decider/blob/main/deploy/README.md) — the top-level deploy guide in the SDK repo, covering local plus every other target.
+- Source: [`deploy/README.md`](https://github.com/strands-agents/strands-decider/blob/main/deploy/README.md) — the top-level deploy guide in the SDK repo, covering local plus every other target.

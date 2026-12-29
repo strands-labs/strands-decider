@@ -13,7 +13,7 @@ Start with [Understanding Strands Decider](understanding.md).
 
 **You have a decision in your application and some labelled examples.** Start
 with the
-[`customize-decider` skill](https://github.com/strands-labs/strands-decider/tree/main/skills/customize-decider).
+[`customize-decider` skill](https://github.com/strands-agents/strands-decider/tree/main/skills/customize-decider).
 It is a guide that an AI coding agent, or a person, follows step by step:
 build an evaluation set from your data, measure the released models on it,
 recalibrate the best one, and fine-tune it only if the measurement shows a
@@ -69,12 +69,12 @@ of micro-batches that one step adds up), so that the run has enough steps.
 - The repository with its training dependencies:
 
   ```bash
-  git clone https://github.com/strands-labs/strands-decider && cd strands-decider
+  git clone https://github.com/strands-agents/strands-decider && cd strands-decider
   python3 -m venv .venv && . .venv/bin/activate
   pip install -e ".[train,dev]"
   ```
 
-  [Setup](https://github.com/strands-labs/strands-decider/blob/main/training/README.md#setup)
+  [Setup](https://github.com/strands-agents/strands-decider/blob/main/training/README.md#setup)
   in the training guide has the notes on PyTorch versions.
 - Network access to Hugging Face for the Gemma 4 base model. Each config pins
   the revision of its base model.
@@ -161,7 +161,7 @@ strands-decider serve exports/E4B --port 8000
 ```
 
 See
-[The token readout](https://github.com/strands-labs/strands-decider/blob/main/designs/architecture.md#training-a-token-readout)
+[The token readout](https://github.com/strands-agents/strands-decider/blob/main/designs/architecture.md#training-a-token-readout)
 for what the export checks.
 
 ## 4. Evaluate and calibrate the export
@@ -185,25 +185,25 @@ second release.
 **The v19 reference recipe.** `training/recipe.sh all` builds the data, trains
 one seed of the v19 reference model (Qwen3.5-2B-Base with a pointer head),
 calibrates and evaluates. It takes about 11 hours on one RTX 3090.
-[Usage](https://github.com/strands-labs/strands-decider/blob/main/training/README.md#usage)
+[Usage](https://github.com/strands-agents/strands-decider/blob/main/training/README.md#usage)
 in the training guide has the stages and what each one writes.
 
 **The released v1 models.** `configs/v1/` holds the training config of each
 released v1 model. Each release is an average of three runs of its config (a
 soup), calibrated after the average. Part of the v1 training data is built
 outside the repository, so `recipe.sh all` does not rebuild a v1 model.
-[The v1 release recipes](https://github.com/strands-labs/strands-decider/blob/main/training/README.md#the-v1-release-recipes)
+[The v1 release recipes](https://github.com/strands-agents/strands-decider/blob/main/training/README.md#the-v1-release-recipes)
 says what each config reads.
 
 **Fine-tuning a released v1 model.** A training config can start from a
 released model with `init_from` and train it on your rows.
-[Fine-tuning a released model](https://github.com/strands-labs/strands-decider/blob/main/training/README.md#fine-tuning-a-released-model-with-init_from)
+[Fine-tuning a released model](https://github.com/strands-agents/strands-decider/blob/main/training/README.md#fine-tuning-a-released-model-with-init_from)
 has an example config, and the `customize-decider` skill covers the whole
 path.
 
 ## Where to go next
 
-- [The `customize-decider` skill](https://github.com/strands-labs/strands-decider/tree/main/skills/customize-decider) — measure a released model on your data, and train only if the measurement says so.
-- [The v2 recipes](https://github.com/strands-labs/strands-decider/blob/main/training/README.md#the-v2-recipes) — the three steps in the training guide.
-- [The token readout](https://github.com/strands-labs/strands-decider/blob/main/designs/architecture.md#training-a-token-readout) — the design of the readout, the attention and the export.
-- [`training/hardware.md`](https://github.com/strands-labs/strands-decider/blob/main/training/hardware.md) — memory, throughput, and length-grouped batching.
+- [The `customize-decider` skill](https://github.com/strands-agents/strands-decider/tree/main/skills/customize-decider) — measure a released model on your data, and train only if the measurement says so.
+- [The v2 recipes](https://github.com/strands-agents/strands-decider/blob/main/training/README.md#the-v2-recipes) — the three steps in the training guide.
+- [The token readout](https://github.com/strands-agents/strands-decider/blob/main/designs/architecture.md#training-a-token-readout) — the design of the readout, the attention and the export.
+- [`training/hardware.md`](https://github.com/strands-agents/strands-decider/blob/main/training/hardware.md) — memory, throughput, and length-grouped batching.

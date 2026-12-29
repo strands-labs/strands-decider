@@ -1,7 +1,7 @@
 # EKS
 
 Run Strands Decider on an Amazon EKS Auto Mode cluster in your AWS account. The SDK's
-[`deploy/eks/`](https://github.com/strands-labs/strands-decider/tree/main/deploy/eks) CDK stack
+[`deploy/eks/`](https://github.com/strands-agents/strands-decider/tree/main/deploy/eks) CDK stack
 creates the cluster with Graviton (arm64) CPU nodes, builds the image in CodeBuild, copies the
 model to S3 and runs stock `strands-decider serve`, with an autoscaler that adds pods and nodes
 under load. On the same cluster, an NVIDIA GPU node can run the published Strands Decider
@@ -18,7 +18,7 @@ under load. On the same cluster, an NVIDIA GPU node can run the published Strand
 Requires an AWS account, Node.js 22+, kubectl and the AWS CLI v2.
 
 ```bash
-git clone https://github.com/strands-labs/strands-decider
+git clone https://github.com/strands-agents/strands-decider
 cd strands-decider/deploy/eks
 npm install
 npx cdk bootstrap aws://<account>/<region>
@@ -185,5 +185,5 @@ functions. It takes up to 45 minutes.
 
 ## See also
 
-- [`deploy/eks/README.md`](https://github.com/strands-labs/strands-decider/blob/main/deploy/eks/README.md): what the stack creates, debugging, and measurements.
+- [`deploy/eks/README.md`](https://github.com/strands-agents/strands-decider/blob/main/deploy/eks/README.md): what the stack creates, debugging, and measurements.
 - [sample-decision-models-on-amazon-eks](https://github.com/aws-samples/sample-decision-models-on-amazon-eks): a fuller AWS sample with an agent that calls the decider, a GPU variant and load tests.

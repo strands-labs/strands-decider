@@ -109,7 +109,7 @@ def parse_args() -> argparse.Namespace:
     )
     deploy.add_argument(
         "--git-url",
-        default="https://github.com/strands-labs/strands-decider.git",
+        default="https://github.com/strands-agents/strands-decider.git",
         help=(
             "Git URL to install strands-decider from. The default clones the upstream repo; "
             "point at a fork (e.g. https://github.com/<user>/strands-decider.git) to test an "

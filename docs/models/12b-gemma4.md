@@ -28,7 +28,7 @@ teacher, with its answers kept close to those of
 | HotpotQA, never trained on (n=959) | 0.911 |
 
 Full per-task table in the [model card](https://huggingface.co/StrandsAgents/strands-decider-12B-gemma4-v1-2610)
-and in [evaluation/results.md](https://github.com/strands-labs/strands-decider/blob/main/evaluation/results.md).
+and in [evaluation/results.md](https://github.com/strands-agents/strands-decider/blob/main/evaluation/results.md).
 
 ## Run it
 

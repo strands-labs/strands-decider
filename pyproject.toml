@@ -35,6 +35,11 @@ dependencies = [
     "torchvision>=0.22",
 ]
 
+[project.urls]
+Homepage = "https://strandsagents.com/docs/user-guide/strands-decider/"
+Repository = "https://github.com/strands-agents/strands-decider"
+Issues = "https://github.com/strands-agents/strands-decider/issues"
+
 [project.optional-dependencies]
 # The corpus build and multistep converter use datasets:
 # `python -m training.data build` and `python -m training.data.multistep`. Those modules

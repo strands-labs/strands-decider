@@ -48,9 +48,9 @@ base model, size, and image support.
 | [26B-A4B-gemma4-v1-2610](models/26b-a4b-gemma4.md) | gemma-4-26B-A4B-it | 26B MoE (4B active) | 207 | 0.162 | ~51 GB | 245 ms | — |
 
 JevBench scores come from
-[evaluation/results.md](https://github.com/strands-labs/strands-decider/blob/main/evaluation/results.md).
+[evaluation/results.md](https://github.com/strands-agents/strands-decider/blob/main/evaluation/results.md).
 GPU memory is for the weights only, and it and the latency come from
-[designs/inference.md](https://github.com/strands-labs/strands-decider/blob/main/designs/inference.md#gemma-4-models).
+[designs/inference.md](https://github.com/strands-agents/strands-decider/blob/main/designs/inference.md#gemma-4-models).
 Activations come on top, and each model page names a GPU that fits.
 Lower Brier is better; higher JevBench is better.
 
