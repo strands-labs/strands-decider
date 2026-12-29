@@ -95,9 +95,31 @@ def image_checkpoint(tmp_path):
     return str(tmp_path)
 
 
+_OPEN, _SOFT, _CLOSE = (
+    core.CONTROL_TOKEN_IDS[token] for token in ("<|image>", "<|image|>", "<image|>")
+)
+
+
+def expand_images(prompt):
+    """What vLLM's Gemma 4 processor does to the ids: each `<|image|>` becomes its image's open
+    token, one placeholder per soft token, and close token."""
+    images = iter(prompt.get("multi_modal_data", {}).get("image", ()))
+    out = []
+    for token in prompt["prompt_token_ids"]:
+        if token == _SOFT and "multi_modal_data" in prompt:
+            out += [_OPEN, *[_SOFT] * core.soft_tokens(*next(images).size), _CLOSE]
+        else:
+            out.append(token)
+    return out
+
+
 class FakeEngine:
-    def __init__(self, fail=None):
+    """Answers every question with fixed logprobs, and gives back the prompt ids the way vLLM
+    does: images expanded (`expand=False` returns them as sent)."""
+
+    def __init__(self, fail=None, expand=True):
         self.fail = fail
+        self.expand = expand
         self.calls: list[tuple[dict, object]] = []
         self.healthy = True
         self.shut = False
@@ -112,7 +134,7 @@ class FakeEngine:
         }
         choice = SimpleNamespace(logprobs=[logprobs])
         yield SimpleNamespace(
-            prompt_token_ids=prompt["prompt_token_ids"],
+            prompt_token_ids=expand_images(prompt) if self.expand else prompt["prompt_token_ids"],
             outputs=[choice],
             num_cached_tokens=7,
         )

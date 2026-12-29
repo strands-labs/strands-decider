@@ -13,6 +13,13 @@ from PIL import Image
 from vllm.exceptions import VLLMValidationError
 
 from strands_decider import core
+from strands_decider.vllm.cli import parser
+from strands_decider.vllm.decider import vllm_ids
+from strands_decider.vllm.settings import settings
+
+from .conftest import expand_images
+
+OPEN, SOFT, CLOSE = (core.CONTROL_TOKEN_IDS[t] for t in ("<|image>", "<|image|>", "<image|>"))
 
 QUESTIONS = {
     "choice": {"type": "choice", "instructions": "Which?", "criteria": {"a": None, "b": None}},
@@ -75,6 +82,61 @@ def test_image_request_passes_pixels_through(server, image_checkpoint):
         pil = prompt["multi_modal_data"]["image"][0]
         assert isinstance(pil, Image.Image) and pil.mode == "RGB"
         assert prompt["mm_processor_kwargs"] == {"do_resize": False}
+
+
+def test_each_image_reaches_vllm_as_one_placeholder(server, image_checkpoint):
+    # The core renders every placeholder of an image; vLLM's processor expects one per image and
+    # writes the rest. Sending the core's span would leave the extra placeholders in the prompt.
+    service = server(path=image_checkpoint)
+    body = {
+        "state": "One, then another.",
+        "images": [_png(96, 96), _png(120, 80, colour=(200, 10, 10))],
+        "questions": QUESTIONS,
+    }
+    rendered = core.render(core.Request.model_validate(body), service.settings.tokenizer)
+    with service.client as client:
+        response = client.post("/v1/systemone", json=body)
+    assert response.status_code == 200
+    for (prompt, params), question in zip(
+        service.engine.calls, rendered.questions.values(), strict=True
+    ):
+        sent = prompt["prompt_token_ids"]
+        assert sent.count(SOFT) == 2 and OPEN not in sent and CLOSE not in sent
+        assert sent == vllm_ids(question.ids, rendered.images)
+        # vLLM's expansion gives back the core's prompt, so S still marks the end of the state.
+        assert expand_images(prompt) == list(question.ids)
+        assert params.extra_args == {"prefix_end": question.state_len}
+
+
+def test_vllm_ids_keeps_the_text_around_each_image(image_checkpoint):
+    tokenizer = settings(parser().parse_args(["serve", image_checkpoint])).tokenizer
+    body = {
+        "state": "Before. After.",
+        "images": [_png(96, 96), _png(96, 96)],
+        "questions": QUESTIONS,
+    }
+    rendered = core.render(core.Request.model_validate(body), tokenizer)
+    ids = next(iter(rendered.questions.values())).ids
+    first, second = rendered.images
+    expected = [
+        *ids[: first.start - 1],
+        SOFT,
+        *ids[first.end + 1 : second.start - 1],
+        SOFT,
+        *ids[second.end + 1 :],
+    ]
+    assert vllm_ids(ids, rendered.images) == expected
+    assert vllm_ids(ids, ()) == list(ids)
+
+
+def test_image_request_fails_when_vllm_changes_the_ids(server, image_checkpoint):
+    # The prompt-id check stays on for images: a processor that expands an image to a different
+    # span than the core's would shift S and the image tokens.
+    service = server(path=image_checkpoint, expand=False)
+    body = {"state": "Look.", "images": [_png()], "questions": QUESTIONS}
+    with service.client as client:
+        response = client.post("/v1/systemone", json=body)
+    assert response.status_code == 500
 
 
 def test_image_request_is_refused_on_text_only_checkpoint(server):

@@ -16,10 +16,13 @@ from vllm.v1.engine.async_llm import AsyncLLM
 
 from strands_decider import core
 from strands_decider.backends.images import image_pixels
+from strands_decider.core.images import IMAGE_SOFT
 from strands_decider.refusals import RequestRefused
 
 from . import PREFIX_END_KEY
 from .settings import Settings
+
+_IMAGE_SOFT_ID = core.CONTROL_TOKEN_IDS[IMAGE_SOFT]
 
 
 class Decider:
@@ -33,11 +36,13 @@ class Decider:
     async def answer(self, rendered: core.RenderedRequest) -> dict[str, Any]:
         questions = list(rendered.questions.values())
         pixels = await asyncio.to_thread(_pixels, rendered.images) if rendered.images else None
-        first = await self._ask(questions[0], pixels)
+        images = rendered.images
+        first = await self._ask(questions[0], images, pixels)
         try:
             async with asyncio.TaskGroup() as group:
                 rest = [
-                    group.create_task(self._ask(question, pixels)) for question in questions[1:]
+                    group.create_task(self._ask(question, images, pixels))
+                    for question in questions[1:]
                 ]
         except ExceptionGroup as failed:
             raise failed.exceptions[0] from None
@@ -73,7 +78,10 @@ class Decider:
             raise RequestRefused(str(error)) from error
 
     async def _ask(
-        self, question: core.RenderedQuestion, pixels: list[Image] | None
+        self,
+        question: core.RenderedQuestion,
+        images: tuple[core.RenderedImage, ...],
+        pixels: list[Image] | None,
     ) -> tuple[list[float], int]:
         params = SamplingParams(
             max_tokens=1,
@@ -83,7 +91,7 @@ class Decider:
             detokenize=False,
             output_kind=RequestOutputKind.FINAL_ONLY,
         )
-        prompt: dict[str, Any] = {"prompt_token_ids": list(question.ids)}
+        prompt: dict[str, Any] = {"prompt_token_ids": vllm_ids(question.ids, images)}
         if pixels is not None:
             # Images are already resized by core; tell the processor not to resize again, so its
             # pixels match the transformers backend's.
@@ -98,15 +106,24 @@ class Decider:
             )
         ]
         output = outputs[-1]
-        # When the prompt carries images, the Gemma 4 multimodal processor expands each
-        # `<|image|>` placeholder into its per-patch soft-token span, so `output.prompt_token_ids`
-        # no longer matches the rendered ids. The comparison is a sanity check for the text path
-        # and is skipped here.
-        if pixels is None and list(output.prompt_token_ids) != list(question.ids):
+        # vLLM expands each image back to its full span, so it must give back the rendered ids:
+        # otherwise the image tokens or the state boundary S no longer line up with the core's.
+        if list(output.prompt_token_ids) != list(question.ids):
             raise RuntimeError("vLLM changed the rendered prompt token ids")
         logprobs = output.outputs[0].logprobs[0]
         probabilities = [math.exp(logprobs[token].logprob) for token in question.code_token_ids]
         return probabilities, output.num_cached_tokens or 0
+
+
+def vllm_ids(ids: tuple[int, ...], images: tuple[core.RenderedImage, ...]) -> list[int]:
+    """The prompt as vLLM takes it. The core renders each image as its open token, one
+    placeholder per soft token, and its close token; vLLM's Gemma 4 processor wants a single
+    placeholder per image and writes the rest itself. So each image's span collapses to one
+    `<|image|>`, last image first so the earlier offsets still hold."""
+    out = list(ids)
+    for image in reversed(images):
+        out[image.start - 1 : image.end + 1] = [_IMAGE_SOFT_ID]
+    return out
 
 
 def _pixels(images: tuple[core.RenderedImage, ...]) -> list[Image]:
