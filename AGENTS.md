@@ -61,8 +61,17 @@ contributor, the human is the author and is accountable for everything you submi
 
 - **Understand before you submit.** The contributor must be able to explain why every line works
   and defend the design. If you produced code you cannot explain plainly, simplify it first.
-- **Every PR must have a Human Overview.** Ask the human to write it before you open the PR, and
-  follow the PR template's instructions for that section.
+- **Every PR must have a Human Overview.** The human should write it in their own words: a short
+  overview of why the change exists and what they asked for. Ask them for it before you open the
+  PR. In the absence of one from the human, fall back to a `### Human Intent` sub-section that
+  starts with `_Summarized by an agent from the human's prompts._` and summarizes the human's
+  intent from only the prompts behind the changes in this PR. The summary MUST NOT be longer than
+  the human's prompts combined, and MUST remove private, confidential, or sensitive information
+  (names, internal URLs, ticket or account IDs, credentials, customer data, unreleased plans). It
+  MUST NOT mention anything security related; for a security change, leave
+  `_No human overview provided._` and follow the [security policy](SECURITY.md). Capture what the
+  human wanted and why, not what you did — the work belongs in Description. The human still owns
+  and is accountable for whatever the PR contains.
 - **Keep it small and focused.** One logical change per PR. No drive-by reformatting, unrelated
   refactors, or speculative abstractions.
 - **Verify before opening.** Run the checks above and make sure they pass. Don't open a PR with
