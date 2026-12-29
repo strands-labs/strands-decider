@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
 import torch
@@ -18,14 +18,6 @@ from vllm.model_executor.models.gemma4_mm import (
     Gemma4ProcessingInfo,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.inputs import MultiModalKwargsItems
-from vllm.multimodal.parse import ImageProcessorItems, MultiModalDataItems
-from vllm.multimodal.processing.processor import (
-    PromptReplacement,
-    PromptUpdate,
-    PromptUpdateDetails,
-    PromptUpdateInfo,
-)
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
 from strands_decider import core
@@ -171,79 +163,8 @@ class _Decider:
         return loaded | {_READOUT_WEIGHT}
 
 
-def resize_is_off(kwargs: Mapping[str, object]) -> bool:
-    """Whether a prompt's processor kwargs turn the image processor's resize off, at the top level
-    or under `images_kwargs`, where the processor reads it from either."""
-    nested = kwargs.get("images_kwargs")
-    images = nested if isinstance(nested, Mapping) else {}
-    return kwargs.get("do_resize", images.get("do_resize")) is False
-
-
-def unresized_soft_tokens(width: int, height: int, unit: int, max_soft_tokens: int) -> int | None:
-    """The vision tower's output for an image it gets at its own size: one embedding per
-    `unit` x `unit` block. None when the sides aren't multiples of `unit` or the image is over the
-    budget, the shapes this count isn't exact for."""
-    if width % unit or height % unit:
-        return None
-    tokens = (width // unit) * (height // unit)
-    return tokens if tokens <= max_soft_tokens else None
-
-
-class _Processor(Gemma4MultiModalProcessor):
-    """Gemma 4's processor, counting an image's placeholders from its own size when the prompt
-    turns resize off.
-
-    vLLM 0.34 counts every image as if the processor will resize it to the token budget, even when
-    `do_resize` is False. The Decider sends images the core has already resized, and resizing one
-    of those again can come out a block larger: a 1104 x 528 image is counted as 1152 x 528, 264
-    placeholders for the encoder's 253 embeddings, and vLLM stops its engine. Here an image the
-    core sized (both sides multiples of 48, within the budget) gets exactly the encoder's count;
-    any other prompt keeps vLLM's. Fixed upstream in vLLM 0.35 (vllm-project/vllm#67168); drop
-    this class when the plugin moves past 0.34."""
-
-    def _get_prompt_updates(
-        self,
-        mm_items: MultiModalDataItems,
-        hf_processor_mm_kwargs: Mapping[str, object],
-        out_mm_kwargs: MultiModalKwargsItems,
-    ) -> Sequence[PromptUpdate]:
-        updates = super()._get_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs)
-        kwargs = self.info.ctx.get_merged_mm_kwargs(hf_processor_mm_kwargs)
-        if "image" not in mm_items or not resize_is_off(kwargs):
-            return updates
-        images = mm_items.get_items("image", ImageProcessorItems)
-        config = self.info.get_hf_config()
-        vision = config.vision_config
-        unit = vision.patch_size * vision.pooling_kernel_size
-        token = self.info.get_hf_processor(**hf_processor_mm_kwargs).image_token_id
-
-        def replace(original: PromptReplacement) -> PromptReplacement:
-            fallback = original.replacement
-
-            def placeholders(item_idx: int) -> PromptUpdateInfo:
-                size = images.get_image_size(item_idx)
-                tokens = unresized_soft_tokens(
-                    size.width, size.height, unit, vision.default_output_length
-                )
-                if tokens is None:
-                    return fallback(item_idx) if callable(fallback) else fallback
-                ids = [config.boi_token_id, *[token] * tokens, config.eoi_token_id]
-                return PromptUpdateDetails.select_token_id(ids, token)
-
-            return PromptReplacement(
-                modality="image", target=original.target, replacement=placeholders
-            )
-
-        return [
-            replace(update)
-            if isinstance(update, PromptReplacement) and update.modality == "image"
-            else update
-            for update in updates
-        ]
-
-
 _register = MULTIMODAL_REGISTRY.register_processor(
-    _Processor,
+    Gemma4MultiModalProcessor,
     info=Gemma4ProcessingInfo,
     dummy_inputs=Gemma4DummyInputsBuilder,
 )

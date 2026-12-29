@@ -108,7 +108,7 @@ def test_each_image_reaches_vllm_as_one_placeholder(server, image_checkpoint, ex
 
 @pytest.mark.parametrize(("width", "height"), [(2000, 1000), (300, 900), (90, 1800)])
 def test_wide_and_tall_images_are_answered(server, image_checkpoint, width, height):
-    # Shapes whose core size vLLM 0.34 would count a block too many (2:1, 1:3, 1:20).
+    # Shapes whose core size vLLM 0.34 counted a block too many (2:1, 1:3, 1:20).
     service = server(path=image_checkpoint)
     body = {"state": "Look.", "images": [_png(width, height)], "questions": QUESTIONS}
     with service.client as client:

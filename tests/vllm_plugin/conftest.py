@@ -27,10 +27,10 @@ os.environ["STRANDS_DECIDER_VLLM_PLUGIN"] = "1"
 
 from fastapi.testclient import TestClient
 from tokenizers import AddedToken, Regex, Tokenizer, models, pre_tokenizers
+from vllm.model_executor.models.gemma4_mm import Gemma4ProcessingInfo
 
 from strands_decider import core
 from strands_decider.vllm.cli import parser
-from strands_decider.vllm.model import resize_is_off, unresized_soft_tokens
 from strands_decider.vllm.server import build_app
 from strands_decider.vllm.settings import settings
 
@@ -101,18 +101,26 @@ _OPEN, _SOFT, _CLOSE = (
 )
 
 
+_VISION = SimpleNamespace(patch_size=16, pooling_kernel_size=3, default_output_length=280)
+_GEMMA4 = SimpleNamespace(get_hf_config=lambda: SimpleNamespace(vision_config=_VISION))
+
+
+def vllm_soft_tokens(width, height, *, do_resize):
+    """vLLM's own count of an image's placeholders, with E2B's vision config."""
+    return Gemma4ProcessingInfo._compute_num_soft_tokens(
+        _GEMMA4, width, height, do_resize=do_resize
+    )
+
+
 def expand_images(prompt):
-    """What the plugin's Gemma 4 processor does to the ids: each `<|image|>` becomes its image's
-    open token, one placeholder per soft token, and close token. With resize off, an image is
-    counted at its own size (`model._Processor`); otherwise at the size a resize would give it."""
+    """What vLLM's Gemma 4 processor does to the ids: each `<|image|>` becomes its image's open
+    token, one placeholder per soft token by vLLM's own count, and close token."""
     images = iter(prompt.get("multi_modal_data", {}).get("image", ()))
-    off = resize_is_off(prompt.get("mm_processor_kwargs", {}))
+    kwargs = prompt.get("mm_processor_kwargs", {})
     out = []
     for token in prompt["prompt_token_ids"]:
         if token == _SOFT and "multi_modal_data" in prompt:
-            size = next(images).size
-            tokens = unresized_soft_tokens(*size, 48, 280) if off else None
-            tokens = core.soft_tokens(*size) if tokens is None else tokens
+            tokens = vllm_soft_tokens(*next(images).size, do_resize=kwargs.get("do_resize", True))
             out += [_OPEN, *[_SOFT] * tokens, _CLOSE]
         else:
             out.append(token)
@@ -122,6 +130,11 @@ def expand_images(prompt):
 @pytest.fixture
 def expand():
     return expand_images
+
+
+@pytest.fixture
+def soft_tokens():
+    return vllm_soft_tokens
 
 
 class FakeEngine:
