@@ -229,6 +229,15 @@ def test_body_limit_is_enforced_before_rendering(server):
     assert response.status_code == 413 and service.engine.calls == []
 
 
+def test_body_limit_is_enforced_on_a_body_without_a_length(server):
+    # A chunked body has no Content-Length, so the limit is checked as it streams in.
+    service = server()
+    chunks = (b"x" * 2**16 for _ in range(17))
+    with service.client as client:
+        response = client.post("/v1/systemone", content=chunks)
+    assert response.status_code == 413 and service.engine.calls == []
+
+
 @pytest.mark.parametrize(
     ("failure", "status"),
     [
