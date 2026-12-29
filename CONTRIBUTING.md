@@ -36,6 +36,8 @@ A few things that help:
 
 The bug, feature, and PR templates each ask for a short "Human Overview" written in your own words when an agent drafted the body. That is where you confirm that you understood what you are submitting.
 
+**Every PR must have a Human Overview.** Write it yourself: a short overview of why the change exists and what you asked for. If you don't, your agent falls back to a `### Human Intent` sub-section that summarizes your intent from only the prompts behind the changes in this PR, marked as agent-summarized. The summary must not be longer than your prompts combined, and must remove private, confidential, or sensitive information (names, internal URLs, ticket or account IDs, credentials, customer data, unreleased plans). It must not mention anything security related; for a security change, the agent leaves `_No human overview provided._` and you follow the [security policy](https://github.com/strands-labs/strands-decider/blob/main/SECURITY.md). It captures what you wanted and why, not what the agent did — the work belongs in Description. The point is transparency to the reviewer about how the change was driven. You still own and are accountable for whatever the PR contains.
+
 
 ## Contributing via Pull Requests
 Contributions via pull requests are much appreciated. Before sending us a pull request, please ensure that:
