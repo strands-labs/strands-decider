@@ -113,6 +113,11 @@ def expand_images(prompt):
     return out
 
 
+@pytest.fixture
+def expand():
+    return expand_images
+
+
 class FakeEngine:
     """Answers every question with fixed logprobs, and gives back the prompt ids the way vLLM
     does: images expanded (`expand=False` returns them as sent)."""

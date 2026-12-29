@@ -17,8 +17,6 @@ from strands_decider.vllm.cli import parser
 from strands_decider.vllm.decider import vllm_ids
 from strands_decider.vllm.settings import settings
 
-from .conftest import expand_images
-
 OPEN, SOFT, CLOSE = (core.CONTROL_TOKEN_IDS[t] for t in ("<|image>", "<|image|>", "<image|>"))
 
 QUESTIONS = {
@@ -84,7 +82,7 @@ def test_image_request_passes_pixels_through(server, image_checkpoint):
         assert prompt["mm_processor_kwargs"] == {"do_resize": False}
 
 
-def test_each_image_reaches_vllm_as_one_placeholder(server, image_checkpoint):
+def test_each_image_reaches_vllm_as_one_placeholder(server, image_checkpoint, expand):
     # The core renders every placeholder of an image; vLLM's processor expects one per image and
     # writes the rest. Sending the core's span would leave the extra placeholders in the prompt.
     service = server(path=image_checkpoint)
@@ -104,7 +102,7 @@ def test_each_image_reaches_vllm_as_one_placeholder(server, image_checkpoint):
         assert sent.count(SOFT) == 2 and OPEN not in sent and CLOSE not in sent
         assert sent == vllm_ids(question.ids, rendered.images)
         # vLLM's expansion gives back the core's prompt, so S still marks the end of the state.
-        assert expand_images(prompt) == list(question.ids)
+        assert expand(prompt) == list(question.ids)
         assert params.extra_args == {"prefix_end": question.state_len}
 
 
