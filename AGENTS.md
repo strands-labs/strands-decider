@@ -6,29 +6,6 @@ code, running experiments, and opening PRs.
 
 ## Context
 
-### Repository layout
-
-```
-strands-decider/
-├── src/strands_decider/   # The published package (the wheel): CLI, server, inference engines
-│   ├── core/              # Torch-free core every runtime shares: prompt rendering, config, readout
-│   ├── backends/          # The transformers backend
-│   └── vllm/              # vLLM plugin, loaded only through the [vllm] extra
-├── tests/                 # Package tests (pytest also collects training/tests)
-├── training/              # The training recipe — agents operating it read training/AGENTS.md
-├── configs/               # Training configs: train.yaml (reference), experiments/, v1/ and v2/ releases
-├── data/                  # Training and evaluation data; only part of it is committed (data/README.md)
-├── evaluation/            # Evaluation tools, including JevBench (evaluation/jevbench.md)
-├── research/              # Experiment record: preregistrations, history, results
-├── benchmark/             # Inference-performance benchmark runner (its own pyproject.toml)
-├── deploy/                # Deployment stacks: SageMaker, Lambda, EKS
-├── docs/                  # Published docs pages, mapped to the site by docs/site-manifest.json
-├── designs/               # Design docs for the model and inference
-├── examples/              # Runnable examples
-├── skills/                # Skills for users' agents: customize, benchmark, deploy the model
-└── .github/workflows/     # CI (tests.yml is the test and lint gate)
-```
-
 ### Where the "why" lives
 
 Read the relevant context before you change a subsystem. It holds the reasoning the code doesn't:
