@@ -3,6 +3,7 @@ class is replaced by a stub, so no NeuronCore or worker process is involved."""
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -211,6 +212,8 @@ def test_host_blas_limit_caps_the_readout_only() -> None:
         ]
 
     before = blas()
+    if not before and sys.platform == "darwin":
+        pytest.skip("numpy uses Accelerate, whose threads threadpoolctl can't see")
     seen: list[list[int]] = []
     a, b = np.ones((4, 8)), np.ones((8, 3))
 

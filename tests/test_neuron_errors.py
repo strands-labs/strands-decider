@@ -11,6 +11,7 @@ import multiprocessing
 import os
 import queue
 import signal
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +27,7 @@ pytest.importorskip("transformers")
 from strands_decider.backends import neuron, neuron_model
 
 TP = 4
+LOOPBACK = "lo0" if sys.platform == "darwin" else "lo"
 FAIL_ALL, FAIL_ONE, FAIL_LATE, HANG = 1, 2, 3, 4  # any other token: a good pass
 SLOW = TP - 1  # the rank that fails alone or fails late
 
@@ -115,7 +117,7 @@ def start(monkeypatch, tmp_path):
         opts |= {"applies_readout": False, "threads": torch.get_num_threads()}
         if processes:
             monkeypatch.setattr(neuron_model, "worker_main", _gloo_worker)
-            opts |= {"threads": 1, "env": {"GLOO_SOCKET_IFNAME": "lo"}}
+            opts |= {"threads": 1, "env": {"GLOO_SOCKET_IFNAME": LOOPBACK}}
         b = neuron.NeuronBackend(str(tmp_path), tp=TP, max_length=512, timeout=60, opts=opts)
         opened.append(b)
         return b
