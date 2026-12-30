@@ -125,9 +125,16 @@ Why "model, not core": the transformers backend runs this same readout in our ow
 
 The response carries `answers`, `usage.input_tokens`, `usage.output_tokens`, `usage.cached_tokens` (summed from `num_cached_tokens` across all questions), and the server stamps `latency_ms` before returning.
 
+## What the plugin refuses
+
+Anything that could change a decision is refused, never silently adjusted.
+
+- **Per request** (`engine._check`, run by the `EngineCore` patch): an S that isn't an integer with 1 ≤ S < L, `max_tokens` other than 1, non-neutral sampling, a `top_k` that could drop a code, `logit_bias` / `bad_words` / `structured_outputs`, and no `allowed_token_ids` with fewer logprobs than codes.
+- **At startup** (`model._check_config`): chunked prefill, `--max-num-scheduled-tokens` below `--max-model-len`, micro-batching under data parallelism, FULL cudagraphs, unprocessed logprobs, non-bf16 weights or KV cache, quantization, prompt embeds, prefix hashing other than sha256, speculative decoding, KV connectors, KV fast prefill, and pipeline or context parallelism.
+
 ## What's not here
 
-- **Non-bf16, speculative decoding, pipeline / context parallelism.** All refused by `_check_config`. Tensor and data parallelism are supported, through `--tensor-parallel-size` and `--data-parallel-size`. Shape is read from the checkpoint, so non-E2B `Gemma4ForConditionalGeneration` variants work on one GPU. FlashAttention (Hopper) and Triton attention (Ampere, Ada, or opt-in on Hopper) are both supported; other backends (xFormers, FlashInfer, …) are refused by `PrefixBidirModelState.__init__`.
+- **Non-bf16, speculative decoding, pipeline / context parallelism.** Refused at startup ([What the plugin refuses](#what-the-plugin-refuses)). Tensor and data parallelism are supported, through `--tensor-parallel-size` and `--data-parallel-size`. Shape is read from the checkpoint, so non-E2B `Gemma4ForConditionalGeneration` variants work on one GPU. FlashAttention (Hopper) and Triton attention (Ampere, Ada, or opt-in on Hopper) are both supported; other backends (xFormers, FlashInfer, …) are refused by `PrefixBidirModelState.__init__`.
 - **12B.** The 12B v2 checkpoint uses `Gemma4UnifiedForConditionalGeneration` and is refused at startup; use the transformers backend for 12B until a Unified subclass lands.
 - **31B at full 32 k context on a single 80 GB GPU.** Weights (~63 GB) leave ~4 GB for KV, which isn't enough for `max_model_len = 32769`. Pass `--max-length 8192` to serve 31B on one H100, or `--tensor-parallel-size 2` on a multi-GPU host for the full context.
 - **Batching inside one request.** The decider fires one vLLM request per question; batching happens across requests in the scheduler, not inside `Decider.answer`.

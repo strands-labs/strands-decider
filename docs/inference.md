@@ -203,8 +203,8 @@ Tested combinations so far:
 
 See [designs/vllm-inference-flow](../designs/vllm-inference-flow.md) for
 how a request moves through the plugin, how the EngineCore patch makes
-prefix-bidirectional attention safe for prefix caching, and what
-`_check_config` refuses.
+prefix-bidirectional attention safe for prefix caching, and
+[what the plugin refuses](../designs/vllm-inference-flow.md#what-the-plugin-refuses).
 
 ## Deeper reading
 
