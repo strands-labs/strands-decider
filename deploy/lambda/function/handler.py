@@ -20,14 +20,16 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
-from model import Model
+# The environment's start, before the imports below, which take a second or two.
+_STARTED = time.time()
 
-from strands_decider.core import Request
+from model import Model  # noqa: E402
+
+from strands_decider.core import Request  # noqa: E402
 
 _log = logging.getLogger("decider")
 _log.setLevel(logging.INFO)
 
-_STARTED = time.time()
 _MODEL_DIR = os.environ.get("DECIDER_MODEL_DIR", "/opt/model")  # the Dockerfile's, unless set
 # "on-demand", "provisioned-concurrency" or "snap-start".
 _INIT_TYPE = os.environ.get("AWS_LAMBDA_INITIALIZATION_TYPE", "")
@@ -38,12 +40,18 @@ _ROUTES = {"/health": "GET", "/v1/systemone": "POST"}
 _DEFAULT_MAX_REQUEST_TOKENS = 16384
 
 
+_loaded_at = 0.0  # when the model finished loading
+
+
 def _load() -> Model:
+    global _loaded_at
     raw = os.environ.get("DECIDER_MAX_REQUEST_TOKENS", "")
     limit = int(raw) if raw else _DEFAULT_MAX_REQUEST_TOKENS
     if limit < 0:  # checked before the model loads, so a misconfiguration fails at once
         raise ValueError(f"DECIDER_MAX_REQUEST_TOKENS must be 0 (no limit) or more, not {limit}")
-    return Model(_MODEL_DIR, limit or None)
+    model = Model(_MODEL_DIR, limit or None)
+    _loaded_at = time.time()
+    return model
 
 
 def _exit_if_failed(future: Future) -> None:
@@ -79,6 +87,10 @@ _CPU_PART = _cpu_part()
 _ENVIRONMENT: dict[str, Any] = {"init_type": _INIT_TYPE}
 
 if _INIT_TYPE == "snap-start":
+    # The host the snapshot was taken on: numpy chose its kernels for this CPU at import, and a
+    # restore may be on an older one.
+    _ENVIRONMENT["snapshot_cpu_part"] = _CPU_PART
+    _log.info("model loaded for the snapshot, on CPU part %s", _CPU_PART)
     # The Lambda base image's runtime hooks. A restored environment can be on another host, with
     # another CPU, and its clock has moved on from the snapshot's.
     from snapshot_restore_py import register_after_restore
@@ -141,20 +153,23 @@ def _http(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _log_first_invocation(started: float) -> None:
-    if "first_invocation_s" in _ENVIRONMENT:
+    """After the environment's first invocation, once its model has loaded: seconds from the
+    environment's start (or restore) to that invocation, and to the model being ready."""
+    if "first_invocation_s" in _ENVIRONMENT or not _model.done() or _model.exception():
         return
-    _model.result()
-    # From the environment's start (or restore) to the model being ready for this invocation.
     _ENVIRONMENT["first_invocation_s"] = round(started - _STARTED, 1)
-    _ENVIRONMENT["ready_s"] = round(time.time() - _STARTED, 1)
+    _ENVIRONMENT["ready_s"] = round(max(_loaded_at - _STARTED, 0.0), 1)
     _ENVIRONMENT["cpu_part"] = _CPU_PART
     _log.info("environment %s", json.dumps(_ENVIRONMENT))
 
 
 def handler(event: Any, context: Any) -> dict[str, Any]:
-    _log_first_invocation(time.time())
-    # A Function URL request arrives as an HTTP event, with a requestContext.http; a direct
-    # invocation passes the System One request itself.
-    if isinstance(event, dict) and "http" in event.get("requestContext", {}):
-        return _http(event)
-    return _evaluate(Request.model_validate(event))
+    started = time.time()
+    try:
+        # A Function URL request arrives as an HTTP event, with a requestContext.http; a direct
+        # invocation passes the System One request itself.
+        if isinstance(event, dict) and "http" in event.get("requestContext", {}):
+            return _http(event)
+        return _evaluate(Request.model_validate(event))
+    finally:
+        _log_first_invocation(started)

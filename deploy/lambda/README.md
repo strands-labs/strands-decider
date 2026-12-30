@@ -301,13 +301,13 @@ with a mean absolute probability difference of 0.0104.
   function error in each case.
 - A Function URL request is at most 6 MB, base64 images included.
 - An execution environment serves one request at a time. Lambda scales by adding environments.
-- SnapStart is on by default (SnapStart).
+- SnapStart is on by default ([SnapStart](#snapstart)).
 
 ## SnapStart
 
 Without SnapStart, every new execution environment reads the 5.2 GB model from the image before it
-can answer: 30 to 80 s on a host that has the image cached, and 6 to 11 minutes on the first hosts
-after a deploy. With SnapStart, the model loads once, when a version is published, and Lambda
+can answer: 30 to 80 s on a host that has the image cached, and from 3 minutes to past the
+15-minute timeout on the first hosts after a deploy ([Deploy](#1-deploy)). With SnapStart, the model loads once, when a version is published, and Lambda
 snapshots that environment. New environments restore from the snapshot instead. It is on by
 default (`snapstart` in cdk.json); to turn it off:
 
@@ -319,7 +319,7 @@ Measured on E2B in us-west-2 (December 2026), with 22 environments forced by con
 
 | | Without SnapStart | With SnapStart |
 | --- | --- | --- |
-| New environment ready | 30 s to 11 min | 4.6 to 6.6 s (`Restore Duration`) |
+| New environment ready | 30 s to past the 15-minute timeout | 4.6 to 6.6 s (`Restore Duration`) |
 | Cold request, at the client | the same, plus the request | 5 to 7.5 s |
 | First text answer on the new environment | about 1 s | 0.9 s on Graviton3, 1.4 s on Graviton2 |
 
@@ -327,8 +327,12 @@ A restored environment's first text answer was no slower than a warm one's, and 
 used 8,057 MB of memory. Its first image request (one image, 912x672 after the image processor)
 took 8.3 s on Graviton3 and 12.3 s on Graviton2, about 0.4 s more than the same request once warm:
 the image's encoding, 5.8 s and 8.5 s, is the same either way. Lambda shut idle environments down
-within about 13 minutes, so with light traffic most requests start one. A restore after hours
-with no traffic has not been measured.
+within about 13 minutes, so with light traffic most requests start one.
+
+Not measured yet: a restore after hours with no traffic, and a restore on a host that has not
+cached the image. Before the snapshot, the function drops the per-layer embedding table's pages
+from the page cache, as it does without SnapStart, so a restored environment reads those rows from
+the image as requests need them; on such a host its first requests may be slower than above.
 
 What it costs and risks:
 
@@ -336,13 +340,16 @@ What it costs and risks:
   function's 15-minute timeout, and Lambda ran it twice for one version: 61 s and 709 s. A load
   past 15 minutes fails the deploy, and CloudFormation keeps the version it had.
 - **Lambda bills the snapshot** for as long as the version exists, whether or not it serves
-  requests (about $39 a month at 10 GB), and each restore ($0.0014) (What it costs).
+  requests (about $39 a month at 10 GB), and each restore ($0.0014)
+  ([What it costs](#what-it-costs)).
   CloudFormation deletes the version a deploy replaces, with its snapshot.
-- **A restored environment can be on another host.** An after-restore hook rereads the host's CPU
-  for the request logs; nothing else in the function depends on the host.
+- **A restored environment can be on another host, with another CPU.** llama.cpp is built for
+  Graviton2, the oldest host Lambda gives, but numpy chose its kernels for the snapshot's host when
+  it was imported. Restores on Graviton2 and Graviton3 answered correctly; the host the snapshot
+  was taken on was not recorded then, and is now (`snapshot_cpu_part`).
 
 The first invocation in each environment logs an `environment` line: how it started, whether it
-was restored, and its host's CPU. Lambda's `REPORT` line gives `Restore Duration`. In CloudWatch
+was restored, its host's CPU and, with SnapStart, the snapshot's. Lambda's `REPORT` line gives `Restore Duration`. In CloudWatch
 Logs Insights, on the stack's `LogGroup`:
 
 ```
