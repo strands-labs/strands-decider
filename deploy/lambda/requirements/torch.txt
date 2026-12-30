@@ -1,0 +1,5 @@
+# torch for the image build's converter and checks, from PyTorch's CPU index, which has no CUDA
+# libraries. Installed before convert.txt, by the Dockerfile's model stage and by
+# .github/workflows/llama-cpp-shim.yml.
+--index-url https://download.pytorch.org/whl/cpu
+torch==2.13.0

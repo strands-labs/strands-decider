@@ -15,14 +15,14 @@
   <h2>A small, fast decision model for agentic AI.</h2>
 
   <div align="center">
-    <a href="https://github.com/strands-labs/strands-decider/graphs/commit-activity"><img src="https://img.shields.io/github/commit-activity/m/strands-labs/strands-decider" alt="Commit Activity"></a>
-    <a href="https://github.com/strands-labs/strands-decider/issues"><img src="https://img.shields.io/github/issues/strands-labs/strands-decider" alt="Open Issues"></a>
-    <a href="https://github.com/strands-labs/strands-decider/pulls"><img src="https://img.shields.io/github/issues-pr/strands-labs/strands-decider" alt="Open PRs"></a>
+    <a href="https://github.com/strands-agents/strands-decider/graphs/commit-activity"><img src="https://img.shields.io/github/commit-activity/m/strands-agents/strands-decider" alt="Commit Activity"></a>
+    <a href="https://github.com/strands-agents/strands-decider/issues"><img src="https://img.shields.io/github/issues/strands-agents/strands-decider" alt="Open Issues"></a>
+    <a href="https://github.com/strands-agents/strands-decider/pulls"><img src="https://img.shields.io/github/issues-pr/strands-agents/strands-decider" alt="Open PRs"></a>
     <a href="https://discord.gg/Wa4CQrxsP"><img src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
   </div>
 
   <p>
-    <a href="https://strandsagents.com/docs/labs/strands-decider/overview/"><b>Documentation</b></a>
+    <a href="https://strandsagents.com/decider/"><b>Documentation</b></a>
     &nbsp;•&nbsp;
     <a href="https://pypi.org/project/strands-decider/"><b>PyPI</b></a>
     &nbsp;•&nbsp;
@@ -186,7 +186,7 @@ curl -s localhost:8000/v1/systemone \
 ### Deploying it
 
 The server you ran above is what you deploy. To host it beyond your machine, see
-the [deployment guide](https://strandsagents.com/docs/labs/strands-decider/deployment/local/): it lists where the server can run and links to a guide for
+the [deployment guide](https://strandsagents.com/docs/user-guide/strands-decider/deployment/local/): it lists where the server can run and links to a guide for
 each.
 
 ## Model options
@@ -215,7 +215,7 @@ Scores are 0 to 100. Every v2 model takes the same request and gives the same ki
 v1, so switching from v1 to v2 is a one-name change in `strands-decider ask` or `strands-decider
 serve`. The v2 training data card is in [data/README.md](data/README.md), the training recipes are
 in `configs/v2/` ([training/README.md](training/README.md#the-v2-recipes)), and the full per-model
-numbers are in the [models reference](https://strandsagents.com/docs/labs/strands-decider/models/).
+numbers are in the [models reference](https://strandsagents.com/docs/user-guide/strands-decider/models/).
 
 **Choose a size.** The 31B is the most accurate. The 26B-A4B is the best of the mixture-of-experts
 models and has the lowest latency among the top two. The 12B is the best dense model that fits on
@@ -233,8 +233,9 @@ strands-decider ask StrandsAgents/strands-decider-E2B-gemma4-v2-2611 \
   --score "How frustrated is the writer?=calm,frustrated,depressed"
 ```
 
-**Deploying v2.** v2 checkpoints serve on SageMaker and on Lambda Managed Instances GPU in addition
-to the environments that v1 serves on (the [deployment guide](https://strandsagents.com/docs/labs/strands-decider/deployment/local/)).
+**Deploying v2.** v2 checkpoints serve with `strands-decider serve` on your machine and on
+SageMaker, and the E2B model also serves on AWS Lambda's arm64 CPUs, which do not serve v1
+checkpoints. The EKS and Lambda Managed Instances GPU stacks serve v1 checkpoints (the [deployment guide](https://strandsagents.com/docs/user-guide/strands-decider/deployment/local/)).
 
 ### Model names
 

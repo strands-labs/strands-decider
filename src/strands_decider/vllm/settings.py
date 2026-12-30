@@ -66,5 +66,7 @@ def _engine_args(args: argparse.Namespace, path: Path, max_length: int) -> Async
         logprobs_mode="processed_logprobs",
         max_logprobs=core.MAX_CODES,
         gpu_memory_utilization=args.gpu_memory_utilization,
+        tensor_parallel_size=args.tensor_parallel_size,
+        data_parallel_size=args.data_parallel_size,
         limit_mm_per_prompt={"image": 0, "video": 0, "audio": 0},
     )
