@@ -66,16 +66,19 @@ npx cdk deploy
 ```
 
 This builds the image in AWS CodeBuild, then creates the function and publishes its first
-version. The build takes about 10 minutes ([What the build does](#what-the-build-does)).
+version. The build takes about 10 minutes ([What the build does](#what-the-build-does)). With
+[SnapStart](#snapstart), on by default, publishing the version also loads the model and snapshots
+it, which took 1 to 12 minutes more; a new execution environment then restores from the snapshot
+in about 5 s, and the deploy's first requests are not slow.
 
-A new image's files reach a new execution environment lazily, and the function reads its 5.2 GB
-of model files before it answers, so the first requests after a deploy are slow. In four
-deploys, the first request ran 826 s once and past the 15-minute timeout three times, which the
-Function URL returns as a 502. Requests in the minute after a timeout may get a 500 from Lambda
-itself, and the next environments took 3 to 10 minutes. Later environments read the
-files in 20 to 40 s and answer their first request in 30 to 80 s, though an environment on a host
-that has not cached the image still takes 6 to 8 minutes. After each deploy, call `GET /health`
-until it answers before you send traffic:
+With `-c snapstart=false`, a new image's files reach a new execution environment lazily, and the
+function reads its 5.2 GB of model files before it answers, so the first requests after a deploy
+are slow. In four deploys, the first request ran 826 s once and past the 15-minute timeout three
+times, which the Function URL returns as a 502. Requests in the minute after a timeout may get a
+500 from Lambda itself, and the next environments took 3 to 10 minutes. Later environments read
+the files in 20 to 40 s and answer their first request in 30 to 80 s, though an environment on a
+host that has not cached the image still takes 6 to 8 minutes. Without SnapStart, call
+`GET /health` after each deploy until it answers before you send traffic:
 
 ```bash
 awscurl --service lambda --region <region> <FunctionUrl>health
@@ -152,7 +155,8 @@ if it starts with a digit. The stack holds the following resources:
 2. The function: arm64, 10,240 MB (the most Lambda gives, and the only size with 6 vCPUs), a
    15-minute timeout, and a log group that keeps two weeks. Its `live` alias points at the latest
    version, and the Function URL serves the alias. Each deploy that changes the function publishes
-   a new version and deletes the one before.
+   a new version and deletes the one before. With SnapStart, Lambda keeps a snapshot of the
+   version's environment, once its model has loaded, and deletes it with the version.
 3. The log groups of the CodeBuild project and of deploy-time-build's trigger function, which also
    keep two weeks.
 
@@ -167,6 +171,7 @@ Every setting is a CDK context value. Change it in `cdk.json`, or pass `-c key=v
 | `model_revision` | `main` | A Hub checkpoint's revision: a branch, a tag or a commit. A commit pins the deploy. |
 | `model_digest` | empty | The checkpoint's manifest digest ([What the build does](#what-the-build-does)). The build refuses a checkpoint with another. |
 | `max_request_tokens` | `16384` | The most tokens one request may forward, the state once plus every question; `0` for no limit ([Limits](#limits)). |
+| `snapstart` | `true` | Restore new execution environments from a snapshot taken once the model has loaded, when a version is published; `false` reads the model from the image in each new environment ([SnapStart](#snapstart)). |
 
 `cdk deploy` rebuilds the image when the source or the `model`, `model_revision` or `model_digest`
 setting changes, not when the files behind a branch or an `s3://` prefix do. To serve new files
@@ -216,9 +221,13 @@ each file's size and sha256, the checkpoint and its manifest digest, and the lla
 
 At us-east-1 prices, a request costs $0.000133 for each second it runs (10 GB of arm64 at
 $0.0000133334 per GB-second), so a one-question request of 250 tokens costs $0.0003 on Graviton2.
-CloudWatch Logs adds $0.50 per GB ingested, and a request writes a few hundred bytes. While nobody
-calls the function, the stack is billed only for the image's storage in ECR, at $0.10 per
-GB-month; the model files in it are 5.2 GB.
+CloudWatch Logs adds $0.50 per GB ingested, and a request writes a few hundred bytes.
+
+While nobody calls the function, the stack is billed for the image's storage in ECR, at $0.10 per
+GB-month (the model files in it are 5.2 GB), and for SnapStart's snapshot of the live version, at
+$0.0000015046 per GB-second, about $39 a month at 10 GB. Each new execution environment restored
+from the snapshot adds $0.0014 ($0.0001397998 per GB). With `-c snapstart=false`, the stack costs
+only the image's storage at rest, and new environments start slowly ([Deploy](#1-deploy)).
 
 ## Measurements
 
@@ -292,8 +301,62 @@ with a mean absolute probability difference of 0.0104.
   function error in each case.
 - A Function URL request is at most 6 MB, base64 images included.
 - An execution environment serves one request at a time. Lambda scales by adding environments.
-- SnapStart is not offered. It has not been measured with a load that reads 5 GB from a lazily
-  loaded image, and the function's page-cache drop assumes the environment read the files itself.
+- SnapStart is on by default ([SnapStart](#snapstart)).
+
+## SnapStart
+
+Without SnapStart, every new execution environment reads the 5.2 GB model from the image before it
+can answer: 30 to 80 s on a host that has the image cached, and from 3 minutes to past the
+15-minute timeout on the first hosts after a deploy ([Deploy](#1-deploy)). With SnapStart, the model loads once, when a version is published, and Lambda
+snapshots that environment. New environments restore from the snapshot instead. It is on by
+default (`snapstart` in cdk.json); to turn it off:
+
+```bash
+npx cdk deploy -c snapstart=false
+```
+
+Measured on E2B in us-west-2 (December 2026), with 22 environments forced by concurrent requests:
+
+| | Without SnapStart | With SnapStart |
+| --- | --- | --- |
+| New environment ready | 30 s to past the 15-minute timeout | 4.6 to 6.6 s (`Restore Duration`) |
+| Cold request, at the client | the same, plus the request | 5 to 7.5 s |
+| First text answer on the new environment | about 1 s | 0.9 s on Graviton3, 1.4 s on Graviton2 |
+
+A restored environment's first text answer was no slower than a warm one's, and each environment
+used 8,057 MB of memory. Its first image request (one image, 912x672 after the image processor)
+took 8.3 s on Graviton3 and 12.3 s on Graviton2, about 0.4 s more than the same request once warm:
+the image's encoding, 5.8 s and 8.5 s, is the same either way. Lambda shut idle environments down
+within about 13 minutes, so with light traffic most requests start one.
+
+Not measured yet: a restore after hours with no traffic, and a restore on a host that has not
+cached the image. Before the snapshot, the function drops the per-layer embedding table's pages
+from the page cache, as it does without SnapStart, so a restored environment reads those rows from
+the image as requests need them; on such a host its first requests may be slower than above.
+
+What it costs and risks:
+
+- **The deploy waits for the model load.** Publishing the version runs the load, within the
+  function's 15-minute timeout, and Lambda ran it twice for one version: 61 s and 709 s. A load
+  past 15 minutes fails the deploy, and CloudFormation keeps the version it had.
+- **Lambda bills the snapshot** for as long as the version exists, whether or not it serves
+  requests (about $39 a month at 10 GB), and each restore ($0.0014)
+  ([What it costs](#what-it-costs)).
+  CloudFormation deletes the version a deploy replaces, with its snapshot.
+- **A restored environment can be on another host, with another CPU.** llama.cpp is built for
+  Graviton2, the oldest host Lambda gives, but numpy chose its kernels for the snapshot's host when
+  it was imported. Restores on Graviton2 and Graviton3 answered correctly; the host the snapshot
+  was taken on was not recorded then, and is now (`snapshot_cpu_part`).
+
+The first invocation in each environment logs an `environment` line: how it started, whether it
+was restored, its host's CPU and, with SnapStart, the snapshot's. Lambda's `REPORT` line gives `Restore Duration`. In CloudWatch
+Logs Insights, on the stack's `LogGroup`:
+
+```
+fields @timestamp, @message
+| filter @message like /environment|Restore Duration|Init Duration/
+| sort @timestamp desc
+```
 
 ## Deleting it
 

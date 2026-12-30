@@ -27,9 +27,12 @@ npx cdk deploy
 ```
 
 CDK builds the image in CodeBuild (~10 min) and publishes the function. The
-Function URL is in `cdk deploy`'s outputs. The first requests after a deploy
-can take minutes while the function reads its 5.2 GB of model files, so call
-`GET /health` until it answers before you send traffic.
+Function URL is in `cdk deploy`'s outputs. SnapStart is on by default: the
+deploy loads the model once and snapshots it, and new execution environments
+restore from the snapshot in about 5 s. The snapshot costs about $39 a month
+while the stack exists. With `-c snapstart=false`, the first requests after a
+deploy can take minutes while the function reads its 5.2 GB of model files, so
+call `GET /health` until it answers before you send traffic.
 
 ## Call it
 

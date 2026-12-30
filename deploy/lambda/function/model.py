@@ -65,7 +65,8 @@ class Model:
             request = Request.model_validate(warm_up)
             evaluate(request, self.tokenizer, self.weight, self.config, self.llama)
         # The per-layer embedding table is read a few rows at a time; after the prefetch those rows
-        # come back quickly without the table staying in the page cache.
+        # come back quickly without the table staying in the page cache. An environment restored
+        # from a SnapStart snapshot reads them from the image again (README.md, SnapStart).
         for start, end in artifact["lazy_ranges"]:
             _drop_from_page_cache(gguf, start, end - start)
         _log.info("model ready in %.1f s", time.perf_counter() - started)

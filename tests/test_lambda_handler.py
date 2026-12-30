@@ -7,9 +7,11 @@ from __future__ import annotations
 import base64
 import importlib
 import json
+import logging
 import os
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -261,3 +263,46 @@ def test_an_on_demand_load_answers_once_ready_and_exits_if_it_fails(load, tmp_pa
     (broken / "decision_config.json").unlink()
     load(broken, AWS_LAMBDA_INITIALIZATION_TYPE="on-demand")
     assert exited.wait(10)
+
+
+def test_snapstart_loads_before_the_snapshot_and_rereads_the_host_after_a_restore(
+    load, monkeypatch
+):
+    hooks = []
+    restore = types.ModuleType("snapshot_restore_py")
+    restore.register_after_restore = lambda f: hooks.append(f) or f  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "snapshot_restore_py", restore)
+    handler = load(AWS_LAMBDA_INITIALIZATION_TYPE="snap-start")
+    # Loaded and warmed up at import, which is what the snapshot holds.
+    assert load.backends and load.backends[-1].calls
+    assert len(hooks) == 1
+    snapshot_cpu = handler._CPU_PART
+    monkeypatch.setattr(handler, "_cpu_part", lambda: "0xd40")
+    hooks[0]()
+    assert call(handler, url_event("GET", "/health"))[0] == 200
+    env = handler._ENVIRONMENT
+    assert env["restored"] is True and env["init_type"] == "snap-start"
+    assert env["cpu_part"] == "0xd40" and env["first_invocation_s"] >= 0
+    # The snapshot's host is the one read at import, before the restore; the model was ready at
+    # the restore.
+    assert env["snapshot_cpu_part"] == snapshot_cpu
+    assert env["ready_s"] == 0.0
+
+
+def test_an_on_demand_cold_start_logs_its_wait_for_the_load(load, monkeypatch, caplog):
+    init = FakeBackend.__init__
+
+    def slow(self, *args, **kwargs):
+        time.sleep(0.3)
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(FakeBackend, "__init__", slow)
+    handler = load(AWS_LAMBDA_INITIALIZATION_TYPE="on-demand")
+    with caplog.at_level(logging.INFO, logger="decider"):
+        assert call(handler, url_event("POST", "/v1/systemone", REQUEST))[0] == 200
+    logged = {
+        r.getMessage().split(" ", 1)[0]: r.getMessage().split(" ", 1)[1] for r in caplog.records
+    }
+    assert json.loads(logged["request"])["load_wait_ms"] >= 200
+    environment = json.loads(logged["environment"])
+    assert environment["init_type"] == "on-demand" and environment["ready_s"] >= 0.2

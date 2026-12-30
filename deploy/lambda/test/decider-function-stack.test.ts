@@ -132,3 +132,16 @@ test("a model whose name does not say v2 gets a warning at synth that v1 is not 
   }
   assert.match(V2_ONLY, /decision_config\.json/);
 });
+
+test("SnapStart is on by default, snapshotting published versions, and snapstart=false turns it off", () => {
+  const image = (t: Template) =>
+    Object.values(t.findResources("AWS::Lambda::Function")).find((f: any) => f.Properties.PackageType === "Image") as any;
+  assert.deepEqual(image(synth({})).Properties.SnapStart, { ApplyOn: "PublishedVersions" });
+  for (const value of [true, "true"]) {
+    assert.deepEqual(image(synth({ snapstart: value })).Properties.SnapStart, { ApplyOn: "PublishedVersions" });
+  }
+  for (const value of [false, "false"]) {
+    assert.equal(image(synth({ snapstart: value })).Properties.SnapStart, undefined);
+  }
+  assert.throws(() => synth({ snapstart: "yes" }), /snapstart must be true or false/);
+});
