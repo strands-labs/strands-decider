@@ -1,4 +1,5 @@
-"""llama.cpp as a decision backend, through the C shim in deploy/lambda/function/shim.c.
+"""llama.cpp as a decision backend (strands_decider.decision.DecisionBackend), through the C shim
+in deploy/lambda/function/shim.c.
 
 The decoder is a GGUF and, for images, the vision tower an mmproj GGUF. The shim decodes the
 state once, its text and image rows as one non-causal batch, then each question on top of it
@@ -6,7 +7,8 @@ under prefix_bidir with no sliding window, and returns each question's final-nor
 its last token for the core's readout:
 
     backend = LlamaCppBackend("libdecider.so", "model.gguf", mmproj="mmproj.gguf")
-    evaluate(request, load_tokenizer(ckpt), load_readout(ckpt), DecisionConfig.load(ckpt), backend)
+    engine = DecisionEngine(backend, load_tokenizer(ckpt), DecisionConfig.load(ckpt),
+                            load_readout(ckpt), model_name="...")
 
 Torch-free: numpy and Pillow.
 """
@@ -24,6 +26,7 @@ import numpy as np
 from ..core.codes import CONTROL_TOKEN_IDS
 from ..core.images import IMAGE_SOFT, MAX_SOFT_TOKENS
 from ..core.runtime import NO_VISION
+from ..refusals import RequestRefused
 from .images import image_pixels
 
 if TYPE_CHECKING:
@@ -53,7 +56,7 @@ def _check(err: bytes | None, what: str) -> None:
 class LlamaCppBackend:
     """A model checkpoint's decoder on llama.cpp; without `mmproj` it serves text only. Calls
     run one at a time, since each uses every thread. `last_timings` holds the last call's
-    milliseconds."""
+    milliseconds. `dtype` names the GGUFs' type, which the health check reports."""
 
     def __init__(
         self,
@@ -62,6 +65,7 @@ class LlamaCppBackend:
         *,
         mmproj: str | os.PathLike[str] | None = None,
         threads: int | None = None,
+        dtype: str = "gguf",
     ):
         lib = ctypes.CDLL(os.fspath(library))
         for name, (argtypes, restype) in _SHIM.items():
@@ -69,6 +73,7 @@ class LlamaCppBackend:
             fn.argtypes, fn.restype = argtypes, restype
         self._lib = lib
         self._lock = threading.Lock()
+        self.dtype = dtype
         self.last_timings: dict[str, Any] = {}
         n_embd, n_embd_inp = ctypes.c_int(), ctypes.c_int()
         self._handle = lib.sd_load(
@@ -87,6 +92,14 @@ class LlamaCppBackend:
                 self.close()
                 _check(err, f"llama.cpp could not load the vision tower {os.fspath(mmproj)}")
 
+    @property
+    def takes_images(self) -> bool:
+        """Whether a vision tower is loaded."""
+        return self._vision
+
+    def describe(self) -> dict[str, Any]:
+        return {"backend": "llama.cpp", "device": "cpu", "dtype": self.dtype}
+
     def close(self) -> None:
         with self._lock:
             if self._handle:
@@ -100,10 +113,10 @@ class LlamaCppBackend:
         images: tuple[RenderedImage, ...] = (),
     ) -> np.ndarray:
         """Each question run after the shared state under prefix_bidir, read at its last token:
-        [len(questions), n_embd] float32. An image whose pixels don't decode is a ValueError,
+        [len(questions), n_embd] float32. An image whose pixels don't decode is a RequestRefused,
         raised before any token runs."""
         if images and not self._vision:
-            raise ValueError(NO_VISION)
+            raise RequestRefused(NO_VISION)
         with self._lock:
             self.last_timings = {"images": []}
             embd = self._image_rows(images)

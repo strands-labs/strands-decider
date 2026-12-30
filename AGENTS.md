@@ -24,10 +24,10 @@ Read the relevant context before you change a subsystem. It holds the reasoning 
   `pip install -e ".[dev]"`, then `pytest -q`, `ruff check .` and `mypy ./src`. CI runs the
   tests on Python 3.11 and 3.12 and on an Apple-silicon runner with the `mlx` extra; it does not
   run `pytest -q -m distributed`, so run that yourself when you touch multi-process training.
-- **Keep the import boundaries.** `strands_decider.core` and `hidden_engine` import without
-  torch or transformers, and the base package never imports `strands_decider.vllm`. Tests guard
-  each one (`tests/test_core_prompt.py`, `tests/test_hidden_engine_imports.py`,
-  `tests/test_vllm_import_quarantine.py`). Don't add a module-level heavy import to these.
+- **Keep the import boundaries.** `strands_decider.core`, `strands_decider.decision` and
+  `strands_decider.backends.llama_cpp` import without torch or transformers, and the base package
+  never imports `strands_decider.vllm`. Tests guard each one (`tests/test_core_prompt.py`,
+  `tests/test_decision_imports.py`, `tests/test_vllm_import_quarantine.py`). Don't add a module-level heavy import to these.
 - **Optional dependencies go behind an extra** (`train`, `mlx`, `cuda`, `quantization`, `vllm`,
   `benchmark`). Read the comments in `pyproject.toml` before you add or move a dependency: most
   pins record why they exist.

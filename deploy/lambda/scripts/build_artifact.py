@@ -212,6 +212,7 @@ def main() -> None:
         files[f] = a.out / f
     artifact = {
         "model_name": f"{name}-{_QUANT.lower()}",
+        "quantization": _QUANT.lower(),
         "checkpoint": a.checkpoint,
         "revision": commit,
         "checkpoint_digest": digest,

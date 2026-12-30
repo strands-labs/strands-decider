@@ -288,8 +288,9 @@ with a mean absolute probability difference of 0.0104.
   state, which may run the environment out of memory as well as past the timeout.
 - Every limit is checked before any image is decoded or any token is run. Through the Function
   URL, an invalid request, one over a limit, or one with an image that cannot be read gets a 422
-  that says why, and a failure in the function gets a 500. A direct invocation fails with a
-  function error in each case.
+  that says why, and any other failure while answering gets a 500. A direct invocation fails
+  with a function error in each case. A failed model load fails the invocation, which the
+  Function URL returns as a 502.
 - A Function URL request is at most 6 MB, base64 images included.
 - An execution environment serves one request at a time. Lambda scales by adding environments.
 - SnapStart is not offered. It has not been measured with a load that reads 5 GB from a lazily
