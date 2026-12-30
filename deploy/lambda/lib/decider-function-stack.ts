@@ -67,6 +67,13 @@ export function parseS3Checkpoint(model: string): { bucket: string; prefix: stri
   return { bucket, prefix };
 }
 
+/** A true/false setting, which `-c key=value` gives as a string. */
+function flag(value: unknown, name: string): boolean {
+  if (value === undefined || value === false || value === "false") return false;
+  if (value === true || value === "true") return true;
+  throw new Error(`${name} must be true or false, not ${JSON.stringify(value)}`);
+}
+
 const REPO_ROOT = path.join(__dirname, "..", "..", "..");
 
 // The build uploads this directory to S3; keep only what the image needs, as
@@ -94,6 +101,8 @@ const ASSET_EXCLUDE = [
  * Settings are CDK context values (cdk.json, or -c key=value): `model`, a Hugging Face Hub id or an
  * s3:// URI of a checkpoint directory; `model_revision`; `model_digest`, the checkpoint's manifest
  * digest, to refuse any other; and `max_request_tokens`, the most tokens one request may forward.
+ * `snapstart`, on in cdk.json, restores new execution environments from a snapshot taken once the
+ * model has loaded (README.md, SnapStart); false turns it off.
  */
 export class DeciderFunctionStack extends Stack {
   constructor(scope: Construct, id: string, props?: StackProps) {
@@ -114,6 +123,7 @@ export class DeciderFunctionStack extends Stack {
     if (!/^\d+$/.test(maxRequestTokens)) {
       throw new Error(`max_request_tokens must be a whole number, 0 for no limit, not ${JSON.stringify(maxRequestTokens)}`);
     }
+    const snapStart = flag(ctx("snapstart"), "snapstart");
 
     // Builds the image in AWS CodeBuild during `cdk deploy` (deploy-time-build) and publishes it to
     // an ECR repository that belongs to the stack. The build downloads the checkpoint and converts
@@ -192,6 +202,10 @@ export class DeciderFunctionStack extends Stack {
       timeout: Duration.minutes(15),
       logGroup,
       environment: { DECIDER_MAX_REQUEST_TOKENS: maxRequestTokens },
+      // SnapStart snapshots the environment once the model has loaded, when a version is
+      // published, and restores new environments from it. Lambda bills the snapshot for as long as
+      // the version exists.
+      snapStart: snapStart ? lambda.SnapStartConf.ON_PUBLISHED_VERSIONS : undefined,
       // Each deploy that changes the function publishes a version, and CloudFormation deletes the
       // one it replaces.
       currentVersionOptions: { removalPolicy: RemovalPolicy.DESTROY },
@@ -205,6 +219,12 @@ export class DeciderFunctionStack extends Stack {
       FileSystem.fingerprint(REPO_ROOT, { exclude: ASSET_EXCLUDE, ignoreMode: IgnoreMode.DOCKER }) +
         JSON.stringify(buildArgs),
     );
+    if (snapStart) {
+      Annotations.of(fn).acknowledgeWarning(
+        "@aws-cdk/aws-lambda:snapStartRequirePublish",
+        "the `live` alias below publishes the version",
+      );
+    }
     const alias = new lambda.Alias(this, "Live", { aliasName: "live", version: fn.currentVersion });
     const url = alias.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
 
@@ -212,5 +232,6 @@ export class DeciderFunctionStack extends Stack {
     new CfnOutput(this, "FunctionArn", { value: alias.functionArn });
     new CfnOutput(this, "LogGroup", { value: logGroup.logGroupName });
     new CfnOutput(this, "BuildLogGroup", { value: buildLogs.logGroupName });
+    new CfnOutput(this, "SnapStart", { value: String(snapStart) });
   }
 }

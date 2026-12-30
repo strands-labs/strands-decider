@@ -2,6 +2,8 @@
 
 A Function URL request gets GET /health and POST /v1/systemone. A direct invocation passes a System
 One request as the event and gets the response back. model.py loads the checkpoint into llama.cpp.
+With SnapStart, the model loads before the snapshot, and new environments restore from it
+(README.md, SnapStart).
 
 A ValueError is the request's fault: an invalid request, an image that can't be read, or a request
 over a limit, each refused before any token runs. Through the Function URL it gets a 422 and
@@ -25,7 +27,10 @@ from strands_decider.core import Request
 _log = logging.getLogger("decider")
 _log.setLevel(logging.INFO)
 
+_STARTED = time.time()
 _MODEL_DIR = os.environ.get("DECIDER_MODEL_DIR", "/opt/model")  # the Dockerfile's, unless set
+# "on-demand", "provisioned-concurrency" or "snap-start".
+_INIT_TYPE = os.environ.get("AWS_LAMBDA_INITIALIZATION_TYPE", "")
 _ROUTES = {"/health": "GET", "/v1/systemone": "POST"}
 # The most tokens a request may forward, the state once plus every question, unless
 # DECIDER_MAX_REQUEST_TOKENS sets it (0: no limit). It keeps the slowest request measured within
@@ -49,8 +54,9 @@ def _exit_if_failed(future: Future) -> None:
 
 
 # On demand, the model loads in a background thread: Lambda gives an on-demand init 10 s, and every
-# invocation waits for the load. With provisioned concurrency it loads at import.
-if os.environ.get("AWS_LAMBDA_INITIALIZATION_TYPE") == "on-demand":
+# invocation waits for the load. With provisioned concurrency it loads at import, and with SnapStart
+# too, before the snapshot: Lambda gives that init the function's timeout.
+if _INIT_TYPE == "on-demand":
     _model: Future = ThreadPoolExecutor(max_workers=1).submit(_load)
     _model.add_done_callback(_exit_if_failed)
 else:
@@ -69,6 +75,20 @@ def _cpu_part() -> str:
 
 
 _CPU_PART = _cpu_part()
+# What the first invocation in this environment logs, to measure cold starts by.
+_ENVIRONMENT: dict[str, Any] = {"init_type": _INIT_TYPE}
+
+if _INIT_TYPE == "snap-start":
+    # The Lambda base image's runtime hooks. A restored environment can be on another host, with
+    # another CPU, and its clock has moved on from the snapshot's.
+    from snapshot_restore_py import register_after_restore
+
+    @register_after_restore
+    def _after_restore() -> None:
+        global _CPU_PART, _STARTED
+        _CPU_PART, _STARTED = _cpu_part(), time.time()
+        _ENVIRONMENT["restored"] = True
+        _log.info("restored from the snapshot, on CPU part %s", _CPU_PART)
 
 
 def _evaluate(request: Request) -> dict[str, Any]:
@@ -120,7 +140,19 @@ def _http(event: dict[str, Any]) -> dict[str, Any]:
         return _response(500, {"detail": "Internal Server Error"})
 
 
+def _log_first_invocation(started: float) -> None:
+    if "first_invocation_s" in _ENVIRONMENT:
+        return
+    _model.result()
+    # From the environment's start (or restore) to the model being ready for this invocation.
+    _ENVIRONMENT["first_invocation_s"] = round(started - _STARTED, 1)
+    _ENVIRONMENT["ready_s"] = round(time.time() - _STARTED, 1)
+    _ENVIRONMENT["cpu_part"] = _CPU_PART
+    _log.info("environment %s", json.dumps(_ENVIRONMENT))
+
+
 def handler(event: Any, context: Any) -> dict[str, Any]:
+    _log_first_invocation(time.time())
     # A Function URL request arrives as an HTTP event, with a requestContext.http; a direct
     # invocation passes the System One request itself.
     if isinstance(event, dict) and "http" in event.get("requestContext", {}):

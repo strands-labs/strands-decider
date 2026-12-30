@@ -261,3 +261,22 @@ def test_an_on_demand_load_answers_once_ready_and_exits_if_it_fails(load, tmp_pa
     (broken / "decision_config.json").unlink()
     load(broken, AWS_LAMBDA_INITIALIZATION_TYPE="on-demand")
     assert exited.wait(10)
+
+
+def test_snapstart_loads_before_the_snapshot_and_rereads_the_host_after_a_restore(
+    load, monkeypatch
+):
+    hooks = []
+    restore = types.ModuleType("snapshot_restore_py")
+    restore.register_after_restore = lambda f: hooks.append(f) or f  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "snapshot_restore_py", restore)
+    handler = load(AWS_LAMBDA_INITIALIZATION_TYPE="snap-start")
+    # Loaded and warmed up at import, which is what the snapshot holds.
+    assert load.backends and load.backends[-1].calls
+    assert len(hooks) == 1
+    monkeypatch.setattr(handler, "_cpu_part", lambda: "0xd40")
+    hooks[0]()
+    assert call(handler, url_event("GET", "/health"))[0] == 200
+    env = handler._ENVIRONMENT
+    assert env["restored"] is True and env["init_type"] == "snap-start"
+    assert env["cpu_part"] == "0xd40" and env["first_invocation_s"] >= 0
