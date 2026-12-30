@@ -80,7 +80,7 @@ A request arrives at `POST /v1/systemone` (or `/invocations`). `server.py` reads
 - `code_token_ids`: the answer codes valid for this question — one code per `choice` option, two for a `noul` (yes/no), or one per bin for a `score`.
 - `images`: each `RenderedImage` with its `<|image|>` placeholder span in `state_ids[start:end]`. Images render into the state part, so they fall inside the bidir prefix.
 
-At startup, `settings.py` checks whether the checkpoint's `decision_config` lists `image` and validates its `processor_config.json` against the core's placeholder arithmetic — otherwise the server refuses image requests. Per-request image cap defaults to 4, tunable via `--max-images`.
+At startup, `settings.py` checks whether the checkpoint's `decision_config` lists `image`. If it does, it checks the checkpoint's `processor_config.json` against the core's placeholder arithmetic, and a mismatch stops the server before it starts. If it doesn't, the server refuses image requests with a 422. The per-request image cap defaults to 4 and is set with `--max-images`.
 
 When images are accepted, `Decider.answer` runs `backends.images.image_pixels` in a thread to decode each image (base64 → PIL → EXIF orient → RGB) and resize to the target size using core's own `resize_image`. The same resized pixels are reused for every question.
 
