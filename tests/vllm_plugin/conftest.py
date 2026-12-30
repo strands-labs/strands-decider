@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -27,7 +29,11 @@ os.environ["STRANDS_DECIDER_VLLM_PLUGIN"] = "1"
 
 from fastapi.testclient import TestClient
 from tokenizers import AddedToken, Regex, Tokenizer, models, pre_tokenizers
+from vllm.config import ModelConfig
 from vllm.model_executor.models.gemma4_mm import Gemma4ProcessingInfo
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.processing.context import TimingContext
+from vllm.multimodal.processing.inputs import ProcessorInputs
 
 from strands_decider import core
 from strands_decider.vllm.cli import parser
@@ -94,6 +100,36 @@ def checkpoint(tmp_path):
 def image_checkpoint(tmp_path):
     _write_checkpoint(tmp_path, ["text", "image"])
     return str(tmp_path)
+
+
+_GEMMA4_E2B = Path(__file__).parent.parent / "fixtures" / "gemma4_e2b"
+
+
+@pytest.fixture(scope="session")
+def processor(tmp_path_factory):
+    """vLLM's real Gemma 4 multimodal processor, built on CPU without the model's weights. The
+    configs in tests/fixtures/gemma4_e2b are StrandsAgents/strands-decider-E2B-gemma4-v2-2611's;
+    the toy tokenizer stands in for its 32 MB one, with the image tokens at the same ids. Returns
+    the core's tokenizer and a function from (prompt ids, images, mm_processor_kwargs) to the ids
+    vLLM builds and each image's placeholder count."""
+    path = tmp_path_factory.mktemp("gemma4_e2b")
+    for name in ("config.json", "processor_config.json", "tokenizer_config.json"):
+        shutil.copy(_GEMMA4_E2B / name, path / name)
+    toy_tokenizer().save(str(path / "tokenizer.json"))
+    model = ModelConfig(model=str(path), max_model_len=8192, limit_mm_per_prompt={"image": 4})
+    built = MULTIMODAL_REGISTRY.create_processor(model)
+
+    def apply(ids, images, kwargs):
+        inputs = ProcessorInputs(
+            prompt=list(ids),
+            mm_data_items=built.info.parse_mm_data({"image": list(images)}),
+            hf_processor_mm_kwargs=kwargs,
+        )
+        out = built.apply(inputs, TimingContext())
+        placeholders = out["mm_placeholders"]["image"]
+        return list(out["prompt_token_ids"]), [p.length - 2 for p in placeholders]
+
+    return core.load_tokenizer(path), apply
 
 
 _OPEN, _SOFT, _CLOSE = (
