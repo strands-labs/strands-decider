@@ -12,7 +12,7 @@ any other is refused.
 The checkpoint is then loaded as the function loads it, before anything is converted. OUT_DIR gets:
 
     model.gguf      the decoder: llama.cpp's convert_hf_to_gguf.py to BF16 (lossless from the
-                    bf16 checkpoint), then llama-quantize to Q8_0
+                    bf16 checkpoint), then llama-quantize to Q8_0 (native/llama_cpp/convert.py)
     mmproj.gguf     for a checkpoint whose inputs hold "image": the vision tower and its
                     projection, convert_hf_to_gguf.py --mmproj at q8_0, without the audio tower
     readout.safetensors, decision_config.json, tokenizer.json
@@ -28,12 +28,12 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
-import sys
 import time
 from pathlib import Path
 
-from gguf_files import check_mmproj, lazy_ranges, vision_only
+# native/llama_cpp, on PYTHONPATH (the Dockerfile sets it).
+from convert import convert, use_gguf_py
+from gguf_files import lazy_ranges
 
 from strands_decider.core import DecisionConfig, check_image_processor, load_readout, load_tokenizer
 from strands_decider.core.config import IMAGE
@@ -136,19 +136,14 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def _run(*cmd: str | Path) -> None:
-    print("+", " ".join(map(str, cmd)), flush=True)
-    started = time.time()
-    subprocess.run([str(c) for c in cmd], check=True)
-    print(f"  {time.time() - started:.0f} s", flush=True)
-
-
 def _llama_cpp_rev(llama_cpp: Path) -> str:
-    """The commit the tree was built at, which build_native.sh records after checking it against
-    the pin."""
+    """The commit the tree was built at, which native/llama_cpp/build.sh records after checking it
+    against the pin."""
     path = llama_cpp / "LLAMA_CPP_REV"
     if not path.is_file():
-        raise SystemExit(f"{llama_cpp} has no LLAMA_CPP_REV: build it with scripts/build_native.sh")
+        raise SystemExit(
+            f"{llama_cpp} has no LLAMA_CPP_REV: build it with native/llama_cpp/build.sh"
+        )
     return path.read_text().strip()
 
 
@@ -176,7 +171,7 @@ def main() -> None:
     a.work.mkdir(parents=True, exist_ok=True)
     tmp = a.gguf_tmp or a.work
     rev = _llama_cpp_rev(a.llama_cpp)
-    sys.path.insert(0, str(a.llama_cpp / "gguf-py"))  # the gguf-py the converter writes with
+    use_gguf_py(a.llama_cpp)  # the gguf-py the converter writes with
     ckpt, commit = fetch(a.checkpoint, a.revision, a.work)
     digest = manifest_digest(ckpt)
     print(f"checkpoint manifest digest {digest}", flush=True)
@@ -186,21 +181,16 @@ def main() -> None:
         )
     config = _check(ckpt)
     name = a.checkpoint.rstrip("/").split("/")[-1]
-    a.out.mkdir(parents=True, exist_ok=True)
-    convert = (sys.executable, a.llama_cpp / "convert_hf_to_gguf.py", ckpt, "--model-name", name)
-
-    files = {"model.gguf": a.out / "model.gguf"}
-    bf16 = tmp / "model-bf16.gguf"
-    _run(*convert, "--outtype", "bf16", "--outfile", bf16)
-    _run(a.quantize, bf16, files["model.gguf"], _QUANT, str(os.cpu_count() or 1))
-    bf16.unlink()
-    if IMAGE in config.inputs:
-        files["mmproj.gguf"] = a.out / "mmproj.gguf"
-        full = tmp / "mmproj-full.gguf"
-        _run(*convert, "--mmproj", "--outtype", "q8_0", "--outfile", full)
-        vision_only(full, files["mmproj.gguf"])
-        full.unlink()
-        check_mmproj(files["mmproj.gguf"], ckpt)
+    files = convert(
+        a.llama_cpp,
+        ckpt,
+        a.out,
+        decoder=_QUANT,
+        vision="q8_0" if IMAGE in config.inputs else None,
+        name=name,
+        quantize=a.quantize,
+        tmp=tmp,
+    )
     size = sum(p.stat().st_size for p in files.values())
     if size > _MAX_BYTES:
         raise SystemExit(

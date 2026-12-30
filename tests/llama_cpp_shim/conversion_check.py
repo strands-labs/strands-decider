@@ -1,35 +1,26 @@
-"""The tiny checkpoint converted with the image build's converter and vision-only mmproj step, in
-f32, and the conversion checked: the vision-only mmproj is the converter's vision tower byte for
-byte, without the audio tower or its keys, and preprocesses as the image processor does;
-lazy_ranges finds the per-layer embedding table.
+"""The tiny checkpoint converted with native/llama_cpp/convert.py, the image build's converter
+and vision-only mmproj step, in f32, and the conversion checked: the vision-only mmproj is the
+converter's vision tower byte for byte, without the audio tower or its keys, and preprocesses as
+the image processor does; lazy_ranges finds the per-layer embedding table.
 """
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from pathlib import Path
 
-from gguf_files import check_mmproj, is_audio_key, is_audio_tensor, lazy_ranges, vision_only
+# native/llama_cpp, on sys.path (tests/test_llama_cpp_shim.py and the Dockerfile put it there).
+from convert import convert as convert_checkpoint
+from gguf_files import check_mmproj, is_audio_key, is_audio_tensor, lazy_ranges
 
 
 def convert(llama_cpp: Path, ckpt: Path, out: Path) -> tuple[Path, Path, Path]:
-    """The stock converter's decoder and full mmproj, both f32, and the image build's vision-only
-    copy of the mmproj."""
-    out.mkdir(parents=True, exist_ok=True)
-    gguf, full, mmproj = out / "model.gguf", out / "mmproj-full.gguf", out / "mmproj.gguf"
-    for args in ([ckpt, "--outtype", "f32", "--outfile", gguf],
-                 [ckpt, "--mmproj", "--outtype", "f32", "--outfile", full]):  # fmt: skip
-        r = subprocess.run(
-            [sys.executable, llama_cpp / "convert_hf_to_gguf.py", *map(str, args)],
-            capture_output=True, text=True,
-        )  # fmt: skip
-        if r.returncode != 0:
-            raise RuntimeError(
-                f"convert_hf_to_gguf.py {' '.join(map(str, args[1:]))} failed:\n{r.stderr[-3000:]}"
-            )
-    vision_only(full, mmproj)
-    return gguf, full, mmproj
+    """The decoder and the vision-only mmproj, both f32, and the converter's own full mmproj.
+    convert.py's preprocessing check is check_conversion's to report, so a mismatch is a failure
+    in the report rather than an exception here."""
+    files = convert_checkpoint(
+        llama_cpp, ckpt, out, decoder="f32", vision="f32", keep_full_mmproj=True, check=False
+    )
+    return files["model.gguf"], files["mmproj-full.gguf"], files["mmproj.gguf"]
 
 
 def check_conversion(ckpt, gguf_path, full, mmproj, failures) -> dict:

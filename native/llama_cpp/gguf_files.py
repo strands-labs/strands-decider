@@ -1,6 +1,8 @@
-"""What the image build does to the stock converter's GGUFs: the mmproj without its audio tower,
-the check that it preprocesses as the image processor does, and the decoder's lazily read byte
-ranges. `gguf` is the llama.cpp tree's own gguf-py, which the caller puts on sys.path.
+"""What convert.py does to the stock converter's GGUFs: the mmproj without its audio tower, and
+the check that it preprocesses as the image processor does; and the decoder's byte ranges that
+llama.cpp reads lazily under the shim's LLAMA_LAZY_MODE_ON (sd_load), which the Lambda function
+drops from the page cache. `gguf` is the llama.cpp tree's own gguf-py, which the caller puts on
+sys.path.
 """
 
 from __future__ import annotations
@@ -26,8 +28,9 @@ def is_audio_key(key: str) -> bool:
 def vision_only(src: Path, dst: Path) -> None:
     """The converter's mmproj without its audio tower: the vision tower and its projection byte
     for byte, and every key but the audio ones, `general.size_label` recomputed from the tensors
-    left, as the converter computes it. mtmd loads every encoder in the file, and the audio tower
-    does not fit beside the vision tower on Lambda."""
+    left, as the converter computes it. mtmd loads every encoder in the file, and the decider
+    takes no audio: the audio tower would only take memory, more than Lambda leaves beside the
+    vision tower."""
     import gguf
 
     reader = gguf.GGUFReader(src)

@@ -13,19 +13,18 @@ ARG BASE=public.ecr.aws/lambda/python:3.12@sha256:21c21867e3c999a5b9471c16e089bb
 # against, with patches/ applied, each checked first, so the build fails at a patch that does not
 # apply; static, with mtmd, its multimodal library; and the shim linked against it into one
 # library, for every Graviton Lambda runs: the build fails if the library is not arm64 or holds an
-# instruction Graviton2 lacks (scripts/build_native.sh).
+# instruction Graviton2 lacks (native/llama_cpp/build.sh).
 FROM ${BASE} AS llama
 RUN dnf -y install cmake gcc gcc-c++ git binutils && dnf clean all
-COPY deploy/lambda/LLAMA_CPP_REV /opt/lambda/
-COPY deploy/lambda/patches /opt/lambda/patches
-COPY deploy/lambda/function/shim.c /opt/lambda/function/
-COPY deploy/lambda/scripts/build_native.sh /opt/lambda/scripts/
-RUN sh /opt/lambda/scripts/build_native.sh /llama /build --lambda && rm -rf /llama/.git
+COPY native/llama_cpp/LLAMA_CPP_REV native/llama_cpp/shim.c native/llama_cpp/build.sh /opt/native/
+COPY native/llama_cpp/patches /opt/native/patches
+RUN sh /opt/native/build.sh /llama /build --lambda && rm -rf /llama/.git
 
-# The model: the checkpoint converted by llama.cpp's own converter (scripts/build_artifact.py),
-# which needs torch, on CPU. Before it, scripts/shim_check.py converts a tiny random checkpoint and
-# runs it in the image's own library against transformers: the build fails if the conversion, the
-# mask, state reuse, image rows or answers are not the reference's.
+# The model: the checkpoint converted by llama.cpp's own converter (scripts/build_artifact.py, with
+# native/llama_cpp/convert.py), which needs torch, on CPU. Before it, the shim check
+# (tests/llama_cpp_shim/shim_check.py) converts a tiny random checkpoint and runs it in the image's
+# own library against transformers: the build fails if the conversion, the mask, state reuse,
+# image rows or answers are not the reference's.
 FROM ${BASE} AS model
 # llama-quantize, like ggml's CPU backend everywhere, uses OpenMP; the base image has no libgomp.
 RUN dnf -y install libgomp && dnf clean all
@@ -37,9 +36,11 @@ COPY --from=llama /llama /llama
 COPY --from=llama /build/bin/llama-quantize /usr/local/bin/
 COPY --from=llama /build/libdecider.so /opt/libdecider.so
 COPY src /opt/strands-decider/src
+COPY native/llama_cpp/convert.py native/llama_cpp/gguf_files.py /opt/native/
+COPY tests/llama_cpp_shim /opt/checks
 COPY deploy/lambda/scripts /opt/scripts
-ENV PYTHONPATH=/opt/strands-decider/src
-RUN python /opt/scripts/shim_check.py --llama-cpp /llama --lib /opt/libdecider.so
+ENV PYTHONPATH=/opt/strands-decider/src:/opt/native
+RUN python /opt/checks/shim_check.py --llama-cpp /llama --lib /opt/libdecider.so
 ARG MODEL
 ARG MODEL_REVISION=main
 # The sha256 of the checkpoint's manifest (README.md, What the build does), to refuse any other.

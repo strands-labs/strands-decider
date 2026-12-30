@@ -11,11 +11,14 @@ from pathlib import Path
 
 import pytest
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "deploy" / "lambda" / "scripts"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "deploy" / "lambda" / "scripts"
+NATIVE = ROOT / "native" / "llama_cpp"  # convert.py and gguf_files.py, which build_artifact imports
 
 
 @pytest.fixture
 def build_artifact(monkeypatch):
+    monkeypatch.syspath_prepend(str(NATIVE))
     monkeypatch.syspath_prepend(str(SCRIPTS))
     return importlib.import_module("build_artifact")
 

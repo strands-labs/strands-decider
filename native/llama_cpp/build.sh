@@ -1,8 +1,8 @@
 #!/bin/sh
-# Build llama.cpp at the pinned commit with patches/, and function/shim.c against it, into one
+# Build llama.cpp at the pinned commit with patches/, and shim.c against it, into one
 # library.
 #
-#   build_native.sh SRC BUILD [--lambda]
+#   build.sh SRC BUILD [--lambda]
 #
 # SRC is where the llama.cpp source goes: an empty or missing directory is fetched at the pin
 # (LLAMA_CPP_REV, beside patches/), and an existing checkout must already be at it. Each patch is
@@ -15,11 +15,11 @@
 # the process there. Without it the build is native, for the machine it runs on (the tests).
 set -eu
 
-LAMBDA_DIR=$(cd "$(dirname "$0")/.." && pwd)
+DIR=$(cd "$(dirname "$0")" && pwd)
 SRC=$1
 BUILD=$2
 LAMBDA=${3:-}
-REV=$(tr -d ' \n' < "$LAMBDA_DIR/LLAMA_CPP_REV")
+REV=$(tr -d ' \n' < "$DIR/LLAMA_CPP_REV")
 JOBS=${JOBS:-$(nproc)}
 
 if [ ! -d "$SRC/.git" ]; then
@@ -29,15 +29,15 @@ if [ ! -d "$SRC/.git" ]; then
     git -C "$SRC" checkout -q FETCH_HEAD
 fi
 if [ "$(git -C "$SRC" rev-parse HEAD)" != "$REV" ]; then
-    echo "build_native.sh: $SRC is at $(git -C "$SRC" rev-parse HEAD), not the pinned $REV" >&2
+    echo "build.sh: $SRC is at $(git -C "$SRC" rev-parse HEAD), not the pinned $REV" >&2
     exit 1
 fi
 if [ -n "$(git -C "$SRC" status --porcelain --untracked-files=no)" ]; then
-    echo "build_native.sh: $SRC has local changes; give it a clean checkout at the pin" >&2
+    echo "build.sh: $SRC has local changes; give it a clean checkout at the pin" >&2
     exit 1
 fi
-for p in "$LAMBDA_DIR"/patches/*.patch; do
-    git -C "$SRC" apply --check "$p" || { echo "build_native.sh: $(basename "$p") does not apply at $REV" >&2; exit 1; }
+for p in "$DIR"/patches/*.patch; do
+    git -C "$SRC" apply --check "$p" || { echo "build.sh: $(basename "$p") does not apply at $REV" >&2; exit 1; }
     git -C "$SRC" apply "$p"
     echo "applied $(basename "$p")"
 done
@@ -46,7 +46,7 @@ echo "$REV" > "$SRC/LLAMA_CPP_REV"
 if [ "$LAMBDA" = "--lambda" ]; then
     ARCH_FLAGS="-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod"
 elif [ -n "$LAMBDA" ]; then
-    echo "build_native.sh: unknown option $LAMBDA" >&2
+    echo "build.sh: unknown option $LAMBDA" >&2
     exit 1
 else
     ARCH_FLAGS="-DGGML_NATIVE=ON"
@@ -58,20 +58,20 @@ cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
 cmake --build "$BUILD" --target llama llama-quantize mtmd -j"$JOBS"
 # --no-undefined: a symbol no archive defines fails the build, not the library's first load.
 # shellcheck disable=SC2046
-gcc -O3 -fPIC -shared -o "$BUILD/libdecider.so" "$LAMBDA_DIR/function/shim.c" \
+gcc -O3 -fPIC -shared -o "$BUILD/libdecider.so" "$DIR/shim.c" \
     -I"$SRC/include" -I"$SRC/ggml/include" -I"$SRC/tools/mtmd" -Wl,--no-undefined \
     -Wl,--start-group $(find "$BUILD" -name '*.a') -Wl,--end-group \
     -fopenmp -lstdc++ -lm -lpthread -ldl
 
 if [ "$LAMBDA" = "--lambda" ]; then
     objdump -f "$BUILD/libdecider.so" | grep -q "architecture: aarch64" \
-        || { echo "build_native.sh: libdecider.so is not arm64" >&2; exit 1; }
+        || { echo "build.sh: libdecider.so is not arm64" >&2; exit 1; }
     # i8mm (smmla, ummla, usmmla, usdot, sudot), bf16 (bfdot, bfmmla, bfmlal*, bfcvt*), and SVE,
     # whose instructions name z or p registers: none of them runs on Graviton2.
     objdump -d --no-show-raw-insn "$BUILD/libdecider.so" > "$BUILD/libdecider.s"
     if grep -qiE '\s(smmla|ummla|usmmla|usdot|sudot|bfdot|bfmmla|bfmlal[bt]|bfcvtn?2?)\s' "$BUILD/libdecider.s" \
         || grep -qE '\s[a-z0-9.]+\s+[^;]*\b(z[0-9]{1,2}\.[bhsdq]|p[0-9]{1,2}/[mz])\b' "$BUILD/libdecider.s"; then
-        echo "build_native.sh: libdecider.so has instructions Graviton2 lacks" >&2
+        echo "build.sh: libdecider.so has instructions Graviton2 lacks" >&2
         exit 1
     fi
     echo "libdecider.so: arm64, no i8mm, bf16 or SVE"
