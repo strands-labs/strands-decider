@@ -6,8 +6,9 @@ the DecisionEngine `serve` answers with, and the routes answer as `serve`'s do f
 
 An invalid request, an image that can't be read, or a request over a limit is the request's fault
 (a pydantic ValidationError, or a RequestRefused), each refused before any token runs. Through the
-Function URL it gets a 422 and anything else a 500; a direct invocation raises it, and Lambda
-reports a function error.
+Function URL it gets a 422, and any other failure while answering a 500; a direct invocation raises
+it, and Lambda reports a function error. A failed model load fails the invocation, which a Function
+URL returns as a 502.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from pydantic import ValidationError
 
 from strands_decider.core import Request
 from strands_decider.decision import DecisionEngine
-from strands_decider.refusals import EngineBusy, RequestRefused
+from strands_decider.refusals import RequestRefused
 
 _log = logging.getLogger("decider")
 _log.setLevel(logging.INFO)
@@ -77,10 +78,13 @@ def _cpu_part() -> str:
 _CPU_PART = _cpu_part()
 
 
-def _engine() -> DecisionEngine:
-    """The engine, once the model has loaded. Called outside the request's error handling, so a
-    failed load is never reported as the request's fault."""
-    return _model.result()
+def _engine() -> tuple[DecisionEngine, float]:
+    """The engine, once the model has loaded, and the milliseconds waited for it. Called after the
+    request is parsed, so an invalid one is refused without waiting, and outside the request's error
+    handling, so a failed load is never reported as the request's fault."""
+    started = time.perf_counter()
+    engine = _model.result()
+    return engine, (time.perf_counter() - started) * 1000
 
 
 def _evaluate(engine: DecisionEngine, request: Request, waited_ms: float) -> dict[str, Any]:
@@ -115,11 +119,8 @@ def _http(event: dict[str, Any]) -> dict[str, Any]:
         return _response(404, {"detail": "Not Found"})
     if method != _ROUTES[path]:
         return _response(405, {"detail": "Method Not Allowed"})
-    started = time.perf_counter()
-    engine = _engine()
-    waited_ms = (time.perf_counter() - started) * 1000
     if path == "/health":
-        return _response(200, {"status": "ok", **engine.describe()})
+        return _response(200, {"status": "ok", **_engine()[0].describe()})
     body = event.get("body") or ""
     try:
         if event.get("isBase64Encoded"):
@@ -127,12 +128,11 @@ def _http(event: dict[str, Any]) -> dict[str, Any]:
         request = Request.model_validate_json(body)
     except (binascii.Error, ValidationError) as e:
         return _response(422, {"detail": str(e)})
+    engine, waited_ms = _engine()
     try:
         return _response(200, _evaluate(engine, request, waited_ms))
     except RequestRefused as e:
         return _response(422, {"detail": str(e)})
-    except EngineBusy as e:  # one request per environment, so not expected; serve's 503
-        return _response(503, {"detail": str(e)})
     except Exception:
         _log.exception("request failed")
         return _response(500, {"detail": "Internal Server Error"})
@@ -143,7 +143,6 @@ def handler(event: Any, context: Any) -> dict[str, Any]:
     # invocation passes the System One request itself.
     if isinstance(event, dict) and "http" in event.get("requestContext", {}):
         return _http(event)
-    started = time.perf_counter()
-    engine = _engine()
-    waited_ms = (time.perf_counter() - started) * 1000
-    return _evaluate(engine, Request.model_validate(event), waited_ms)
+    request = Request.model_validate(event)
+    engine, waited_ms = _engine()
+    return _evaluate(engine, request, waited_ms)

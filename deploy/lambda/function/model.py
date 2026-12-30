@@ -41,9 +41,7 @@ def load(model_dir: str, max_request_tokens: int | None) -> DecisionEngine:
         if path:
             _prefetch(path)
     _log.info("model read in %.1f s", time.perf_counter() - started)
-    llama = LlamaCppBackend(
-        _LIBRARY, gguf, mmproj=mmproj, dtype=artifact.get("quantization", "gguf")
-    )
+    llama = LlamaCppBackend(_LIBRARY, gguf, mmproj=mmproj, dtype=artifact["quantization"])
     if mmproj:
         # mtmd has read the vision tower into its own buffers, so its pages in the page cache,
         # which Lambda counts as memory used, aren't needed.

@@ -31,6 +31,7 @@ from transformers import AutoConfig, AutoModel, AutoTokenizer
 
 from . import expert_lora, prefix_split_attention
 from .core import CODE_TOKEN_IDS, MAX_CODES, DecisionConfig, load_readout
+from .decision import is_model_checkpoint
 
 # Large negative rather than -inf: keeps softmax finite under autocast/bf16, where
 # -inf can produce NaNs if an entire row is masked by a malformed batch.
@@ -744,8 +745,6 @@ class StrandsDeciderModel(nn.Module):
         uses. `host_embeddings`, when given, replaces the checkpoint's setting. A model
         checkpoint (training.export_v2, a released v2 model) loads as its merged weights and
         its readout, to evaluate."""
-        from .decision import is_model_checkpoint  # here: decision imports this module
-
         path = checkpoint_dir(path)
         if is_model_checkpoint(path):
             decision = DecisionConfig.load(path)

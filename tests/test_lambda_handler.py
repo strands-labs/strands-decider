@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from core_support import decision_config_fixture, image_b64
+from pydantic import ValidationError
 
 from strands_decider.core import CODE_TOKEN_IDS, CODES, CONTROL_TOKEN_IDS
 from strands_decider.refusals import RequestRefused
@@ -134,7 +135,7 @@ def load(tmp_path, monkeypatch):
         return importlib.import_module("handler")
 
     load.backends = backends  # type: ignore[attr-defined]
-    load.engine = lambda: sys.modules["handler"]._engine()  # type: ignore[attr-defined]
+    load.engine = lambda: sys.modules["handler"]._engine()[0]  # type: ignore[attr-defined]
     load.dropped = dropped  # type: ignore[attr-defined]
     yield load
     for name in ("handler", "model"):
@@ -244,6 +245,22 @@ def test_a_direct_invocation_raises_what_a_url_request_gets_a_422_for(load):
         handler.handler({"questions": {}}, None)
 
 
+class _Loading:
+    """A model load that hasn't finished, which fails the test if anything waits for it."""
+
+    def result(self, timeout=None):
+        raise AssertionError("waited for the model")
+
+
+def test_an_invalid_request_is_refused_without_waiting_for_the_model(load, monkeypatch):
+    handler = load()
+    monkeypatch.setattr(handler, "_model", _Loading())
+    status, body = call(handler, url_event("POST", "/v1/systemone", raw="{not json"))
+    assert status == 422 and "Invalid JSON" in body["detail"]
+    with pytest.raises(ValidationError, match="questions"):
+        handler.handler({"questions": {}}, None)
+
+
 @pytest.mark.parametrize(
     ("value", "limit"), [("5000", 5000), (None, 16384), ("", 16384), ("0", None)]
 )
@@ -279,11 +296,15 @@ def test_an_on_demand_load_answers_once_ready_and_exits_if_it_fails(load, tmp_pa
 
 
 def test_a_failed_on_demand_load_is_never_the_requests_fault(load, tmp_path, monkeypatch):
-    monkeypatch.setattr(os, "_exit", lambda code: None)
+    exited = threading.Event()
+    monkeypatch.setattr(os, "_exit", lambda code: exited.set() if code == 1 else None)
     broken = write_checkpoint(tmp_path / "broken")
-    (broken / "decision_config.json").unlink()
+    (broken / "decision_config.json").write_text("{}")  # a ValueError, as a bad request raises
     handler = load(broken, AWS_LAMBDA_INITIALIZATION_TYPE="on-demand")
     # The load's error fails the invocation, as a function error, rather than reaching the caller
     # as a 422 that blames the request and may name the image's paths.
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(ValidationError, match="DecisionConfig"):
         handler.handler(url_event("POST", "/v1/systemone", REQUEST), None)
+    # The future wakes the invocation before it runs the callback that exits; wait for that, so
+    # that it runs while os._exit is still patched.
+    assert exited.wait(10)

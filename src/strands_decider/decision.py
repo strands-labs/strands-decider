@@ -122,7 +122,7 @@ class DecisionEngine:
         except ValueError as e:
             raise RequestRefused(str(e)) from e
         questions = [list(q.question_ids) for q in rendered.questions.values()]
-        n = len(rendered.state_ids) + sum(map(len, questions))
+        n = rendered.input_tokens
         if self.max_request_tokens is not None and n > self.max_request_tokens:
             raise RequestRefused(
                 f"request of {n} tokens (the state's {len(rendered.state_ids)} once, then its "
@@ -178,7 +178,6 @@ def load_decision_engine(
     queue_timeout: float = 60.0,
     revision: str | None = None,
     device_map: str | dict[str, int | str] | None = None,
-    max_request_tokens: int | None = None,
 ) -> DecisionEngine:
     """The model checkpoint `checkpoint`, a directory or a Hub repo, on `device`. Its interface
     files are read and checked before the backend loads the weights. `reuse_state=False` runs each
@@ -231,7 +230,6 @@ def load_decision_engine(
         max_length=max_length,
         max_concurrency=max_concurrency,
         queue_timeout=queue_timeout,
-        max_request_tokens=max_request_tokens,
     )
     d = backend.describe()
     logger.debug(
