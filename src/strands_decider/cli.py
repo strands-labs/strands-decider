@@ -220,8 +220,8 @@ def serve_vllm_cmd(
     """Serve POST /v1/systemone on vLLM (text, and images when the checkpoint takes them; needs
     the 'vllm' extra).
 
-    Separate from `serve` because the flag surface (vLLM engine args, text-only E2B, FlashAttention
-    only) does not overlap with the transformers/MLX backends. See docs/inference.md.
+    Separate from `serve` because its flags (vLLM engine arguments) don't overlap with the
+    transformers and MLX backends'. See docs/inference.md.
     """
     import argparse
     import os

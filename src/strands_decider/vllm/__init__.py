@@ -1,4 +1,4 @@
-"""Text-only Strands Decider V2 support for stock vLLM 0.36.
+"""Strands Decider V2 support for stock vLLM 0.36: text, and images when the checkpoint takes them.
 
 This subpackage is gated by the `vllm` extra (`pip install strands-decider[vllm]`): it is
 never imported from the base package, so a library consumer that does not install the extra

@@ -60,7 +60,7 @@ cpu = []
 # `--quantization 4bit` or `8bit` on `--device cuda`: a model checkpoint's linear layers in 4 or
 # 8 bits (src/strands_decider/backends/transformers.py). 0.50 is the version tested.
 quantization = ["bitsandbytes>=0.50"]
-# `strands-decider serve-vllm`: the text-only V2 E2B server on vLLM 0.36. vLLM selects
+# `strands-decider serve-vllm`: the V2 server on vLLM 0.36, for text and images. vLLM selects
 # FlashAttention on Hopper (H100, H200) and TRITON_ATTN on Ampere and Ada (A100, A10G,
 # L40/L40S); see docs/inference.md and src/strands_decider/vllm/attention.py for the backend
 # split and the tested GPU/model combinations. The `strands_decider.vllm` subpackage is never
