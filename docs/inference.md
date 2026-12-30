@@ -142,6 +142,9 @@ What this path gives you over the default server:
   a plugin (gated by `STRANDS_DECIDER_VLLM_PLUGIN=1`, which the CLI sets
   for you).
 
+Images are only supported through `serve-vllm`, not through `vllm serve`
+with the plugin loaded.
+
 ### Flags worth knowing
 
 The vLLM path has its own flag surface; it does not share `--device`,
