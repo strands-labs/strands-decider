@@ -1,4 +1,4 @@
-"""Text-only Strands Decider V2 support for stock vLLM 0.34.
+"""Text-only Strands Decider V2 support for stock vLLM 0.36.
 
 This subpackage is gated by the `vllm` extra (`pip install strands-decider[vllm]`): it is
 never imported from the base package, so a library consumer that does not install the extra
@@ -32,9 +32,9 @@ def register() -> None:
 
     import vllm
 
-    if not re.fullmatch(r"0\.34\.\d+(\+\w+)?", vllm.__version__):
+    if not re.fullmatch(r"0\.36\.\d+(\+\w+)?", vllm.__version__):
         logger.warning(
-            "strands-decider vllm plugin needs vLLM 0.34.x, not %s; registering nothing",
+            "strands-decider vllm plugin needs vLLM 0.36.x, not %s; registering nothing",
             vllm.__version__,
         )
         return

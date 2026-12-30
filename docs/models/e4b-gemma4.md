@@ -25,7 +25,7 @@ of the same recipe, then calibrated.
 | Held-out code tasks (n=1,996) | 0.815 |
 
 Full per-skill numbers in the HF card and in
-[evaluation/results.md](https://github.com/strands-labs/strands-decider/blob/main/evaluation/results.md).
+[evaluation/results.md](https://github.com/strands-agents/strands-decider/blob/main/evaluation/results.md).
 
 ## Run it
 

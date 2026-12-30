@@ -26,7 +26,7 @@ is a soup of three training runs (seeds 0, 1, 2) of the same recipe.
 
 Vision (NaturalBench first 300 groups, POPE-adv first 600): 0.776 / 0.872 accuracy, matching hobson-v21 within paired bootstrap 95% CIs.
 
-Full numbers in [evaluation/results.md](https://github.com/strands-labs/strands-decider/blob/main/evaluation/results.md#v1-the-released-model).
+Full numbers in [evaluation/results.md](https://github.com/strands-agents/strands-decider/blob/main/evaluation/results.md#v1-the-released-model).
 
 ## Run it
 

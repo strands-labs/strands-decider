@@ -34,14 +34,14 @@ Trade-offs vs. CDK:
 ## CDK deploy
 
 For repeatable deploys with every tuning knob exposed, use the CDK stack in
-[`deploy/sagemaker/`](https://github.com/strands-labs/strands-decider/tree/main/deploy/sagemaker) on the Decider repo. One stack copies the model to S3,
+[`deploy/sagemaker/`](https://github.com/strands-agents/strands-decider/tree/main/deploy/sagemaker) on the Decider repo. One stack copies the model to S3,
 picks (or builds) a serving image, and creates the endpoint; `cdk destroy`
 removes everything.
 
 ### Deploy it
 
 ```bash
-git clone https://github.com/strands-labs/strands-decider
+git clone https://github.com/strands-agents/strands-decider
 cd strands-decider/deploy/sagemaker
 npm install
 npx cdk bootstrap aws://<account>/<region>   # once per account/region
@@ -141,5 +141,5 @@ has no authentication of its own.
 
 ## See also
 
-- Source: [`deploy/sagemaker/`](https://github.com/strands-labs/strands-decider/tree/main/deploy/sagemaker)
-- Full README: [`deploy/sagemaker/README.md`](https://github.com/strands-labs/strands-decider/blob/main/deploy/sagemaker/README.md)
+- Source: [`deploy/sagemaker/`](https://github.com/strands-agents/strands-decider/tree/main/deploy/sagemaker)
+- Full README: [`deploy/sagemaker/README.md`](https://github.com/strands-agents/strands-decider/blob/main/deploy/sagemaker/README.md)
