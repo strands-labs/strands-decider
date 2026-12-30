@@ -19,7 +19,7 @@ import warnings
 from collections.abc import AsyncIterator, Callable
 
 import anyio
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
@@ -489,8 +489,13 @@ def _decision_app(engine: DecisionEngine, checkpoint: str) -> FastAPI:
 
     @app.get("/health")
     @app.get("/ping")
-    async def health() -> dict:
-        return {"status": "ok", "checkpoint": checkpoint, **engine.describe()}
+    async def health(response: Response) -> dict:
+        body = {"status": "ok", "checkpoint": checkpoint, **engine.describe()}
+        if body["status"] == "ok":
+            return body
+        # The backend can't serve any more. Nothing here says why: the server's log does.
+        response.status_code = 503
+        return {"status": body["status"]}
 
     @app.post("/v1/systemone", response_model=SystemOneResponse)
     @app.post("/invocations", response_model=SystemOneResponse)
