@@ -123,7 +123,8 @@ On Linux + NVIDIA, the `[vllm]` extra installs a second entry point,
 `strands-decider serve-vllm`, that runs the same checkpoint on stock
 vLLM 0.36 instead of the default `DecisionEngine` / transformers backend.
 The HTTP API is identical — same `POST /v1/systemone`, same response
-shape — so clients do not change.
+shape — so clients do not change, except for the image cap under
+`--max-images`.
 
 ```bash
 pip install "strands-decider[vllm]"
@@ -180,7 +181,10 @@ The vLLM path has its own flag surface; it does not share `--device`,
   a p5.48xlarge, pass `--tensor-parallel-size 2`.
 - `--limit-concurrency N` caps in-flight HTTP requests at the FastAPI
   layer (default 128). Returns 503 once the ceiling is hit.
-- `--max-images N` caps images per request (default 4). Ignored when the
+- `--max-images N` caps images per request (default 4). `serve` has no
+  cap, so a request that `serve` answers gets a 422 here when it has more
+  than N images; raise `--max-images` to match. The cap also sets the
+  request-body limit (about 22 MiB per image). Ignored when the
   checkpoint's `decision_config.inputs` does not list `image`; those
   checkpoints refuse image requests with HTTP 422.
 
