@@ -18,6 +18,7 @@ import pytest
 from core_support import decision_config_fixture, image_b64
 
 from strands_decider.core import CODE_TOKEN_IDS, CODES, CONTROL_TOKEN_IDS
+from strands_decider.refusals import RequestRefused
 
 FUNCTION = Path(__file__).resolve().parents[1] / "deploy" / "lambda" / "function"
 HIDDEN_SIZE = 8
@@ -39,11 +40,19 @@ class FakeBackend:
     """LlamaCppBackend's stand-in: hidden states that make the first question's first code and the
     others' second code win, or `fail` raised."""
 
-    def __init__(self, library, model, *, mmproj=None, threads=None):
+    def __init__(self, library, model, *, mmproj=None, threads=None, dtype="gguf"):
         self.args = (library, model, mmproj)
+        self.dtype = dtype
         self.calls: list[tuple] = []
         self.fail: Exception | None = None
         self.last_timings = {"state_ms": 1.0}
+
+    @property
+    def takes_images(self) -> bool:
+        return self.args[2] is not None
+
+    def describe(self):
+        return {"backend": "llama.cpp", "device": "cpu", "dtype": self.dtype}
 
     def forward(self, state, questions, images=()):
         if self.fail is not None:
@@ -83,7 +92,11 @@ def write_checkpoint(d: Path, *, inputs=("text", "image"), lazy_ranges=()) -> Pa
     (d / "model.gguf").write_bytes(bytes(range(256)) * 4)
     if "image" in inputs:
         (d / "mmproj.gguf").write_bytes(b"\0" * 100)
-    artifact = {"model_name": "tiny-decision-q8_0", "lazy_ranges": list(lazy_ranges)}
+    artifact = {
+        "model_name": "tiny-decision-q8_0",
+        "quantization": "q8_0",
+        "lazy_ranges": list(lazy_ranges),
+    }
     (d / "artifact.json").write_text(json.dumps(artifact))
     return d
 
@@ -121,6 +134,7 @@ def load(tmp_path, monkeypatch):
         return importlib.import_module("handler")
 
     load.backends = backends  # type: ignore[attr-defined]
+    load.engine = lambda: sys.modules["handler"]._engine()  # type: ignore[attr-defined]
     load.dropped = dropped  # type: ignore[attr-defined]
     yield load
     for name in ("handler", "model"):
@@ -165,7 +179,7 @@ def test_the_load_warms_up_and_drops_the_pages_it_is_done_with(
     assert [len(images) for _, _, images in backend.calls] == warm_ups
     # The vision tower's file, whole, once mtmd has read it; the table's range after the warm-ups.
     assert load.dropped == dropped
-    assert call(handler, url_event("GET", "/health"))[1]["inputs"] == inputs
+    assert call(handler, url_event("GET", "/health"))[1]["images"] == ("image" in inputs)
 
 
 def test_answers(load):
@@ -209,11 +223,13 @@ def test_refusals_come_before_the_backend_runs(load, event, env, status, detail)
 @pytest.mark.parametrize(
     ("error", "status", "detail"),
     [
-        (ValueError("image could not be decoded: truncated"), 422, "image could not be decoded: truncated"),
+        (RequestRefused("image could not be decoded: truncated"), 422, "image could not be decoded: truncated"),
+        # Any other error is the function's, a ValueError too, as serve answers it.
+        (ValueError("a shape the readout did not expect"), 500, "Internal Server Error"),
         (RuntimeError("sd_forward: the state's decode failed"), 500, "Internal Server Error"),
     ],
 )  # fmt: skip
-def test_a_backend_error_is_the_requests_only_if_a_value_error(load, error, status, detail):
+def test_a_backend_error_is_the_requests_only_if_a_refusal(load, error, status, detail):
     handler = load()
     load.backends[-1].fail = error
     assert call(handler, url_event("POST", "/v1/systemone", IMAGE_REQUEST)) == (
@@ -233,16 +249,15 @@ def test_a_direct_invocation_raises_what_a_url_request_gets_a_422_for(load):
 )
 def test_health_and_the_request_limit_which_fails_closed(load, value, limit):
     handler = load(**({} if value is None else {"DECIDER_MAX_REQUEST_TOKENS": value}))
-    assert call(handler, url_event("GET", "/health")) == (
-        200,
-        {
-            "status": "ok",
-            "model": "tiny-decision-q8_0",
-            "inputs": ["text", "image"],
-            "max_length": 512,
-            "max_request_tokens": limit,
-        },
-    )
+    status, body = call(handler, url_event("GET", "/health"))
+    # serve's health check for a model checkpoint (DecisionEngine.describe), less its checkpoint.
+    assert status == 200 and body == {
+        "status": "ok",
+        **load.engine().describe(),
+    }
+    assert body["model"] == "tiny-decision-q8_0" and body["max_request_tokens"] == limit
+    assert body["max_length"] == 512 and body["images"] is True
+    assert (body["backend"], body["device"], body["dtype"]) == ("llama.cpp", "cpu", "q8_0")
 
 
 @pytest.mark.parametrize("value", ["-1", "-5"])
@@ -261,3 +276,14 @@ def test_an_on_demand_load_answers_once_ready_and_exits_if_it_fails(load, tmp_pa
     (broken / "decision_config.json").unlink()
     load(broken, AWS_LAMBDA_INITIALIZATION_TYPE="on-demand")
     assert exited.wait(10)
+
+
+def test_a_failed_on_demand_load_is_never_the_requests_fault(load, tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "_exit", lambda code: None)
+    broken = write_checkpoint(tmp_path / "broken")
+    (broken / "decision_config.json").unlink()
+    handler = load(broken, AWS_LAMBDA_INITIALIZATION_TYPE="on-demand")
+    # The load's error fails the invocation, as a function error, rather than reaching the caller
+    # as a 422 that blames the request and may name the image's paths.
+    with pytest.raises(FileNotFoundError):
+        handler.handler(url_event("POST", "/v1/systemone", REQUEST), None)

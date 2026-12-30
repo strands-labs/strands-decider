@@ -22,6 +22,7 @@ from strands_decider.core import (
     decode_image,
     resized_size,
 )
+from strands_decider.refusals import RequestRefused
 
 SOFT = CONTROL_TOKEN_IDS["<|image|>"]
 N_EMBD, N_EMBD_INP = 6, 4
@@ -106,8 +107,20 @@ def test_forward_passes_the_state_questions_and_image_rows(shim):
 
 def test_a_text_backend_refuses_images(shim):
     backend = LlamaCppBackend("lib.so", "m.gguf")
-    with pytest.raises(ValueError, match=NO_VISION):
+    with pytest.raises(RequestRefused, match=NO_VISION):
         backend.forward([2], [[1]], (_image("checker-64x48.png"),))
+
+
+def test_it_is_a_decision_backend(shim):
+    """What DecisionEngine asks of a backend beyond forward: whether it takes images, and what the
+    health check reports of it."""
+    text, vision = (
+        LlamaCppBackend("lib.so", "m.gguf"),
+        LlamaCppBackend("lib.so", "m.gguf", mmproj="mm.gguf", dtype="q8_0"),
+    )
+    assert (text.takes_images, vision.takes_images) == (False, True)
+    assert text.describe() == {"backend": "llama.cpp", "device": "cpu", "dtype": "gguf"}
+    assert vision.describe()["dtype"] == "q8_0"
 
 
 @pytest.mark.parametrize(

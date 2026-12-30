@@ -22,9 +22,11 @@ from strands_decider import cli, modeling, server
 from strands_decider.core import Request, evaluate, load_tokenizer, render
 from strands_decider.decision import (
     NO_IMAGE_PROCESSOR,
+    DecisionEngine,
     is_model_checkpoint,
     load_decision_engine,
 )
+from strands_decider.refusals import RequestRefused
 from strands_decider.schema import SystemOneResponse
 
 IMAGE = image_b64(64, 48)
@@ -77,6 +79,30 @@ def test_the_engine_answers_as_the_core_does(ckpt):
         args = (engine.tokenizer, engine.weight, engine.config, engine.backend)
         want = SystemOneResponse.model_validate(evaluate(req, *args, model_name="t"))
         assert engine.evaluate(req) == want
+
+
+def test_the_engine_refuses_a_request_over_its_token_limit_before_the_backend_runs(
+    ckpt, monkeypatch
+):
+    engine = load_decision_engine(str(ckpt), device="cpu", model_name="t")
+    req = Request.model_validate(request())
+    n = engine.evaluate(req).usage.input_tokens  # the state once plus every question
+
+    def limited(limit):
+        args = (engine.backend, engine.tokenizer, engine.config, engine.weight)
+        return DecisionEngine(*args, model_name="t", max_request_tokens=limit)
+
+    assert limited(n).evaluate(req) == engine.evaluate(req)
+    assert limited(n).describe()["max_request_tokens"] == n
+    assert engine.describe()["max_request_tokens"] is None
+    calls = []
+    monkeypatch.setattr(engine.backend, "forward", lambda *args, **kwargs: calls.append(args))
+    with pytest.raises(RequestRefused, match=f"request of {n} tokens .* limit of {n - 1} tokens"):
+        limited(n - 1).evaluate(req)
+    assert not calls
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="max_request_tokens"):
+            limited(bad)
 
 
 def test_serve_answers_a_model_checkpoint(ckpt):

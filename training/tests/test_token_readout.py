@@ -239,15 +239,12 @@ def test_train_soup_and_config_yaml(corpus, tmp_path, monkeypatch):
 
 def test_the_engines_refuse_a_token_readout_checkpoint(corpus, tmp_path, monkeypatch):
     from strands_decider import infer
-    from strands_decider.hidden_engine import save_assets
     from strands_decider.vision import VisionDeciderModel
 
     model = _readout(corpus)
     monkeypatch.setattr(StrandsDeciderModel, "load", lambda *a, **k: model)
     with pytest.raises(ValueError, match="separate inference stack"):
         infer.load_engine("x", device="cpu")
-    with pytest.raises(ValueError, match="separate inference stack"):
-        save_assets(model, str(tmp_path / "assets"), "m")
     (tmp_path / "strands_decider_config.json").write_text(model.config.to_json())
     with pytest.raises(ValueError, match="separate inference stack"):
         VisionDeciderModel.load(str(tmp_path))

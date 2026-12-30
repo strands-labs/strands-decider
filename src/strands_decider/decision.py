@@ -2,7 +2,9 @@
 
 A directory or Hub repo whose decision_config.json names `"interface": "strands-decider"` is a
 model checkpoint, served here with the core and a backend; anything else takes v1's path,
-unchanged.
+unchanged. The module imports no torch: the Lambda function builds a DecisionEngine on the
+llama.cpp backend, and only `load_decision_engine`'s transformers backend and the Hub download
+(strands_decider.modeling) bring torch in, when they run.
 """
 
 from __future__ import annotations
@@ -17,7 +19,6 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from .core import Backend, DecisionConfig, Request, load_readout, load_tokenizer, read, render
 from .core.config import FILENAME, IMAGE, INTERFACE
-from .modeling import checkpoint_dir
 from .refusals import EngineBusy, RequestRefused
 from .schema import SystemOneResponse
 
@@ -54,6 +55,8 @@ def is_model_checkpoint(checkpoint: str, *, revision: str | None = None) -> bool
     """Whether `checkpoint`, a directory or a Hub repo, has a decision_config.json of this
     interface. Other decision models ship a file of that name too; theirs, a v1 checkpoint, and a
     checkpoint that can't be found take v1's path, which reports it."""
+    from .modeling import checkpoint_dir
+
     try:
         with open(os.path.join(checkpoint_dir(checkpoint, revision), FILENAME), "rb") as f:
             config = json.load(f)
@@ -68,8 +71,10 @@ class DecisionEngine:
 
     At most `max_concurrency` requests run on the backend at once. One, the default, keeps a
     burst of long or image requests from holding several states on the device together; the
-    others wait up to `queue_timeout` seconds and then get EngineBusy. Every refusal is decided
-    before a request waits, except an image file that only fails when the backend decodes it."""
+    others wait up to `queue_timeout` seconds and then get EngineBusy. A request that would
+    forward more than `max_request_tokens` tokens, its state once plus every question, is refused
+    (None: no limit). Every refusal is decided before a request waits, except an image file that
+    only fails when the backend decodes it."""
 
     def __init__(
         self,
@@ -82,7 +87,12 @@ class DecisionEngine:
         max_length: int | None = None,
         max_concurrency: int = 1,
         queue_timeout: float = 60.0,
+        max_request_tokens: int | None = None,
     ):
+        if max_request_tokens is not None and max_request_tokens < 1:
+            raise ValueError(
+                f"max_request_tokens must be 1 or more, or None, not {max_request_tokens}"
+            )
         self.backend = backend
         self.tokenizer = tokenizer
         self.config = config
@@ -91,6 +101,7 @@ class DecisionEngine:
         self.max_length = max_length or config.max_length_validated
         self.max_concurrency = max_concurrency
         self.queue_timeout = queue_timeout
+        self.max_request_tokens = max_request_tokens
         self._slots = threading.BoundedSemaphore(max_concurrency)
 
     @property
@@ -111,6 +122,12 @@ class DecisionEngine:
         except ValueError as e:
             raise RequestRefused(str(e)) from e
         questions = [list(q.question_ids) for q in rendered.questions.values()]
+        n = len(rendered.state_ids) + sum(map(len, questions))
+        if self.max_request_tokens is not None and n > self.max_request_tokens:
+            raise RequestRefused(
+                f"request of {n} tokens (the state's {len(rendered.state_ids)} once, then its "
+                f"questions) exceeds the limit of {self.max_request_tokens} tokens per request"
+            )
         if not self._slots.acquire(timeout=self.queue_timeout):
             raise EngineBusy(
                 f"the engine is busy: no slot came free in {self.queue_timeout:g} s "
@@ -141,6 +158,7 @@ class DecisionEngine:
             "images": self.image_problem is None,
             "max_concurrency": self.max_concurrency,
             "queue_timeout": self.queue_timeout,
+            "max_request_tokens": self.max_request_tokens,
             **self.backend.describe(),
         }
 
@@ -160,6 +178,7 @@ def load_decision_engine(
     queue_timeout: float = 60.0,
     revision: str | None = None,
     device_map: str | dict[str, int | str] | None = None,
+    max_request_tokens: int | None = None,
 ) -> DecisionEngine:
     """The model checkpoint `checkpoint`, a directory or a Hub repo, on `device`. Its interface
     files are read and checked before the backend loads the weights. `reuse_state=False` runs each
@@ -179,6 +198,8 @@ def load_decision_engine(
         raise ValueError(
             '--quantization needs bitsandbytes: pip install "strands-decider[quantization]"'
         )
+    from .modeling import checkpoint_dir
+
     path = checkpoint_dir(checkpoint, revision)
     config = DecisionConfig.load(path)
     if max_length is not None and max_length > config.max_length_validated:
@@ -210,6 +231,7 @@ def load_decision_engine(
         max_length=max_length,
         max_concurrency=max_concurrency,
         queue_timeout=queue_timeout,
+        max_request_tokens=max_request_tokens,
     )
     d = backend.describe()
     logger.debug(

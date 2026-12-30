@@ -1,16 +1,19 @@
 """The System One API of the image's model checkpoint, as an AWS Lambda function (README.md).
 
 A Function URL request gets GET /health and POST /v1/systemone. A direct invocation passes a System
-One request as the event and gets the response back. model.py loads the checkpoint into llama.cpp.
+One request as the event and gets the response back. model.py loads the checkpoint into llama.cpp as
+the DecisionEngine `serve` answers with, and the routes answer as `serve`'s do for a model checkpoint.
 
-A ValueError is the request's fault: an invalid request, an image that can't be read, or a request
-over a limit, each refused before any token runs. Through the Function URL it gets a 422 and
-anything else a 500; a direct invocation raises it, and Lambda reports a function error.
+An invalid request, an image that can't be read, or a request over a limit is the request's fault
+(a pydantic ValidationError, or a RequestRefused), each refused before any token runs. Through the
+Function URL it gets a 422 and anything else a 500; a direct invocation raises it, and Lambda
+reports a function error.
 """
 
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import logging
 import os
@@ -18,9 +21,12 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
-from model import Model
+import model
+from pydantic import ValidationError
 
 from strands_decider.core import Request
+from strands_decider.decision import DecisionEngine
+from strands_decider.refusals import EngineBusy, RequestRefused
 
 _log = logging.getLogger("decider")
 _log.setLevel(logging.INFO)
@@ -33,12 +39,12 @@ _ROUTES = {"/health": "GET", "/v1/systemone": "POST"}
 _DEFAULT_MAX_REQUEST_TOKENS = 16384
 
 
-def _load() -> Model:
+def _load() -> DecisionEngine:
     raw = os.environ.get("DECIDER_MAX_REQUEST_TOKENS", "")
     limit = int(raw) if raw else _DEFAULT_MAX_REQUEST_TOKENS
     if limit < 0:  # checked before the model loads, so a misconfiguration fails at once
         raise ValueError(f"DECIDER_MAX_REQUEST_TOKENS must be 0 (no limit) or more, not {limit}")
-    return Model(_MODEL_DIR, limit or None)
+    return model.load(_MODEL_DIR, limit or None)
 
 
 def _exit_if_failed(future: Future) -> None:
@@ -71,13 +77,16 @@ def _cpu_part() -> str:
 _CPU_PART = _cpu_part()
 
 
-def _evaluate(request: Request) -> dict[str, Any]:
+def _engine() -> DecisionEngine:
+    """The engine, once the model has loaded. Called outside the request's error handling, so a
+    failed load is never reported as the request's fault."""
+    return _model.result()
+
+
+def _evaluate(engine: DecisionEngine, request: Request, waited_ms: float) -> dict[str, Any]:
     """The response, logged with the request's timings."""
     started = time.perf_counter()
-    model = _model.result()
-    waited_ms = (time.perf_counter() - started) * 1000
-    started = time.perf_counter()
-    payload = model.evaluate(request)
+    payload = engine.evaluate(request).model_dump()
     payload["latency_ms"] = round((time.perf_counter() - started) * 1000, 2)
     info = {
         "latency_ms": payload["latency_ms"],
@@ -86,7 +95,7 @@ def _evaluate(request: Request) -> dict[str, Any]:
         "questions": payload["usage"]["output_tokens"],
         "images": len(request.images),
         "cpu_part": _CPU_PART,
-        "timings_ms": model.llama.last_timings,
+        "timings_ms": getattr(engine.backend, "last_timings", None),
     }
     _log.info("request %s", json.dumps(info))
     return payload
@@ -106,15 +115,24 @@ def _http(event: dict[str, Any]) -> dict[str, Any]:
         return _response(404, {"detail": "Not Found"})
     if method != _ROUTES[path]:
         return _response(405, {"detail": "Method Not Allowed"})
+    started = time.perf_counter()
+    engine = _engine()
+    waited_ms = (time.perf_counter() - started) * 1000
     if path == "/health":
-        return _response(200, _model.result().health())
+        return _response(200, {"status": "ok", **engine.describe()})
     body = event.get("body") or ""
     try:
         if event.get("isBase64Encoded"):
             body = base64.b64decode(body)
-        return _response(200, _evaluate(Request.model_validate_json(body)))
-    except ValueError as e:  # pydantic's ValidationError is one
+        request = Request.model_validate_json(body)
+    except (binascii.Error, ValidationError) as e:
         return _response(422, {"detail": str(e)})
+    try:
+        return _response(200, _evaluate(engine, request, waited_ms))
+    except RequestRefused as e:
+        return _response(422, {"detail": str(e)})
+    except EngineBusy as e:  # one request per environment, so not expected; serve's 503
+        return _response(503, {"detail": str(e)})
     except Exception:
         _log.exception("request failed")
         return _response(500, {"detail": "Internal Server Error"})
@@ -125,4 +143,7 @@ def handler(event: Any, context: Any) -> dict[str, Any]:
     # invocation passes the System One request itself.
     if isinstance(event, dict) and "http" in event.get("requestContext", {}):
         return _http(event)
-    return _evaluate(Request.model_validate(event))
+    started = time.perf_counter()
+    engine = _engine()
+    waited_ms = (time.perf_counter() - started) * 1000
+    return _evaluate(engine, Request.model_validate(event), waited_ms)
