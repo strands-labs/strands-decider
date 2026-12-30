@@ -81,7 +81,7 @@ Metal through mlx-lm.
   third or a half of the bfloat16 memory, and the probabilities change a
   little. It saves memory, not time: a request takes about 1.2 times as long
   as in bfloat16 in 4 bits, and about 2.2 times in 8 bits. Measurements are in
-  [issue 172](https://github.com/strands-labs/strands-decider/issues/172).
+  [issue 172](https://github.com/strands-agents/strands-decider/issues/172).
 
 ## Shared-prefix cache
 

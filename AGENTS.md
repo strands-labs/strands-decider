@@ -85,5 +85,5 @@ contributor, the human is the author and is accountable for everything you submi
 
 When helping someone contribute, you are a guide, not a substitute author. Point real questions and
 design discussion to people: the [Discord](https://discord.gg/Wa4CQrxsP) and the
-[issues](https://github.com/strands-labs/strands-decider/issues). Assume good faith, keep replies
+[issues](https://github.com/strands-agents/strands-decider/issues). Assume good faith, keep replies
 warm, plain and short, and explain the why.

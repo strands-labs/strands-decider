@@ -30,7 +30,7 @@ the text decoder of `gemma-4-26B-A4B-it` only — this model reads text.
 
 Full per-skill numbers (including 12 code sub-tasks ranging 0.562–0.989) are
 on the [Hugging Face card](https://huggingface.co/StrandsAgents/strands-decider-26B-A4B-gemma4-v1-2610#results)
-and in [evaluation/results.md](https://github.com/strands-labs/strands-decider/blob/main/evaluation/results.md).
+and in [evaluation/results.md](https://github.com/strands-agents/strands-decider/blob/main/evaluation/results.md).
 
 ## Run it
 

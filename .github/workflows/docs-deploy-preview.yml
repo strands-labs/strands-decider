@@ -134,7 +134,7 @@ jobs:
           script: |
             const prNumber = context.payload.pull_request.number;
             const baseUrl = 'https://${{ env.CLOUDFRONT_DOMAIN }}/${{ env.S3_PATH }}';
-            const productRoot = '/docs/labs/strands-decider';
+            const productRoot = '/docs/user-guide/strands-decider';
 
             const manifest = JSON.parse(
               require('fs').readFileSync(

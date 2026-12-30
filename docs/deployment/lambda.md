@@ -1,7 +1,7 @@
 # Lambda
 
 Serverless: no GPU, no instance to reserve, nothing standing between requests.
-The SDK's [`deploy/lambda/`](https://github.com/strands-labs/strands-decider/tree/main/deploy/lambda) CDK stack builds an arm64 image with the Gemma 4 E2B
+The SDK's [`deploy/lambda/`](https://github.com/strands-agents/strands-decider/tree/main/deploy/lambda) CDK stack builds an arm64 image with the Gemma 4 E2B
 Decider (`StrandsAgents/strands-decider-E2B-gemma4-v2-2611`) baked in, its decoder and vision
 tower quantized to Q8_0 for [llama.cpp](https://github.com/ggml-org/llama.cpp), and creates one
 Lambda function behind an IAM-authenticated Function URL. Requests take seconds. The stack serves
@@ -19,7 +19,7 @@ serve a v1 model on Lambda, check out release `v0.5.0` (`git checkout v0.5.0`) a
 Requires an AWS account, Node.js 22+, awscurl + AWS CLI v2 for testing.
 
 ```bash
-git clone https://github.com/strands-labs/strands-decider
+git clone https://github.com/strands-agents/strands-decider
 cd strands-decider/deploy/lambda
 npm install
 npx cdk bootstrap aws://<account>/<region>
@@ -79,7 +79,7 @@ project, and IAM roles.
 
 ## Lambda Managed Instances (GPU)
 
-A separate CDK stack at [`deploy/lambda-gpu/`](https://github.com/strands-labs/strands-decider/tree/main/deploy/lambda-gpu) serves the same
+A separate CDK stack at [`deploy/lambda-gpu/`](https://github.com/strands-agents/strands-decider/tree/main/deploy/lambda-gpu) serves the same
 `POST /v1/systemone` API on a CUDA GPU under [Lambda Managed Instances](https://docs.aws.amazon.com/lambda/latest/dg/lambda-managed-instances-gpu.html).
 Same torch + CUDA code path as [SageMaker](sagemaker.md), so the engine sees
 the model's full weights and the GPU does the forward pass. The stack
@@ -94,7 +94,7 @@ defaults to T4 (`g4dn`) for availability; switch to L4 with
 ### Deploy
 
 ```bash
-git clone https://github.com/strands-labs/strands-decider
+git clone https://github.com/strands-agents/strands-decider
 cd strands-decider/deploy/lambda-gpu
 npm install
 npx cdk bootstrap aws://<account>/<region>
@@ -139,5 +139,5 @@ to drop their retained cost.
 
 ## See also
 
-- **CPU stack:** [`deploy/lambda/`](https://github.com/strands-labs/strands-decider/tree/main/deploy/lambda) — [full README](https://github.com/strands-labs/strands-decider/blob/main/deploy/lambda/README.md). Measurements, limits, cost, the image build's checks, and debugging.
-- **GPU stack:** [`deploy/lambda-gpu/`](https://github.com/strands-labs/strands-decider/tree/main/deploy/lambda-gpu) — [full README](https://github.com/strands-labs/strands-decider/blob/main/deploy/lambda-gpu/README.md). CDK context knobs, capacity-provider wiring, image-build caveats.
+- **CPU stack:** [`deploy/lambda/`](https://github.com/strands-agents/strands-decider/tree/main/deploy/lambda) — [full README](https://github.com/strands-agents/strands-decider/blob/main/deploy/lambda/README.md). Measurements, limits, cost, the image build's checks, and debugging.
+- **GPU stack:** [`deploy/lambda-gpu/`](https://github.com/strands-agents/strands-decider/tree/main/deploy/lambda-gpu) — [full README](https://github.com/strands-agents/strands-decider/blob/main/deploy/lambda-gpu/README.md). CDK context knobs, capacity-provider wiring, image-build caveats.

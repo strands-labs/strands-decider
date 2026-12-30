@@ -273,7 +273,7 @@ startup and health-check timeouts must allow for it. `--no-warmup` skips it.
 ## Gemma 4 models
 
 The four Gemma 4 models serve with the same commands as the Qwen3.5 model. They need the code on
-`main` (`pip install "strands-decider @ git+https://github.com/strands-labs/strands-decider"`); the
+`main` (`pip install "strands-decider @ git+https://github.com/strands-agents/strands-decider"`); the
 package on PyPI does not have Gemma 4 support yet. They read text only, so `--vision` does not apply.
 
 **E2B uses eager attention on CUDA.** The loader selects it for the E2B model on every device.

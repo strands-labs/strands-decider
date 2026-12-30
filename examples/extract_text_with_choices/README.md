@@ -48,7 +48,7 @@ needs nothing beyond the standard library.
 Three requests per document, each one batch of questions over one `state`. The first two read
 the whole document. The three-request design comes from
 [@pauldebanshu19](https://github.com/pauldebanshu19) in
-[#196](https://github.com/strands-labs/strands-decider/pull/196).
+[#196](https://github.com/strands-agents/strands-decider/pull/196).
 
 1. **Is it there?** One `noul` per field. A score below `PRESENT` (0.5) ends that field with an
    empty result, and nothing more is asked about it.

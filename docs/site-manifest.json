@@ -9,7 +9,7 @@
       "id": "quickstart",
       "source": "docs/quickstart.md",
       "slug": "quickstart",
-      "title": "Quickstart",
+      "title": "Get started with Strands Decider",
       "description": "Install Strands Decider, serve it, and use it as a model router inside a Strands agent.",
       "nav": {
         "group": "Get started",

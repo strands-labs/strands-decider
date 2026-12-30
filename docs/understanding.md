@@ -8,7 +8,7 @@ each option). This page explains the shape of the system — what it answers,
 how the readout works, how to read its confidence, and what the models train
 on — without going into the full operator reference. For that, see the design
 notes in
-[designs/](https://github.com/strands-labs/strands-decider/tree/main/designs)
+[designs/](https://github.com/strands-agents/strands-decider/tree/main/designs)
 on GitHub.
 
 There are two versions. The v2 models are the current models: five sizes on
@@ -136,6 +136,6 @@ the customization of a released model and a v2 recipe.
 The full design notes live in the GitHub repository. These are deeper than
 the site surface and change as the research moves:
 
-- [designs/architecture.md](https://github.com/strands-labs/strands-decider/blob/main/designs/architecture.md) — the pointer head, the token readout, question-type read-back, and confidence.
-- [designs/inference.md](https://github.com/strands-labs/strands-decider/blob/main/designs/inference.md) — the full operator reference, the shared-prefix cache, device kernels, and Hub artifact format.
-- [designs/naming.md](https://github.com/strands-labs/strands-decider/blob/main/designs/naming.md) — released model identifiers and version fields.
+- [designs/architecture.md](https://github.com/strands-agents/strands-decider/blob/main/designs/architecture.md) — the pointer head, the token readout, question-type read-back, and confidence.
+- [designs/inference.md](https://github.com/strands-agents/strands-decider/blob/main/designs/inference.md) — the full operator reference, the shared-prefix cache, device kernels, and Hub artifact format.
+- [designs/naming.md](https://github.com/strands-agents/strands-decider/blob/main/designs/naming.md) — released model identifiers and version fields.
