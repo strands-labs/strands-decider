@@ -205,7 +205,7 @@ BASES = {
 }
 # Kept for callers that named the original single base.
 BASE_MODEL, BASE_REVISION, TEACHER, TAGS = QWEN.model, QWEN.revision, QWEN.teacher, QWEN.tags
-REPO_URL = "https://github.com/strands-labs/strands-decider"
+REPO_URL = "https://github.com/strands-agents/strands-decider"
 PICKLE_EXT = (".pt", ".pth", ".pkl", ".pickle", ".bin", ".ckpt")
 
 

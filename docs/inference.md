@@ -200,7 +200,7 @@ The 31B runs out of device memory at 4 NeuronCores per copy with
   third or a half of the bfloat16 memory, and the probabilities change a
   little. It saves memory, not time: a request takes about 1.2 times as long
   as in bfloat16 in 4 bits, and about 2.2 times in 8 bits. Measurements are in
-  [issue 172](https://github.com/strands-labs/strands-decider/issues/172).
+  [issue 172](https://github.com/strands-agents/strands-decider/issues/172).
 
 ## Shared-prefix cache
 
@@ -240,7 +240,7 @@ of silently ignoring the setting.
 
 On Linux + NVIDIA, the `[vllm]` extra installs a second entry point,
 `strands-decider serve-vllm`, that runs the same checkpoint on stock
-vLLM 0.34 instead of the default `DecisionEngine` / transformers backend.
+vLLM 0.36 instead of the default `DecisionEngine` / transformers backend.
 The HTTP API is identical — same `POST /v1/systemone`, same response
 shape — so clients do not change.
 
@@ -286,12 +286,19 @@ The vLLM path has its own flag surface; it does not share `--device`,
   vLLM claims for weights, activations, and KV cache (default `0.90`).
   Raise toward `0.95` if you need a few more GB of KV on a tight model;
   don't go to `1.0` without headroom for activation spikes.
+- `--tensor-parallel-size N` shards one model replica across `N` GPUs
+  (default `1`). Use it when weights + KV cache do not fit on one
+  device, or when you need more KV headroom for full context. Scales
+  best within a node (NVLink). Pipeline parallelism stays refused.
+- `--data-parallel-size N` runs `N` independent replicas in parallel
+  for throughput (default `1`). `--tensor-parallel-size × --data-parallel-size`
+  must not exceed the GPUs vLLM sees. For 31B at full 32 k context on
+  a p5.48xlarge, pass `--tensor-parallel-size 2`.
 - `--limit-concurrency N` caps in-flight HTTP requests at the FastAPI
   layer (default 128). Returns 503 once the ceiling is hit.
 
 What is not a flag yet:
 
-- No `--tensor-parallel-size` / `--data-parallel-size` (see #202).
 - No `--vision` or `--device` — vLLM picks the one CUDA device it sees,
   and images are refused (see #203).
 
@@ -305,7 +312,8 @@ Other backends (xFormers, FlashInfer, …) are refused at startup.
 
 Tested combinations so far:
 
-- **H100:** E2B, E4B, 26B-A4B, 31B (with `--max-length 8192`).
+- **H100:** E2B, E4B, 26B-A4B, 31B (with `--max-length 8192`, or at
+  full 32 k context with `--tensor-parallel-size 2` on a multi-GPU host).
 - **L40S (48 GB):** E2B, E4B.
 - **A10G (24 GB):** E2B. E4B does not fit at the default
   `--max-length`; lower it to serve E4B on 24 GB.

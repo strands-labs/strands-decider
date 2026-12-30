@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 q35 = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
 
@@ -146,3 +147,43 @@ def test_install_leaves_other_devices_on_the_original(monkeypatch):
     x = torch.empty(1, 8, 9, device="meta")
     assert q35.causal_conv1d_fn(x, torch.empty(8, 4, device="meta"), None, "silu") is x
     assert seen == ["meta"]
+
+
+class _VmlCalls(TorchDispatchMode):
+    """The number of elements of each call to an op that torch's MKL builds compute with VML."""
+
+    def __init__(self):
+        super().__init__()
+        self.sizes = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func.overloadpacket.__name__.rstrip("_") in ("cos", "sin", "exp", "log", "sqrt", "tanh"):
+            self.sizes.append(args[0].numel())
+        return func(*args, **(kwargs or {}))
+
+
+def test_a_backends_first_vml_call_has_one_element(tmp_path):
+    """One element runs on one thread, whatever torch's thread count, so MKL's first-call race
+    (`init_vml`) can't reach the first forward's rope tables."""
+    from decision_support import model_checkpoint
+
+    from strands_decider.backends.transformers import load_backend
+
+    path = model_checkpoint(tmp_path / "ckpt", decision={"inputs": ["text"]})
+    threads = torch.get_num_threads()
+    with _VmlCalls() as calls:
+        load_backend(str(path)).forward([2, 3, 4], [[5, 6]])
+    assert calls.sizes[0] == 1 and max(calls.sizes) > 1
+    assert torch.get_num_threads() == threads
+
+
+def test_a_v1_cpu_engines_first_vml_call_has_one_element(tmp_path):
+    from strands_decider.infer import EngineConfig, SystemOneEngine
+    from strands_decider.modeling import StrandsDeciderModel
+    from strands_decider.schema import NoulQuestion
+
+    model = StrandsDeciderModel.load(_tiny_checkpoint(tmp_path))
+    with _VmlCalls() as calls:
+        engine = SystemOneEngine(model, EngineConfig(device="cpu"))
+        engine.ask("a b c", {"q": NoulQuestion(instructions="a b?")})
+    assert calls.sizes[0] == 1 and max(calls.sizes) > 1

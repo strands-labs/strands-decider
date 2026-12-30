@@ -210,6 +210,8 @@ def serve_vllm_cmd(
     max_num_batched_tokens: int | None = typer.Option(None, "--max-num-batched-tokens"),
     max_num_seqs: int | None = typer.Option(None, "--max-num-seqs"),
     gpu_memory_utilization: float = typer.Option(0.90, "--gpu-memory-utilization"),
+    tensor_parallel_size: int = typer.Option(1, "--tensor-parallel-size"),
+    data_parallel_size: int = typer.Option(1, "--data-parallel-size"),
     limit_concurrency: int = typer.Option(128, "--limit-concurrency"),
 ) -> None:
     """Serve POST /v1/systemone on vLLM (text-only, needs the 'vllm' extra).
@@ -259,6 +261,8 @@ def serve_vllm_cmd(
             max_num_batched_tokens=max_num_batched_tokens,
             max_num_seqs=max_num_seqs,
             gpu_memory_utilization=gpu_memory_utilization,
+            tensor_parallel_size=tensor_parallel_size,
+            data_parallel_size=data_parallel_size,
             limit_concurrency=limit_concurrency,
         )
     )

@@ -27,7 +27,7 @@ base's vision and audio encoders are dropped at load.
 Decision Index was measured before the E2B attention fix; multi-question
 yes/no answers went through a faulty GPU kernel, so that figure may be off.
 Single-question numbers (JevBench, internal sets) are unaffected. Full
-per-skill results: [evaluation/results.md](https://github.com/strands-labs/strands-decider/blob/main/evaluation/results.md).
+per-skill results: [evaluation/results.md](https://github.com/strands-agents/strands-decider/blob/main/evaluation/results.md).
 
 ## Run it
 

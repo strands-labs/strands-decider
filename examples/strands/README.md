@@ -11,7 +11,7 @@ AWS credentials with Bedrock access in your environment before you run the examp
 for the supported credential options.
 
 ```bash
-git clone https://github.com/strands-labs/strands-decider && cd strands-decider
+git clone https://github.com/strands-agents/strands-decider && cd strands-decider
 pip install -e . strands-agents
 strands-decider serve StrandsAgents/strands-decider-2B-qwen3.5-v1-2610 --port 8099
 
