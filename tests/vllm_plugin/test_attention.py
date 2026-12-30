@@ -65,7 +65,6 @@ class _Triton:
             max_seq_len=max(SEQ_LENS),
             seq_lens=torch.tensor(SEQ_LENS, dtype=torch.int32),
             block_table=torch.arange(len(SEQ_LENS)).view(-1, 1) * block_base,
-            slot_mapping=torch.zeros(n, dtype=torch.int64),
             seq_threshold_3D=0,
             num_par_softmax_segments=16,
             softmax_segm_output=torch.zeros(n, 1, 16, 1),

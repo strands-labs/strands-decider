@@ -395,7 +395,15 @@ class ManagedServer:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        timeout_s = float(lifecycle.get("health_timeout_s", 1800))
+        try:
+            self._wait_until_ready(started, float(lifecycle.get("health_timeout_s", 1800)))
+        except BaseException:  # Ctrl-C too: the server is in its own session and would outlive us
+            self.stop()
+            raise
+        return self.base_url
+
+    def _wait_until_ready(self, started: float, timeout_s: float) -> None:
+        assert self.process is not None and self.base_url is not None
         health = HTTPClient(
             self.base_url,
             timeout_s=min(self.environment.timeout_s, 10),
@@ -407,7 +415,7 @@ class ManagedServer:
                 )
             if health.health():
                 self.ready_seconds = time.monotonic() - started
-                return self.base_url
+                return
             time.sleep(1)
         raise TimeoutError(f"server did not become ready within {timeout_s}s; log: {self.log_path}")
 

@@ -36,6 +36,10 @@ def test_serve_vllm_invokes_server(monkeypatch, checkpoint):
             "4096",
             "--gpu-memory-utilization",
             "0.95",
+            "--tensor-parallel-size",
+            "2",
+            "--data-parallel-size",
+            "4",
             "--limit-concurrency",
             "64",
         ],
@@ -48,6 +52,8 @@ def test_serve_vllm_invokes_server(monkeypatch, checkpoint):
     assert ns.served_model_name == "my-model"
     assert ns.max_length == 4096
     assert ns.gpu_memory_utilization == 0.95
+    assert ns.tensor_parallel_size == 2
+    assert ns.data_parallel_size == 4
     assert ns.limit_concurrency == 64
 
 

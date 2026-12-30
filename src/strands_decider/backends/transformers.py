@@ -20,6 +20,7 @@ import transformers
 from transformers.utils import logging as hf_logging
 
 from ..core import RenderedImage
+from ..cpu_kernels import init_vml
 from .images import image_pixels, load_image_processor
 from .transformers_attention import StateCache, StateSplit, use_prefix_bidir
 
@@ -74,6 +75,7 @@ def load_backend(
         targets = device_map.values() if isinstance(device_map, dict) else [device_map]
         if all(str(t) in ("cpu", "disk") for t in targets):
             raise ValueError(f"device_map {device_map!r} puts the model on no GPU")
+    init_vml()
     config = transformers.AutoConfig.from_pretrained(path)
     if config.model_type not in _ARCHITECTURES:
         raise ValueError(f"{path}: not a Gemma 4 model checkpoint ({config.model_type!r})")

@@ -27,6 +27,20 @@ import torch.nn.functional as F
 _installed = False
 
 
+def init_vml() -> None:
+    """Make this process's first call into MKL's vector math library (VML) on one thread.
+
+    torch's x86 wheels compute cos, sin, exp and others with VML, which detects the CPU on its
+    first call. When that call runs on several threads, one of them can compute its whole chunk
+    with a reduced-accuracy kernel (pytorch/pytorch#188792), and the process's first forward
+    then differs slightly from every later one. A one-element call never starts other threads.
+
+    torch 2.16 makes such a call itself (pytorch/pytorch#207512): remove this function once the
+    torch floor in pyproject.toml is 2.16.
+    """
+    torch.ones(1).cos()
+
+
 def causal_conv1d_cpu(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,

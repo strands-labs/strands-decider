@@ -516,10 +516,9 @@ def test_server_routes_images(ckpt):
 
 
 # ---- the hidden-state engine (hidden_engine.py, without torch) ------------------------------
-# deploy/lambda runs it over llama.cpp. Here its backend is this module's vision model, one
-# plain full forward per question with positions left to transformers, so any difference from
-# VisionEngine is the hidden-state engine's: the grid sizing, the state layout, the window,
-# the head or the readouts.
+# Its backend here is this module's vision model, one plain full forward per question with
+# positions left to transformers, so any difference from VisionEngine is the hidden-state
+# engine's: the grid sizing, the state layout, the window, the head or the readouts.
 
 
 class TorchImageBackend:

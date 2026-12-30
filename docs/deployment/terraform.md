@@ -145,4 +145,4 @@ Rebuild the image and re-apply when the Decider version you serve changes.
   [Deploy with Terraform](https://strandsagents.com/docs/user-guide/sdk/deploy/deploy_to_terraform/)
 - No SDK Terraform module yet — the strands-decider repo ships CDK stacks
   for [SageMaker](sagemaker.md) and [Lambda](lambda.md). PRs welcome at
-  [github.com/strands-labs/strands-decider](https://github.com/strands-labs/strands-decider).
+  [github.com/strands-agents/strands-decider](https://github.com/strands-agents/strands-decider).

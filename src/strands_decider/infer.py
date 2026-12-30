@@ -272,9 +272,11 @@ class SystemOneEngine:
 
             install()
         elif str(self.cfg.device) == "cpu":
-            # The reference depthwise conv is slow on CPU (per channel without oneDNN); see cpu_kernels.
+            from .cpu_kernels import init_vml
             from .cpu_kernels import install as install_cpu
 
+            init_vml()
+            # The reference depthwise conv is slow on CPU (per channel without oneDNN); see cpu_kernels.
             install_cpu()
         if spans_gpus(model.torso):
             # Loaded with a device_map: the layers stay on their GPUs, the head joins the inputs.

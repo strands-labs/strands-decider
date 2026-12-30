@@ -43,6 +43,8 @@ def preprocess():
             model_config=SimpleNamespace(architectures=[architecture]),
             additional_config={},
             watermark_config=None,
+            lora_config=None,
+            aux_output_config=SimpleNamespace(object_key_prefix=None),
         )
         engine = SimpleNamespace(
             vllm_config=config,
