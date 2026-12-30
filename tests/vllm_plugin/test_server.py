@@ -254,3 +254,10 @@ def test_engine_failure_is_isolated_and_server_recovers(server, failure, status)
             assert set(response.json()) == {"detail", "error_id"}
         service.engine.fail = None
         assert client.post("/v1/systemone", json=TEXT).status_code == 200
+
+
+def test_the_body_limit_holds_the_largest_image_the_core_accepts():
+    from strands_decider.core.images import MAX_IMAGE_BYTES
+    from strands_decider.vllm import server as module
+
+    assert module._PER_IMAGE_BODY >= math.ceil(MAX_IMAGE_BYTES / 3) * 4

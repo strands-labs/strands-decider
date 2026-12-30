@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
 from vllm.exceptions import VLLMValidationError
 
+from strands_decider.core.images import MAX_IMAGE_BYTES
 from strands_decider.refusals import RequestRefused
 
 from .. import __version__
@@ -24,8 +25,8 @@ from .settings import Settings, settings
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 _TEXT_BODY = 2**20
-# core.MAX_IMAGE_BYTES before base64 is 16 MiB; base64 inflates it by 4/3. Reserve that per image.
-_PER_IMAGE_BODY = (16 * 2**20) * 4 // 3 + 1024
+# Base64 inflates an image by 4/3; reserve that per image, plus room for the JSON around it.
+_PER_IMAGE_BODY = MAX_IMAGE_BYTES * 4 // 3 + 1024
 _BODY_TIMEOUT = 30.0
 
 
