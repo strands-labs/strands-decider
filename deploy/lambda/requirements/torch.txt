@@ -2,4 +2,4 @@
 # libraries. Installed before convert.txt, by the Dockerfile's model stage and by
 # .github/workflows/llama-cpp-shim.yml.
 --index-url https://download.pytorch.org/whl/cpu
-torch==2.11.0
+torch==2.13.0
