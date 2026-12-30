@@ -109,7 +109,7 @@ Effect: every question of the same request produces an identical state digest, s
 
 `StrandsDeciderForConditionalGeneration` subclasses Gemma 4's vLLM model with a few swaps: it opts into Gemma's image processor (so vLLM can turn image inputs into vision-tower inputs), loads the vision + projector weights alongside text, and strips Gemma's sliding-window attention so attention is full over the whole sequence. 12B uses a different Gemma class we haven't subclassed, so `settings.py` refuses it at startup; use the transformers backend for 12B.
 
-The model installs a custom attention plan ("prefix-bidir split"). Normal decoders do causal attention everywhere — every position only sees the past. We need the state + image rows to attend bidirectionally (every state token sees every other state token), and the question/answer rows to stay causal. So for each step, we tag each row as `bidir` or `causal`, and the attention kernel runs twice per layer — once non-causally over the bidir rows, once causally over the causal rows — stitched back together.
+The model installs a custom attention plan ("prefix-bidir split"). Normal decoders attend causally: each position sees only the ones before it. This model was trained differently: state and image rows see the whole state, and question rows see the whole prompt, both in both directions. So each step splits its rows into `bidir` rows (any prompt with a state boundary S) and `causal` rows (a row without S, or a cached repeat that only computes the last token). The attention kernel then runs twice per layer, once non-causally over the bidir rows and once causally over the rest, and the results are stitched back together.
 
 ## 6. Readout (model, not core)
 
