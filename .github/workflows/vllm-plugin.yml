@@ -37,7 +37,7 @@ jobs:
     env:
       HF_HUB_OFFLINE: "1"
       SETUPTOOLS_SCM_PRETEND_VERSION_FOR_STRANDS_DECIDER: "0.4.1.dev1"
-      VLLM_CPU_WHEEL: "https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0%2Bcpu-cp38-abi3-manylinux_2_39_x86_64.whl#sha256=47fc0adfbbb00168d5a755b08a4b5fbde7e180c91c0a065221e7a253b8bbb5ff"
+      VLLM_CPU_WHEEL: "https://github.com/vllm-project/vllm/releases/download/v0.36.0/vllm-0.36.0%2Bcpu-cp311-abi3-manylinux_2_39_x86_64.whl#sha256=e1e801079127b367afb9404728bc55ad78134ad55d0e1b0c463f64e72e08f083"
       TORCH_CPU_INDEX: https://download.pytorch.org/whl/cpu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -46,7 +46,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: "3.11"
-      # Install vLLM's CPU wheel first; the [vllm] extra pins >=0.34,<0.35 and the CPU wheel
+      # Install vLLM's CPU wheel first; the [vllm] extra pins >=0.36,<0.37 and the CPU wheel
       # satisfies it without triggering a source build.
       - run: python -m pip install "vllm @ $VLLM_CPU_WHEEL" --extra-index-url "$TORCH_CPU_INDEX"
       - run: python -m pip install ".[vllm,dev]" pytest pytest-cov httpx --extra-index-url "$TORCH_CPU_INDEX"

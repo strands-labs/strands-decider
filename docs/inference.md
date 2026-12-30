@@ -121,7 +121,7 @@ of silently ignoring the setting.
 
 On Linux + NVIDIA, the `[vllm]` extra installs a second entry point,
 `strands-decider serve-vllm`, that runs the same checkpoint on stock
-vLLM 0.34 instead of the default `DecisionEngine` / transformers backend.
+vLLM 0.36 instead of the default `DecisionEngine` / transformers backend.
 The HTTP API is identical — same `POST /v1/systemone`, same response
 shape — so clients do not change.
 
