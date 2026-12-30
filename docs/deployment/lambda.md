@@ -5,7 +5,9 @@ The SDK's [`deploy/lambda/`](https://github.com/strands-labs/strands-decider/tre
 Decider (`StrandsAgents/strands-decider-E2B-gemma4-v2-2611`) baked in, its decoder and vision
 tower quantized to Q8_0 for [llama.cpp](https://github.com/ggml-org/llama.cpp), and creates one
 Lambda function behind an IAM-authenticated Function URL. Requests take seconds. The stack serves
-model checkpoints with a `decision_config.json`; v1 model checkpoints are not supported.
+model checkpoints with a `decision_config.json`; v1 model checkpoints are not supported. To
+serve a v1 model on Lambda, check out release `v0.5.0` (`git checkout v0.5.0`) and follow
+`deploy/lambda/README.md` there.
 
 - **When to pick it:** triage, moderation, routing queues, batch scoring,
   pre-action checks — decisions that can wait seconds, at volumes where a

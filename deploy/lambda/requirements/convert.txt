@@ -1,0 +1,16 @@
+# What the image build's model stage converts and checks a checkpoint with, beside torch.txt:
+# llama.cpp's convert_hf_to_gguf.py, scripts/build_artifact.py and scripts/shim_check.py. The
+# Dockerfile and .github/workflows/llama-cpp-shim.yml both install this file, so CI runs the shim
+# check with the versions the image converts with.
+numpy==2.5.4
+safetensors==0.8.0
+sentencepiece==0.2.1
+transformers==5.20.2
+protobuf>=4.21,<5
+pyyaml==6.0.3
+tqdm==4.70.1
+tokenizers==0.23.2
+pillow==13.0.0
+pydantic==2.14.3
+# An s3:// checkpoint's download (scripts/build_artifact.py).
+boto3==1.43.127

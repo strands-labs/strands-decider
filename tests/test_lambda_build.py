@@ -109,18 +109,28 @@ def test_a_checkpoint_with_another_digest_is_refused_before_conversion(
     assert not (tmp_path / "out").exists()  # refused before anything was converted
 
 
+@pytest.mark.parametrize(
+    ("config", "error", "match"),
+    [
+        # A v1 model checkpoint is named as one, with where to serve it instead.
+        ("strands_decider_config.json", SystemExit, r"is a v1 model checkpoint.*v0\.5\.0"),
+        (None, FileNotFoundError, r"decision_config\.json"),
+    ],
+)
 def test_a_checkpoint_without_a_decision_config_is_refused_before_conversion(
-    build_artifact, tmp_path, monkeypatch
+    build_artifact, tmp_path, monkeypatch, config, error, match
 ):
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
-    (ckpt / "strands_decider_config.json").write_text("{}")
+    (ckpt / "tokenizer.json").write_text("{}")
+    if config:
+        (ckpt / config).write_text("{}")
     llama = tmp_path / "llama"
     llama.mkdir()
     (llama / "LLAMA_CPP_REV").write_text("f" * 40 + "\n")
     argv = ["build_artifact.py", str(ckpt), str(tmp_path / "out"), "--llama-cpp", str(llama),
             "--quantize", "/bin/false", "--work", str(tmp_path)]  # fmt: skip
     monkeypatch.setattr(sys, "argv", argv)
-    with pytest.raises(FileNotFoundError, match=r"decision_config\.json"):
+    with pytest.raises(error, match=match):
         build_artifact.main()
     assert not (tmp_path / "out").exists()  # refused before anything was converted

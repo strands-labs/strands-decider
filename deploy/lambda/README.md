@@ -13,10 +13,22 @@ its base's multimodal layout and a token readout
 ([designs/architecture.md, The v2 token readout](../../designs/architecture.md#the-v2-token-readout)).
 The default is `StrandsAgents/strands-decider-E2B-gemma4-v2-2611`, which answers over text and
 images. E2B is the only size that fits, because E4B's text decoder alone fills the 10,240 MB
-function; the build refuses a converted model over 6 GB. v1 model checkpoints, which have a
-`strands_decider_config.json` instead, are not supported; serve them with
-[deploy/sagemaker](../sagemaker/README.md), [deploy/eks](../eks/README.md) (the 2B models) or
-[deploy/lambda-gpu](../lambda-gpu/README.md).
+function; the build refuses a converted model over 6 GB.
+
+> [!WARNING]
+> This deploy serves only v2 model checkpoints, which have a `decision_config.json`. v1 model
+> checkpoints, which have a `strands_decider_config.json` instead, are not supported, and their
+> build fails. To serve a v1 model checkpoint on Lambda, check out release `v0.5.0`, the last
+> release whose Lambda deploy serves v1 models (the 2B Qwen3.5 models only), and follow
+> `deploy/lambda/README.md` in that checkout:
+>
+> ```bash
+> git checkout v0.5.0
+> cd deploy/lambda
+> ```
+>
+> You can also serve v1 models with [deploy/sagemaker](../sagemaker/README.md),
+> [deploy/eks](../eks/README.md) (the 2B models) or [deploy/lambda-gpu](../lambda-gpu/README.md).
 
 The package's torch-free core ([src/strands_decider/core](../../src/strands_decider/core)) renders,
 checks and reads each request. The decoder and the base model's vision tower run in
@@ -268,7 +280,12 @@ with a mean absolute probability difference of 0.0104.
   state followed by 137 questions (16,366 tokens), took 546 to 557 s there. The same state with
   121 questions of another type (16,327 tokens) took 499 s on Graviton3. A 24,576-token version of
   the 137-question request, in a build with the f16 vision tower, ran past the timeout on
-  Graviton2. No request with a state longer than about 8,000 tokens has been timed.
+  Graviton2. A text state of 15,888 tokens with one question, the longest state the limit allows
+  but for the question, took 333 s on Graviton3 (329 s of it the state), and raised Max Memory
+  Used to 9,213 MB, 1 GB under the function's 10,240 MB: llama.cpp decodes the whole state in one
+  batch, so its buffers grow with the state. It has not been timed on Graviton2, where the other
+  requests ran about 1.3 to 1.5 times as long. A limit above the default, or `0`, allows a longer
+  state, which may run the environment out of memory as well as past the timeout.
 - Every limit is checked before any image is decoded or any token is run. Through the Function
   URL, an invalid request, one over a limit, or one with an image that cannot be read gets a 422
   that says why, and a failure in the function gets a 500. A direct invocation fails with a

@@ -36,6 +36,8 @@ _DEFAULT_MAX_REQUEST_TOKENS = 16384
 def _load() -> Model:
     raw = os.environ.get("DECIDER_MAX_REQUEST_TOKENS", "")
     limit = int(raw) if raw else _DEFAULT_MAX_REQUEST_TOKENS
+    if limit < 0:  # checked before the model loads, so a misconfiguration fails at once
+        raise ValueError(f"DECIDER_MAX_REQUEST_TOKENS must be 0 (no limit) or more, not {limit}")
     return Model(_MODEL_DIR, limit or None)
 
 

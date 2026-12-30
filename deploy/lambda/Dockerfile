@@ -30,11 +30,9 @@ FROM ${BASE} AS model
 # llama-quantize, like ggml's CPU backend everywhere, uses OpenMP; the base image has no libgomp.
 RUN dnf -y install libgomp && dnf clean all
 ENV PIP_NO_CACHE_DIR=1 HF_HOME=/tmp/hf
-# The versions this image was tested with; torch from its CPU index, which has no CUDA libraries.
-RUN pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu \
-    && pip install numpy==2.5.4 safetensors==0.8.0 sentencepiece==0.2.1 transformers==5.20.2 \
-      "protobuf>=4.21,<5" pyyaml==6.0.3 tqdm==4.70.1 tokenizers==0.23.2 pillow==13.0.0 \
-      pydantic==2.14.3 boto3==1.43.127
+# The versions this image was tested with (requirements/), which the shim workflow installs too.
+COPY deploy/lambda/requirements /tmp/requirements
+RUN pip install -r /tmp/requirements/torch.txt && pip install -r /tmp/requirements/convert.txt
 COPY --from=llama /llama /llama
 COPY --from=llama /build/bin/llama-quantize /usr/local/bin/
 COPY --from=llama /build/libdecider.so /opt/libdecider.so
@@ -64,15 +62,14 @@ RUN dnf -y install libgomp && dnf clean all
 COPY --from=model /model /opt/model
 COPY pyproject.toml README.md LICENSE /tmp/strands-decider/
 COPY src /tmp/strands-decider/src
-# What the core and the backend import (pydantic checks requests, Pillow reads and decodes
-# images, safetensors reads the readout), then the package without its dependencies, which
-# include torch.
+# What the core and the backend import (requirements/function.txt), then the package without
+# its dependencies, which include torch.
 ENV PIP_NO_CACHE_DIR=1
-RUN pip install --target "${LAMBDA_TASK_ROOT}" numpy==2.5.4 tokenizers==0.23.2 pillow==13.0.0 \
-      pydantic==2.14.3 safetensors==0.8.0 \
+COPY deploy/lambda/requirements/function.txt /tmp/requirements.txt
+RUN pip install --target "${LAMBDA_TASK_ROOT}" -r /tmp/requirements.txt \
     && SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0+lambda pip install --target "${LAMBDA_TASK_ROOT}" \
       --no-deps /tmp/strands-decider \
-    && rm -rf /tmp/strands-decider
+    && rm -rf /tmp/strands-decider /tmp/requirements.txt
 COPY --from=llama /build/libdecider.so ${LAMBDA_TASK_ROOT}/
 COPY deploy/lambda/function/handler.py deploy/lambda/function/model.py ${LAMBDA_TASK_ROOT}/
 # numpy's OpenBLAS would start a thread per core beside llama's OpenMP threads.

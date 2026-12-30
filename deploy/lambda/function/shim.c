@@ -247,7 +247,9 @@ const char * sd_forward(void * handle, const int * state_ids, int n_state, int i
     for (int i = 0; i < n_q; i++) {
         if (q_lens[i] > longest) longest = q_lens[i];
     }
-    // A non-causal decode must fit one ubatch, so the ubatch holds the whole state.
+    // A non-causal decode must fit one ubatch, so the ubatch holds the whole state, and llama.cpp's
+    // compute buffers grow with it. The caller's request limit bounds the state: a 15,888-token
+    // state peaked at 9,213 MB of the function's 10,240 (README.md, Limits).
     const int  n_batch = n_state > longest ? n_state : longest;
     sd_capture cap     = { NULL, h->n_embd, 0 };
 
