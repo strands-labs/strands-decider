@@ -1,0 +1,8 @@
+# What the Lambda function imports beside the package, which the Dockerfile installs without its
+# dependencies (torch among them): pydantic checks requests, Pillow reads and decodes images,
+# safetensors reads the readout, tokenizers the tokenizer.
+numpy==2.5.4
+tokenizers==0.23.2
+pillow==13.0.0
+pydantic==2.14.3
+safetensors==0.8.0

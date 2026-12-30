@@ -43,6 +43,14 @@ _QUANT = "Q8_0"
 # a request's state within Lambda's 10,240 MB.
 _MAX_BYTES = 6_000_000_000
 _FILES = ("readout.safetensors", "decision_config.json", "tokenizer.json")
+# A v1 model checkpoint's config (strands_decider.modeling), which this build does not serve.
+_V1_CONFIG = "strands_decider_config.json"
+V1_REFUSED = (
+    "is a v1 model checkpoint (it has a strands_decider_config.json and no decision_config.json). "
+    "This Lambda deploy serves only v2 model checkpoints. To serve a v1 model on Lambda, check out "
+    "release v0.5.0 and follow deploy/lambda/README.md there, or serve it with deploy/sagemaker, "
+    "deploy/eks or deploy/lambda-gpu."
+)
 
 
 def fetch(checkpoint: str, revision: str | None, work: Path) -> tuple[Path, str | None]:
@@ -113,6 +121,8 @@ def manifest_digest(ckpt: Path) -> str:
 
 def _check(ckpt: Path) -> DecisionConfig:
     """The checkpoint's decision config, with its other files loaded as the function loads them."""
+    if not (ckpt / "decision_config.json").exists() and (ckpt / _V1_CONFIG).exists():
+        raise SystemExit(f"{ckpt} {V1_REFUSED}")
     config = DecisionConfig.load(ckpt)
     load_readout(ckpt)
     load_tokenizer(ckpt)

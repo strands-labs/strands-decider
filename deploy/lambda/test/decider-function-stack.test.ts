@@ -6,16 +6,20 @@ import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { App } from "aws-cdk-lib";
-import { Match, Template } from "aws-cdk-lib/assertions";
-import { DeciderFunctionStack, parseS3Checkpoint, stackNameFor } from "../lib/decider-function-stack";
+import { Annotations, Match, Template } from "aws-cdk-lib/assertions";
+import { DeciderFunctionStack, parseS3Checkpoint, stackNameFor, V2_ONLY } from "../lib/decider-function-stack";
 
 const ENV = { account: "123456789012", region: "us-east-1" };
 const CDK_JSON = JSON.parse(readFileSync(path.join(__dirname, "..", "cdk.json"), "utf8")).context;
 
 /** The stack, with `context` over cdk.json's. */
-function synth(context: Record<string, unknown>): Template {
+function stack(context: Record<string, unknown>): DeciderFunctionStack {
   const app = new App({ context: { ...CDK_JSON, ...context } });
-  return Template.fromStack(new DeciderFunctionStack(app, "decider-test", { env: ENV }));
+  return new DeciderFunctionStack(app, "decider-test", { env: ENV });
+}
+
+function synth(context: Record<string, unknown>): Template {
+  return Template.fromStack(stack(context));
 }
 
 const S3 = { model: "s3://my-bucket/models/e2b/" };
@@ -113,4 +117,18 @@ test("a stack is named after its model, and checkpoints of one name in different
   assert.equal(stackNameFor("s3://b1/teamA/e2b"), a);
   assert.match(stackNameFor("s3://b1/ckpts/20261101/"), /^model-20261101-[0-9a-f]{8}-lambda$/);
   assert.throws(() => stackNameFor(""), /set the model/);
+});
+
+test("a model whose name does not say v2 gets a warning at synth that v1 is not served", () => {
+  const warnings = (model: string) =>
+    Annotations.fromStack(stack({ model })).findWarning("*", Match.stringLikeRegexp("serves only v2"));
+  assert.equal(warnings(CDK_JSON.model).length, 0);
+  assert.equal(warnings("StrandsAgents/strands-decider-E2B-gemma4-v2-2611").length, 0);
+  assert.equal(warnings("s3://my-bucket/models/e2b-v2/").length, 0);
+  for (const model of ["StrandsAgents/strands-decider-E2B-gemma4-v1-2610", "s3://my-bucket/models/e2b/"]) {
+    const found = warnings(model);
+    assert.equal(found.length, 1, model);
+    assert.match(String(found[0].entry.data), /v0\.5\.0/);
+  }
+  assert.match(V2_ONLY, /decision_config\.json/);
 });

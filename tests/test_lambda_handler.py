@@ -245,6 +245,13 @@ def test_health_and_the_request_limit_which_fails_closed(load, value, limit):
     )
 
 
+@pytest.mark.parametrize("value", ["-1", "-5"])
+def test_a_negative_request_limit_fails_the_load(load, value):
+    with pytest.raises(ValueError, match="0 \\(no limit\\) or more"):
+        load(DECIDER_MAX_REQUEST_TOKENS=value)
+    assert not load.backends  # refused before the model loads
+
+
 def test_an_on_demand_load_answers_once_ready_and_exits_if_it_fails(load, tmp_path, monkeypatch):
     handler = load(AWS_LAMBDA_INITIALIZATION_TYPE="on-demand")
     assert handler.handler(url_event("POST", "/v1/systemone", REQUEST), None)["statusCode"] == 200

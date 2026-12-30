@@ -1,5 +1,6 @@
 import * as path from "path";
 import {
+  Annotations,
   CfnOutput,
   CustomResource,
   Duration,
@@ -19,6 +20,12 @@ import { ContainerImageBuild } from "@cdklabs/deploy-time-build";
 import { createHash } from "crypto";
 
 const MODEL_NEEDED = "set the model: -c model=<Hub id, or s3://bucket/prefix/>";
+// Shown at synth for a model whose name does not say it is v2: a v1 checkpoint only fails once the
+// image build has fetched it, minutes into `cdk deploy`.
+export const V2_ONLY =
+  "deploy/lambda serves only v2 model checkpoints, which have a decision_config.json. A v1 " +
+  "checkpoint (a strands_decider_config.json) fails the image build. To serve a v1 model on " +
+  "Lambda, check out release v0.5.0 and follow deploy/lambda/README.md there.";
 
 /**
  * The stack name for a model: its name, lowercased, with every character other than a letter,
@@ -73,6 +80,7 @@ const ASSET_EXCLUDE = [
   "!deploy/lambda/Dockerfile",
   "!deploy/lambda/LLAMA_CPP_REV",
   "!deploy/lambda/patches/",
+  "!deploy/lambda/requirements/",
   "!deploy/lambda/function/",
   "!deploy/lambda/scripts/",
   "**/__pycache__",
@@ -94,6 +102,9 @@ export class DeciderFunctionStack extends Stack {
     const model = String(ctx("model") ?? "");
     if (!model) throw new Error(MODEL_NEEDED);
     const s3 = parseS3Checkpoint(model);
+    if (!/v2/i.test(model.replace(/\/+$/, "").split("/").pop() ?? "")) {
+      Annotations.of(this).addWarningV2("strands-decider:v2-only", `${model}: ${V2_ONLY}`);
+    }
     const digest = String(ctx("model_digest"));
     if (digest && !/^[0-9a-f]{64}$/.test(digest)) throw new Error(`model_digest must be a sha256, not ${digest}`);
     // The default keeps the slowest request measured within the function's timeout, and a larger
