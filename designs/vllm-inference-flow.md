@@ -34,11 +34,11 @@ flowchart LR
 
         subgraph vllm[vLLM core]
             direction TB
-            sched[Continuous scheduler<br/>+ paged KV cache<br/>+ prefix caching]
             mm[Gemma4 multimodal processor<br/>do_resize=False]
+            sched[Continuous scheduler<br/>+ paged KV cache<br/>+ prefix caching]
             dec[[Gemma 4 decoder forward pass<br/>vision tower + projector + text]]
-            sched --> mm
-            mm --> dec
+            mm --> sched
+            sched --> dec
         end
 
         subgraph plugin[strands-decider plugin hooks]
@@ -50,7 +50,7 @@ flowchart LR
 
         render -->|RenderedRequest| shape
         pix -->|PIL images| shape
-        qn -->|AsyncLLM.generate| sched
+        qn -->|AsyncLLM.generate| mm
         dec -->|logprobs on codes| qn
         qn -->|probabilities + cached tokens| read
 
