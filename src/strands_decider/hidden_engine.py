@@ -1,11 +1,11 @@
 """A System One engine that runs without torch: a backend runs the torso, numpy the head.
 
 `SystemOneEngine` runs the whole model in torch. `HiddenStateEngine` gets the torso's final
-hidden states from a backend, such as llama.cpp on AWS Lambda, and does everything else
-itself, with the same code as `SystemOneEngine`: it renders the prompts, fits them to the
-window and reads the answers with the functions in prompting.py, and runs the same pointer
-head, with the same weights, in numpy. It imports neither torch nor transformers.
-tests/test_hidden_engine.py checks that the two engines give the same answers.
+hidden states from a backend and does everything else itself, with the same code as
+`SystemOneEngine`: it renders the prompts, fits them to the window and reads the answers with
+the functions in prompting.py, and runs the same pointer head, with the same weights, in numpy.
+It imports neither torch nor transformers. tests/test_hidden_engine.py checks that the two
+engines give the same answers.
 
 The engine asks the backend only for the hidden states the head reads: at each option's
 last token, and at the question's last token, `<answer>`.

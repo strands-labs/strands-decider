@@ -5,6 +5,8 @@
 !README.md
 !LICENSE
 !src/
+!deploy/lambda/LLAMA_CPP_REV
+!deploy/lambda/patches/
 !deploy/lambda/function/
 !deploy/lambda/scripts/
 **/__pycache__

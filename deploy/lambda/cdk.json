@@ -1,13 +1,9 @@
 {
   "app": "npx tsx bin/cdk-app.ts",
   "context": {
-    "model": "StrandsAgents/strands-decider-2B-qwen3.5-v1-2610",
+    "model": "StrandsAgents/strands-decider-E2B-gemma4-v2-2611",
     "model_revision": "main",
-    "snapstart": false,
-    "vision": false,
-    "image_long_side": 448,
-    "decoder_precision": "q8_0",
-    "vision_precision": "f16",
-    "max_request_tokens": 24576
+    "model_digest": "",
+    "max_request_tokens": 16384
   }
 }
