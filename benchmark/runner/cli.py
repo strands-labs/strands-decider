@@ -16,6 +16,7 @@ from benchmark.runner.config import (
     environment_runs_dir,
     load_environment,
     model_slug,
+    tokenizer_id,
 )
 from benchmark.runner.core import BenchmarkRunner, git_metadata, machine_metadata
 from benchmark.runner.reporting import (
@@ -142,7 +143,7 @@ def _run(args: argparse.Namespace) -> int:
                 },
                 "model": {
                     "id": model,
-                    "tokenizer": summary.get("health", {}).get("checkpoint") or model,
+                    "tokenizer": tokenizer_id(summary.get("health", {}).get("checkpoint"), model),
                     "health": summary.get("health"),
                 },
                 "measurement": measurement,
