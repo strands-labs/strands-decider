@@ -63,11 +63,12 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.utils.checkpoint
+import transformers
 import typer
 from safetensors.torch import save_file
 
 from strands_decider import core
-from strands_decider.modeling import StrandsDeciderModel
+from strands_decider.modeling import GEMMA4_CLASSES, StrandsDeciderModel
 from strands_decider.quant import cptc, hadamard, rounding
 from strands_decider.quant.runtime import (
     CONFIG_FILE,
@@ -104,16 +105,27 @@ def _block(name: str) -> int:
     return int(name.split(".")[1])
 
 
-def used_linears(model: StrandsDeciderModel) -> dict[str, nn.Linear]:
+def used_linears(torso: nn.Module) -> dict[str, nn.Linear]:
     """The decoder linears the torso built. A KV-shared layer of Gemma 4 builds no k_proj or
     v_proj (transformers 5.27); one that held them but never ran them would be left out too."""
     out = {}
-    for name, lin in decoder_linears(model.torso).items():
-        parent = model.torso.get_submodule(name.rpartition(".")[0])
+    for name, lin in decoder_linears(torso).items():
+        parent = torso.get_submodule(name.rpartition(".")[0])
         if getattr(parent, "is_kv_shared_layer", False) and name.endswith(("k_proj", "v_proj")):
             continue
         out[name] = lin
     return out
+
+
+def source_linears(source: str) -> dict[str, nn.Linear]:
+    """`used_linears` of checkpoint `source`, by the class that loads it but on the meta device:
+    names, shapes and biases, without its weights."""
+    config = transformers.AutoConfig.from_pretrained(source)
+    if config.model_type not in GEMMA4_CLASSES:
+        raise typer.BadParameter(f"{source} is not a Gemma 4 checkpoint ({config.model_type!r})")
+    with torch.device("meta"):
+        model = getattr(transformers, GEMMA4_CLASSES[config.model_type])(config)
+    return used_linears(model.model.language_model)
 
 
 def admit_output(out: str, *sources: str) -> None:
@@ -388,7 +400,7 @@ def hessians_cmd(
     model = load(checkpoint, device)
     for p in model.parameters():
         p.requires_grad_(False)
-    layers = {k: v for k, v in used_linears(model).items() if first <= _block(k) < last}
+    layers = {k: v for k, v in used_linears(model.torso).items() if first <= _block(k) < last}
     _admit_layers(layers)
     for lin in layers.values():  # the hooks need a graph through every layer's input
         lin.weight.requires_grad_(True)
@@ -628,7 +640,7 @@ def cptc_cmd(
     digest = source_digest(checkpoint)
     hs = None if hessians is None else Hessians(hessians, digest)
     model = load(checkpoint, device)
-    every = used_linears(model)
+    every = used_linears(model.torso)
     skips = _matcher("--skip", skip, every)
     _matcher("--bits-of", ",".join(overrides), every)
     layers = {n: m for n, m in every.items() if first <= _block(n) < last}
@@ -778,18 +790,32 @@ def _join(
     out: str, source: str, parts: list[tuple[str, dict[str, Any], list[str]]], **extra: Any
 ) -> None:
     """Publish the named layers of each (path, quant.json) as one checkpoint. The inputs passed
-    `_same_run`: they agree on the source and on the table of each K."""
+    `_same_run`: they agree on the source and on the table of each K. Each must hold layers that
+    `source` has, in the shapes it has them: an input's own tensors do not vouch for that."""
     from safetensors import safe_open
 
     names = [n for _, _, take in parts for n in take]
     if not names:
         raise typer.BadParameter("no decoder layer is left quantized")
-    tensors: dict[str, torch.Tensor] = {}
+    layers = source_linears(source)
     for path, _, take in parts:
+        if unknown := [n for n in take if n not in layers]:
+            raise typer.BadParameter(
+                f"{path} holds layers that {source} does not have to quantize: {unknown[:5]}"
+            )
+    layers = {n: layers[n] for n in names}
+    _admit_layers(layers)
+    shapes = _shapes(layers)
+    tensors: dict[str, torch.Tensor] = {}
+    for path, c, take in parts:
+        wanted = [f"{n}.{suffix}" for n in take for suffix in ("words", "s_in", "s_out", "scale")]
         with safe_open(os.path.join(path, QUANT_DIR, WEIGHTS_FILE), framework="pt") as f:
-            for n in take:
-                for suffix in ("words", "s_in", "s_out", "scale"):
-                    tensors[f"{n}.{suffix}"] = f.get_tensor(f"{n}.{suffix}")
+            held = set(f.keys())
+            tensors |= {k: f.get_tensor(k) for k in wanted if k in held}
+        try:
+            check({**c, "layers": take}, tensors, shapes, path)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
     code_of = {n: c["code_of"][n] for _, c, take in parts for n in take}
     used = set(code_of.values())
     config = {
@@ -804,7 +830,6 @@ def _join(
         "source": os.path.abspath(source),
         **extra,
     }
-    shapes = {n: (tensors[f"{n}.s_out"].numel(), tensors[f"{n}.s_in"].numel()) for n in names}
     publish(source, out, config, tensors, shapes)
 
 
@@ -901,7 +926,7 @@ def gptq_cmd(
         raise typer.BadParameter(f"--group divides 128, the rounding block; {group} does not")
     digest = source_digest(checkpoint)
     model = load(checkpoint, device)
-    layers = used_linears(model)
+    layers = used_linears(model.torso)
     _admit_layers(layers)
     shapes = _shapes(layers)
     if odd := [n for n, (_, cols) in shapes.items() if cols % group or cols % 2]:
@@ -944,7 +969,7 @@ def fp8_cmd(
     """FP8 (torchao Float8WeightOnlyConfig, per-row scales), applied at load: no stored form."""
     admit_output(out, checkpoint)
     digest = source_digest(checkpoint)
-    layers = used_linears(load(checkpoint, device))
+    layers = used_linears(load(checkpoint, device).torso)
     _admit_layers(layers)
     config = {
         "format": "fp8",

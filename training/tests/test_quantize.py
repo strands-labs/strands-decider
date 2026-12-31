@@ -115,7 +115,7 @@ def test_used_linears_leave_out_what_kv_shared_layers_lack(checkpoint):
     # Quantizing keeps the per-layer embedding table off the GPU; the default load does not.
     assert isinstance(control.torso.embed_tokens_per_layer, HostEmbedding)
     assert not isinstance(model.torso.embed_tokens_per_layer, HostEmbedding)
-    used = quantize.used_linears(model)
+    used = quantize.used_linears(model.torso)
     assert used == runtime.decoder_linears(model.torso)
     for i in (2, 3):  # KV-shared: transformers builds no k_proj or v_proj
         assert f"layers.{i}.self_attn.q_proj" in used
@@ -484,6 +484,104 @@ def test_shards_merge_only_with_one_table_per_k(checkpoint, shard, tmp_path):
     for path, i in ((shard, 0), (k3, 1), (same, 2)):
         name = f"layers.{i}.self_attn.q_proj"
         assert torch.equal(_weight(merged, name), _weight(path, name))
+
+
+def test_the_source_topology_is_the_loaded_models(checkpoint):
+    loaded = quantize.used_linears(StrandsDeciderModel.load(checkpoint).torso)
+    built = quantize.source_linears(checkpoint)
+    assert quantize._shapes(built) == quantize._shapes(loaded)
+    assert all(lin.weight.is_meta for lin in built.values())
+
+
+def _altered(shard, to, *, rename=None, resize=None):
+    """A copy of `shard` whose first layer is stored under another name, or in `resize`, another
+    [m, n]: whole and consistent with itself, only not with the source."""
+    from safetensors.torch import load_file
+
+    shutil.copytree(shard, to, symlinks=True)
+    config, weights = runtime.read_config(shard), to / "quant" / "weights.safetensors"
+    tensors = load_file(weights)
+    old = config["layers"][0]
+    new = rename or old
+    config["layers"][0] = new
+    for field in ("code_of", "layer_error"):
+        config[field][new] = config[field].pop(old)
+    form = {s: tensors.pop(f"{old}.{s}") for s in ("words", "s_in", "s_out", "scale")}
+    if resize:
+        m, n = resize
+        form["words"] = torch.zeros(m * n // 256, form["words"].shape[1], dtype=torch.int32)
+        form["s_out"], form["s_in"] = (torch.ones(d, dtype=torch.int8) for d in (m, n))
+    tensors |= {f"{new}.{s}": t for s, t in form.items()}
+    save_file(tensors, weights)
+    (to / "quant" / "quant.json").write_text(json.dumps(config))
+    runtime.check(
+        config,
+        tensors,
+        {
+            n: (tensors[f"{n}.s_out"].numel(), tensors[f"{n}.s_in"].numel())
+            for n in config["layers"]
+        },
+        str(to),
+    )
+    return str(to)
+
+
+@pytest.mark.parametrize("command", ["merge", "mix", "mix --other"])
+def test_layers_that_the_source_does_not_have_are_not_joined(command, checkpoint, shard, tmp_path):
+    m, n = quantize._shapes(quantize.source_linears(checkpoint))[
+        runtime.read_config(shard)["layers"][0]
+    ]
+    bad = {
+        "absent": (dict(rename="layers.999.self_attn.q_proj"), "does not have to quantize"),
+        # KV-shared: the checkpoint file holds this matrix, the model builds no such layer.
+        "shared": (dict(rename="layers.2.self_attn.k_proj"), "does not have to quantize"),
+        "norm": (dict(rename="layers.0.input_layernorm"), "does not have to quantize"),
+        "wider": (dict(resize=(m, 2 * n)), "not torch.int32"),
+        "turned": (dict(resize=(n, m)), "s_in is"),  # as many tiles, so only the signs tell
+    }
+    out = str(tmp_path / "out")
+
+    def args(path, base):
+        if command == "merge":
+            return ["merge", out, path]
+        if command == "mix":
+            return ["mix", out, path]
+        return ["mix", out, base, "--other", path, "--take", runtime.read_config(path)["layers"][0]]
+
+    for name, (change, why) in bad.items():
+        path = _altered(shard, tmp_path / name, **change)
+        # `--take` names layers of the base, so a renamed one is in both.
+        _refused(why, out, *args(path, base=path if "rename" in change else shard))
+    _made(*args(shard, base=shard))
+    layer = runtime.read_config(shard)["layers"][0]
+    assert torch.equal(_weight(out, layer), _weight(shard, layer))
+
+
+def test_a_shard_that_lacks_a_tensor_is_not_joined(shard, tmp_path):
+    from safetensors.torch import load_file
+
+    cut = tmp_path / "cut"
+    shutil.copytree(shard, cut, symlinks=True)
+    tensors = load_file(cut / "quant" / "weights.safetensors")
+    name = runtime.read_config(shard)["layers"][0]
+    del tensors[f"{name}.scale"]
+    save_file(tensors, cut / "quant" / "weights.safetensors")
+    out = str(tmp_path / "out")
+    _refused(f"{name}.scale is not stored", out, "merge", out, str(cut))
+
+
+@pytest.mark.parametrize("key", ["init_from", "base_model"])
+def test_training_does_not_start_from_a_quantized_checkpoint(key, shard, tmp_path, monkeypatch):
+    """It would train on the original weights that the quantized checkpoint links to."""
+    import training.train as T
+
+    def no_load(*args, **kwargs):
+        raise AssertionError("the base loaded before the checkpoint was admitted")
+
+    monkeypatch.setattr(StrandsDeciderModel, "from_pretrained_base", no_load)
+    config = T.TrainConfig(**{key: shard}, output_dir=str(tmp_path / "run"))
+    with pytest.raises(ValueError, match="has a quant/ folder"):
+        T.train(config)
 
 
 def _with_other_readout(source, to):

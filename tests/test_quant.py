@@ -378,6 +378,14 @@ def test_apply_installs_the_quantized_decoder_layers(code, tmp_path):
         assert torch.allclose(got, want, atol=1e-4), mode
 
 
+def test_a_quant_folder_without_its_config_is_not_an_unquantized_checkpoint(tmp_path):
+    assert not runtime.is_quantized(str(tmp_path))
+    (tmp_path / "quant").mkdir()
+    assert runtime.is_quantized(str(tmp_path))
+    with pytest.raises(FileNotFoundError, match=r"quant\.json"):
+        runtime.apply(torch.nn.Module(), str(tmp_path))
+
+
 def test_apply_refuses_layers_the_torso_lacks(tmp_path):
     os.makedirs(tmp_path / "quant")
     (tmp_path / "quant" / "quant.json").write_text(

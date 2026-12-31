@@ -197,6 +197,8 @@ The vLLM path has its own flag surface; it does not share `--device`,
 What is not a flag yet:
 
 - No `--device` — vLLM picks the one CUDA device it sees.
+- No checkpoint from `training.quantize` (one with a `quant/` folder): it is
+  refused at startup. Serve it with `strands-decider serve`.
 
 ### GPUs
 

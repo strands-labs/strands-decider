@@ -47,7 +47,18 @@ TILE = 16
 
 
 def is_quantized(path: str) -> bool:
-    return os.path.isfile(os.path.join(path, QUANT_DIR, CONFIG_FILE))
+    """Whether checkpoint directory `path` has a `quant/` folder. One without its quant.json is a
+    broken copy, which `read_config` reports, not an unquantized checkpoint."""
+    return os.path.isdir(os.path.join(path, QUANT_DIR))
+
+
+def unread(checkpoint: str, reader: str) -> str:
+    """Why `reader`, which loads only a checkpoint's own weights, refuses a quantized one."""
+    return (
+        f"{checkpoint} has a {QUANT_DIR}/ folder (training.quantize), which {reader} does not read: "
+        "it would use the original weights with the temperature fitted for the quantized ones. Use "
+        "the checkpoint that this one was made from; `strands-decider serve` reads this one"
+    )
 
 
 def read_config(path: str) -> dict[str, Any]:

@@ -49,7 +49,7 @@ python -m evaluation.quant_bench run <variant> --device cuda --batch-size 16 --w
 
 `--write-temperature` changes the variant's own `decision_config.json`, which is a copy, and not the source; don't pass it for the bf16 control. Without it the variant still loads at its source's temperature, not the one that its scores after the refit used. `temperature.installed` in `result.json` says which one the checkpoint loads at. `quant_bench compare bf16-r1 <out>` adds paired differences and KL(bf16 ‖ variant). Test layer exclusions, mixed bit widths or refit size only as separately logged variants under the same bounds.
 
-`StrandsDeciderModel.load(path)` installs `quant/` layers in the merged model and answers at the temperature in `decision_config.json`. `strands-decider serve <path>` loads the same format. The PyTorch `per-forward` path stores packed codes and temporarily decodes each weight during its forward; `quant_mode="dequantized"` materializes bf16 weights at load. On CUDA the CPTC decode is one compiled kernel per layer; the products are PyTorch's own. `quant_disk_bytes` counts the packed weights file only: these checkpoint directories **also need the linked original model files**. It is not a standalone footprint or a measurement of GPU savings. Serving latency is p50/p95 across 30 single-case requests after three warm-ups, separate from batched evaluation throughput.
+`StrandsDeciderModel.load(path)` installs `quant/` layers in the merged model and answers at the temperature in `decision_config.json`. `strands-decider serve <path>` loads the same format. What reads only a checkpoint's own weights refuses a directory with a `quant/` folder, because it would pair the original weights with the refitted temperature: `serve-vllm`, the `deploy/lambda` build, and training (`init_from`, `base_model`). The PyTorch `per-forward` path stores packed codes and temporarily decodes each weight during its forward; `quant_mode="dequantized"` materializes bf16 weights at load. On CUDA the CPTC decode is one compiled kernel per layer; the products are PyTorch's own. `quant_disk_bytes` counts the packed weights file only: these checkpoint directories **also need the linked original model files**. It is not a standalone footprint or a measurement of GPU savings. Serving latency is p50/p95 across 30 single-case requests after three warm-ups, separate from batched evaluation throughput.
 
 ## E4B results log
 
@@ -103,7 +103,7 @@ CPTC 3-bit missed the accuracy floor, so each refinement was tried under the sam
 
 `training.quantize mix` makes the mixes and exclusions from the finished 3-bit and 4-bit checkpoints without encoding again. A layer's codes depend only on its own weights, Hessians, table and signs, so the result is what `cptc --bits-of` and `--skip` write; a test checks that they are bit-identical. A mix has the source's temperature, whatever its inputs were calibrated to, so it has to be calibrated itself.
 
-A source checkpoint is known by its content. If it has moved since the encoding, as from a cloud host, pass `--source <its directory now>`; a checkpoint with any other weights, readout or settings is refused. The digest that this compares reads the whole source, 16 GB for E4B.
+`merge` and `mix` check each layer's name and shape against the source model, not only against the input's own files. A source checkpoint is known by its content. If it has moved since the encoding, as from a cloud host, pass `--source <its directory now>`; a checkpoint with any other weights, readout or settings is refused. The digest that this compares reads the whole source, 16 GB for E4B.
 
 ### Making the retained variant
 
@@ -129,7 +129,15 @@ python -m evaluation.quant_bench run cptc-mix --batch-size 16 --reuse-decoded --
 
 For the 10-block mix, take blocks 10 to 19. For the smallest variant that passes, collect the Hessians with `--n 2048`, encode at 3 bits only and skip the mix.
 
-The last two rows of the results table are this last command on the finished mix, without `--reuse-decoded`, which gives the same scores.
+The last two rows of the results table are the finished mix scored without `--reuse-decoded`, which gives the same scores. Each run fits its own copy of the mix, because `--write-temperature` changes the temperature that the scores before the refit use. `mix` makes a copy at the source's 1.405 without encoding again, and `--out` must be new:
+
+```bash
+TAKE="$(for b in $(seq 2 21) 25; do printf 'layers.%d.,' $b; done)"
+python -m training.quantize mix fused cptc3 --other cptc4 --take "$TAKE"
+python -m evaluation.quant_bench run fused --batch-size 16 --write-temperature --out fused-result
+python -m training.quantize mix fused-host cptc3 --other cptc4 --take "$TAKE"
+python -m evaluation.quant_bench run fused-host --batch-size 16 --host-embeddings --write-temperature --out fused-host-result
+```
 
 ### Memory below 8 GiB
 

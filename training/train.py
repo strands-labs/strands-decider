@@ -27,7 +27,7 @@ import torch
 import typer
 from torch.utils.data import DataLoader, Dataset
 
-from strands_decider import core
+from strands_decider import core, quant
 from strands_decider.decision import is_model_checkpoint
 from strands_decider.modeling import (
     HEAD_TYPES,
@@ -616,6 +616,9 @@ def train(cfg: TrainConfig) -> str:
     readout_from = None
     if cfg.init_from and is_model_checkpoint(cfg.init_from):
         readout_from = _init_from_model_checkpoint(cfg)
+    start = readout_from or cfg.base_model
+    if quant.is_quantized(start):
+        raise ValueError(quant.unread(start, "training"))
     if cfg.init_from and not readout_from:
         model = _init_from(cfg)
     else:

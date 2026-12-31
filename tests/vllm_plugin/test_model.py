@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
 
+from strands_decider.vllm import model as plugin
 from strands_decider.vllm.model import StrandsDeciderForConditionalGeneration
 
 IDS = list(range(1000, 1255))
@@ -64,3 +68,20 @@ def test_missing_readout_is_refused(parent_loads):
     model = readout_only(torch.zeros(255, 4, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match=r"readout\.safetensors was not loaded"):
         model.load_weights([("model.norm.weight", torch.zeros(1))])
+
+
+def test_a_quantized_checkpoint_is_refused_without_the_cli(checkpoint, monkeypatch):
+    """`vllm serve` with the plugin builds the model without `settings`."""
+    monkeypatch.setattr(plugin, "_check_config", lambda config: None)
+    parent = StrandsDeciderForConditionalGeneration.__mro__[2]
+    monkeypatch.setattr(parent, "__init__", lambda self, **kwargs: nn.Module.__init__(self))
+    text = SimpleNamespace(vocab_size=1300, hidden_size=8)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(model=checkpoint, revision=None, hf_text_config=text)
+    )
+    StrandsDeciderForConditionalGeneration(vllm_config=config)
+    quant = Path(checkpoint) / "quant"
+    quant.mkdir()
+    (quant / "quant.json").write_text("{}")
+    with pytest.raises(ValueError, match="has a quant/ folder"):
+        StrandsDeciderForConditionalGeneration(vllm_config=config)

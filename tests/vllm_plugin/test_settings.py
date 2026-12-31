@@ -122,6 +122,13 @@ def test_bad_checkpoint_stops_before_engine_start(checkpoint, file, change, prob
         settings(parser().parse_args(["serve", checkpoint]))
 
 
+def test_a_quantized_checkpoint_stops_before_engine_start(checkpoint):
+    settings(parser().parse_args(["serve", checkpoint]))
+    (Path(checkpoint) / "quant").mkdir()
+    with pytest.raises(SystemExit, match="has a quant/ folder"):
+        settings(parser().parse_args(["serve", checkpoint]))
+
+
 def test_loopback_defaults(monkeypatch):
     assert parser().parse_args(["serve", "/checkpoint"]).host == "127.0.0.1"
     monkeypatch.setenv("VLLM_HOST_IP", "10.0.0.1")

@@ -20,7 +20,7 @@ from vllm.model_executor.models.gemma4_mm import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
-from strands_decider import core
+from strands_decider import core, quant
 
 from . import logger
 from .attention import PrefixBidirModelState
@@ -104,6 +104,9 @@ class _Decider:
         raw = get_hf_file_to_dict("decision_config.json", model.model, model.revision)
         if raw is None:
             raise ValueError(f"strands-decider: {model.model!r} has no decision_config.json")
+        quant_config = f"{quant.QUANT_DIR}/{quant.runtime.CONFIG_FILE}"
+        if get_hf_file_to_dict(quant_config, model.model, model.revision) is not None:
+            raise ValueError(quant.unread(model.model, "vLLM"))
         decision = core.DecisionConfig.model_validate(raw)
         text = model.hf_text_config
         self.softcap = decision.final_logit_softcapping
