@@ -121,7 +121,7 @@ npx cdk deploy -c model=StrandsAgents/strands-decider-E4B-gemma4-v1-2610 -c inst
 | `fallback_instance_types` | empty | Up to four more instance types, comma-separated, that SageMaker tries in order when it has no capacity for `instance_type` (instance pools), e.g. `ml.g6e.xlarge,ml.g5.xlarge`. They must use the same device and image as `instance_type`, and each must hold the model ([Choosing a model](#choosing-a-model)): the endpoint uses the same settings (such as `device_map`) on all of them. |
 | `image` | empty | Where the endpoint's image comes from: `dlc` (the published Deep Learning Container) or `build` (build `Dockerfile` in CodeBuild). Empty picks `dlc` on the instance families the DLC supports and `build` on the others ([Image](#image)). |
 | `dlc_image_tag` | `serve-sagemaker-cuda-v1` | The DLC tag. `-v1` points at the latest compatible release (rebuilt weekly with security patches) when an endpoint is created; a running endpoint keeps the image it started with until its SageMaker model is replaced. Pin a full version such as `serve-sagemaker-cuda-v1.0.0` to choose one image. |
-| `max_concurrency` | empty | Requests that run on the model at once; the others wait (`serve --max-concurrency`). Empty means 1 on GPU: a request's questions are already batched on the GPU, and without a cap a burst of large requests can run the GPU out of memory. On CPU, empty means no cap. `0` removes the cap (up to 40 at once). |
+| `max_concurrency` | empty | Requests that run on the model at once; the others wait (`serve --max-concurrency`). Empty means 1 on GPU: a request's questions are already batched on the GPU, and without a cap a burst of large requests can run the GPU out of memory. On CPU, empty means no cap for a v1 model and 1 for a v2 model (`-v2-2611`). `0` removes the cap for a v1 model (up to 40 at once); a v2 model is always capped, at 1 unless you set more. For a v2 model, a cap above 1 does not raise throughput ([Concurrency](../../docs/deployment/local.md#concurrency)). |
 | `device_map` | empty | `auto` splits a model larger than one GPU across the instance's GPUs (`serve --device-map`), e.g. the 26B-A4B on `ml.g6e.12xlarge` |
 | `inference_ami_version` | empty | A SageMaker [inference AMI version](https://docs.aws.amazon.com/sagemaker/latest/dg/instance-types-ami.html) to pin the host AMI to, for GPU families outside the default AL2023 GPU AMI's compatibility list. Empty keeps the default (AL2023 on GPU, SageMaker default on CPU). |
 | `serve_args` | empty | More `strands-decider serve` options, such as `"--max-batch 8"` |
@@ -203,7 +203,11 @@ npx cdk deploy -c instance_type=ml.m5.2xlarge
 ```
 
 The DLC image is GPU-only, so a CPU instance type builds the image from `Dockerfile` ([Image](#image)).
-CPU endpoints run requests in parallel by default (no `max_concurrency` cap).
+A v1 model on CPU runs requests in parallel by default (no `max_concurrency` cap). A v2 model
+runs one request at a time, as on GPU. A higher cap does not help it on CPU either: torch already
+spreads one request across the cores. On `ml.c7i.4xlarge`, `max_concurrency=4` with the E2B v2
+model added no throughput, and at 32 clients some requests ran past SageMaker's 60 s invocation
+timeout.
 
 On CPU the model runs in fp32, so pick an instance with more memory than the fp32 weights
 ([Choosing a model](#choosing-a-model)). The default model on `ml.m5.2xlarge` answers a

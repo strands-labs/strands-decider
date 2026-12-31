@@ -65,7 +65,9 @@ Metal through mlx-lm.
   flag. See [designs/images](../designs/images.md).
 - `--max-concurrency N` caps in-flight requests. With v1 batching it bounds
   how many requests can wait for or use the micro-batcher; v2 checkpoints
-  bound concurrent backend calls and return 503 after `--queue-timeout`.
+  bound concurrent backend calls (1 by default) and return 503 after
+  `--queue-timeout`. On v2, a cap above 1 adds no throughput
+  ([Concurrency](deployment/local.md#concurrency)).
 - `--max-batch N` sets both the per-request question budget and the v1
   cross-request row budget.
 - `--batching` and `--no-batching` control v1 cross-request batching. It is

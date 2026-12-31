@@ -275,6 +275,8 @@ def create_app(
             max_batch_tokens=max_batch_tokens,
             max_length=max_length,
             model_name=resolved_name,
+            # 1 by default: v2 requests do not batch across each other, so a higher cap makes
+            # them share the device without adding throughput.
             max_concurrency=max_concurrency or 1,
             queue_timeout=queue_timeout,
             revision=revision,
