@@ -292,11 +292,13 @@ def load_mlx_engine(
     config: EngineConfig | None = None,
     *,
     cache_limit_bytes: int | None = DEFAULT_CACHE_LIMIT,
+    cache_dir: str | None = None,
 ) -> MLXEngine:
     """The MLX counterpart of `infer.load_engine`: a local checkpoint directory or a Hub repo id.
 
     `config` is the torch engine's `EngineConfig`, with its device set to "mlx".
     `cache_limit_bytes` sets MLX's process-wide buffer cache limit; None leaves it as it is.
+    Hub checkpoints and base models are downloaded into `cache_dir` (model_cache).
 
     The MLX torso is loaded on, and every evaluation runs on, a dedicated worker thread the
     returned engine owns. mlx-lm's lazy arrays and Metal streams are thread-local, and
@@ -308,7 +310,7 @@ def load_mlx_engine(
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-engine")
     try:
         return executor.submit(
-            _load_mlx_engine_on_worker, checkpoint, config, cache_limit_bytes, executor
+            _load_mlx_engine_on_worker, checkpoint, config, cache_limit_bytes, executor, cache_dir
         ).result()
     except BaseException:
         executor.shutdown(wait=True)
@@ -320,8 +322,9 @@ def _load_mlx_engine_on_worker(
     config: EngineConfig | None,
     cache_limit_bytes: int | None,
     executor: ThreadPoolExecutor,
+    cache_dir: str | None = None,
 ) -> MLXEngine:
-    path = checkpoint_dir(checkpoint)
+    path = checkpoint_dir(checkpoint, cache_dir=cache_dir)
     decider_config = StrandsDeciderConfig.from_json(config_path(path))
     refuse_token_readout(decider_config)
     decider_config.base_revision = base_revision(path, decider_config)
@@ -338,7 +341,7 @@ def _load_mlx_engine_on_worker(
     if cache_limit_bytes is not None:
         mx.set_cache_limit(cache_limit_bytes)
     lm, decoder, owner, prefix = _load_torso(
-        Path(checkpoint_dir(decider_config.base_model, decider_config.base_revision)),
+        Path(checkpoint_dir(decider_config.base_model, decider_config.base_revision, cache_dir)),
         decider_config.torch_dtype,
     )
     if decider_config.use_lora:

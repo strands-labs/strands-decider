@@ -25,12 +25,12 @@ from typing import Any, cast
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
 from . import expert_lora, prefix_split_attention
 from .core import CODE_TOKEN_IDS, MAX_CODES, DecisionConfig, load_readout
+from .model_cache import snapshot_download
 
 # Large negative rather than -inf: keeps softmax finite under autocast/bf16, where
 # -inf can produce NaNs if an entire row is masked by a malformed batch.
@@ -334,18 +334,19 @@ def logit_softcap(torso: nn.Module) -> float | None:
     return float(cap) if cap else None
 
 
-def lm_head_rows(config: StrandsDeciderConfig, torso: nn.Module, ids: list[int]) -> torch.Tensor:
+def lm_head_rows(
+    config: StrandsDeciderConfig, torso: nn.Module, ids: list[int], cache_dir: str | None = None
+) -> torch.Tensor:
     """The base model's LM head rows for token `ids` [len(ids), hidden]: the torso's input
     embeddings when the base ties them (Qwen3.5-2B, Gemma 4 E2B), else the base
-    checkpoint's lm_head.weight, read from its safetensors."""
-    base = AutoConfig.from_pretrained(config.base_model, revision=config.base_revision)
+    checkpoint's lm_head.weight, read from its safetensors. A Hub base model is downloaded
+    into `cache_dir` (model_cache)."""
+    local = checkpoint_dir(config.base_model, config.base_revision, cache_dir)
+    base = AutoConfig.from_pretrained(local)
     index = torch.tensor(ids, dtype=torch.long)
     if getattr(base, "tie_word_embeddings", True):
         weight = torso.get_input_embeddings().weight.detach()
         return weight[index.to(weight.device)].float().cpu()
-    local = config.base_model
-    if not os.path.isdir(local):
-        local = snapshot_download(local, revision=config.base_revision)
     for name in sorted(f for f in os.listdir(local) if f.endswith(".safetensors")):
         with safe_open(os.path.join(local, name), framework="pt") as fh:
             for key in fh.keys():
@@ -497,20 +498,25 @@ class StrandsDeciderModel(nn.Module):
         *,
         device_map: str | None = None,
         attn_implementation: str | None = None,
+        cache_dir: str | None = None,
     ) -> StrandsDeciderModel:
-        """Load the base model's torso (AutoModel, so no LM head) and attach LoRA."""
-        tok = AutoTokenizer.from_pretrained(config.base_model, revision=config.base_revision)
+        """Load the base model's torso (AutoModel, so no LM head) and attach LoRA. A Hub base
+        model is downloaded into `cache_dir` (model_cache)."""
+        base = checkpoint_dir(config.base_model, config.base_revision, cache_dir)
+        tok = AutoTokenizer.from_pretrained(base)
         if tok.pad_token is None:
             tok.pad_token = tok.eos_token
         if config.force_bos:
             ensure_bos(tok)
 
-        torso = cls._load_torso(config, device_map, attn_implementation)
+        torso = cls._load_torso(config, device_map, attn_implementation, cache_dir)
         model = cls(config, torso, tok)
         if config.head_type == "token_readout":
             assert isinstance(model.head, TokenReadoutHead)
             # At Gemma 4's code ids: the prompt lists each option under one of its code tokens.
-            model.head.proj.weight.data.copy_(lm_head_rows(config, torso, list(CODE_TOKEN_IDS)))
+            model.head.proj.weight.data.copy_(
+                lm_head_rows(config, torso, list(CODE_TOKEN_IDS), cache_dir)
+            )
         if config.use_lora:
             model.attach_lora()
         return model
@@ -531,17 +537,18 @@ class StrandsDeciderModel(nn.Module):
         config: StrandsDeciderConfig,
         device_map: str | None,
         attn_implementation: str | None,
+        cache_dir: str | None = None,
     ) -> nn.Module:
+        base = checkpoint_dir(config.base_model, config.base_revision, cache_dir)
         kwargs: dict[str, Any] = {
             "dtype": getattr(torch, config.torch_dtype),
-            "revision": config.base_revision,
             "output_loading_info": True,
         }
         if device_map:
             kwargs["device_map"] = device_map
         if attn_implementation:
             kwargs["attn_implementation"] = attn_implementation
-        base_cfg = AutoConfig.from_pretrained(config.base_model, revision=config.base_revision)
+        base_cfg = AutoConfig.from_pretrained(base)
         if base_cfg.model_type in {"qwen3_5", "qwen3_5_text"}:
             # Qwen3.5 checkpoints are multimodal; AutoModel would hand back the wrapper with
             # a vision tower. Load the text tower through its causal-LM class, which maps the
@@ -552,7 +559,7 @@ class StrandsDeciderModel(nn.Module):
             lm, loading_info = cast(
                 tuple[transformers.Qwen3_5ForCausalLM, dict[str, Any]],
                 transformers.Qwen3_5ForCausalLM.from_pretrained(
-                    config.base_model, config=base_cfg.get_text_config(), **kwargs
+                    base, config=base_cfg.get_text_config(), **kwargs
                 ),
             )
             torso = lm.model
@@ -569,12 +576,12 @@ class StrandsDeciderModel(nn.Module):
 
             full, loading_info = getattr(
                 transformers, GEMMA4_CLASSES[base_cfg.model_type]
-            ).from_pretrained(config.base_model, **kwargs)
+            ).from_pretrained(base, **kwargs)
             torso = full.model.language_model
             decoder_prefix = "model.language_model."
             del full
         else:
-            torso, loading_info = AutoModel.from_pretrained(config.base_model, **kwargs)
+            torso, loading_info = AutoModel.from_pretrained(base, **kwargs)
             decoder_prefix = ""
         # The discarded LM head and multimodal encoders are not part of the torso.
         missing = sorted(
@@ -738,15 +745,17 @@ class StrandsDeciderModel(nn.Module):
         attn_implementation: str | None = None,
         trainable: bool = False,
         host_embeddings: bool | None = None,
+        cache_dir: str | None = None,
     ) -> StrandsDeciderModel:
         """Load checkpoint `path` (a local directory or a Hub id) to serve it, or with
         `trainable` to train it on: the adapter trains, and the attention is the one training
         uses. `host_embeddings`, when given, replaces the checkpoint's setting. A model
         checkpoint (training.export_v2, a released v2 model) loads as its merged weights and
-        its readout, to evaluate."""
+        its readout, to evaluate. Hub checkpoints and base models are downloaded into
+        `cache_dir` (model_cache)."""
         from .decision import is_model_checkpoint  # here: decision imports this module
 
-        path = checkpoint_dir(path)
+        path = checkpoint_dir(path, cache_dir=cache_dir)
         if is_model_checkpoint(path):
             decision = DecisionConfig.load(path)
             config = StrandsDeciderConfig(
@@ -758,7 +767,10 @@ class StrandsDeciderModel(nn.Module):
                 use_lora=False,
             )
             model = cls.from_pretrained_base(
-                config, device_map=device_map, attn_implementation=attn_implementation
+                config,
+                device_map=device_map,
+                attn_implementation=attn_implementation,
+                cache_dir=cache_dir,
             )
             model.set_readout(path)
             return model
@@ -780,7 +792,7 @@ class StrandsDeciderModel(nn.Module):
         if config.force_bos:  # saved with the tokenizer; this only guards a lossy save
             ensure_bos(tok)
 
-        torso = cls._load_torso(config, device_map, attn_implementation)
+        torso = cls._load_torso(config, device_map, attn_implementation, cache_dir)
         impl = serving_attn_override(config, torso.config, trainable, attn_implementation)
         if impl:
             torso.set_attn_implementation(impl)
@@ -844,15 +856,15 @@ def base_revision(path: str, config: StrandsDeciderConfig) -> str | None:
     return meta.get("base_model_revision") if meta.get("base_model") == config.base_model else None
 
 
-def checkpoint_dir(path: str, revision: str | None = None) -> str:
-    """`path` if it is a local directory, else the Hub model repo `path` downloaded to the
-    Hub cache (`strands-decider serve <hub-org>/strands-decider-2B-<release>`). If that download fails for any reason (no
+def checkpoint_dir(path: str, revision: str | None = None, cache_dir: str | None = None) -> str:
+    """`path` if it is a local directory, else the Hub model repo `path` downloaded into
+    `cache_dir` (model_cache; `strands-decider serve <hub-org>/strands-decider-2B-<release>`). If that download fails for any reason (no
     such repo, private or gated, offline, a proxy error, not a valid repo id), the error
     names the path and gives the reason."""
     if os.path.isdir(path):
         return path
     try:
-        return str(snapshot_download(path, revision=revision))
+        return snapshot_download(path, revision=revision, cache_dir=cache_dir)
     except Exception as e:
         raise FileNotFoundError(
             f"{path}: not a local directory, and could not be downloaded from the "

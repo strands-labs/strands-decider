@@ -373,9 +373,9 @@ def test_mlx_loads_the_base_at_the_revision_in_provenance(tmp_path, monkeypatch)
     (path / "provenance.json").write_text(json.dumps(provenance))
     calls, checkpoint_dir = [], mlx_engine.checkpoint_dir
 
-    def record(repo, revision=None):
+    def record(repo, revision=None, cache_dir=None):
         calls.append((repo, revision))
-        return checkpoint_dir(repo, revision)
+        return checkpoint_dir(repo, revision, cache_dir)
 
     monkeypatch.setattr(mlx_engine, "checkpoint_dir", record)
     load_engine(str(path), device="mlx")

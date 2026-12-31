@@ -50,12 +50,16 @@ class DecisionBackend(Backend, Protocol):
         ...
 
 
-def is_model_checkpoint(checkpoint: str, *, revision: str | None = None) -> bool:
+def is_model_checkpoint(
+    checkpoint: str, *, revision: str | None = None, cache_dir: str | None = None
+) -> bool:
     """Whether `checkpoint`, a directory or a Hub repo, has a decision_config.json of this
     interface. Other decision models ship a file of that name too; theirs, a v1 checkpoint, and a
     checkpoint that can't be found take v1's path, which reports it."""
     try:
-        with open(os.path.join(checkpoint_dir(checkpoint, revision), FILENAME), "rb") as f:
+        with open(
+            os.path.join(checkpoint_dir(checkpoint, revision, cache_dir), FILENAME), "rb"
+        ) as f:
             config = json.load(f)
     except FileNotFoundError:
         return False
@@ -160,11 +164,13 @@ def load_decision_engine(
     queue_timeout: float = 60.0,
     revision: str | None = None,
     device_map: str | dict[str, int | str] | None = None,
+    cache_dir: str | None = None,
 ) -> DecisionEngine:
     """The model checkpoint `checkpoint`, a directory or a Hub repo, on `device`. Its interface
     files are read and checked before the backend loads the weights. `reuse_state=False` runs each
     question as one full prompt; on CUDA in bfloat16 that is the reference. `device_map` splits the
-    model across CUDA GPUs (`load_backend`)."""
+    model across CUDA GPUs (`load_backend`). A Hub checkpoint is downloaded into `cache_dir`
+    (model_cache)."""
     if device.split(":", 1)[0] not in _DEVICES:
         raise ValueError(f"model checkpoints run on {', '.join(_DEVICES)}, not {device!r}")
     if dtype is not None and dtype not in _DTYPES:
@@ -179,7 +185,7 @@ def load_decision_engine(
         raise ValueError(
             '--quantization needs bitsandbytes: pip install "strands-decider[quantization]"'
         )
-    path = checkpoint_dir(checkpoint, revision)
+    path = checkpoint_dir(checkpoint, revision, cache_dir)
     config = DecisionConfig.load(path)
     if max_length is not None and max_length > config.max_length_validated:
         warnings.warn(

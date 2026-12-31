@@ -89,7 +89,7 @@ def test_the_server_builds_the_mlx_engine_for_device_mlx(monkeypatch):
     monkeypatch.setattr(
         server,
         "load_mlx",
-        lambda checkpoint, config: calls.append((checkpoint, config)) or _Engine(),
+        lambda checkpoint, config, cache_dir=None: calls.append((checkpoint, config)) or _Engine(),
     )
     monkeypatch.setattr(
         server.StrandsDeciderModel, "load", lambda *a, **k: pytest.fail("torch load")

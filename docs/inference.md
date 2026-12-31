@@ -14,6 +14,31 @@ strands-decider serve StrandsAgents/strands-decider-E2B-gemma4-v1-2610 --port 80
 On first start the engine downloads the checkpoint and warms every request
 shape so later requests do not pay a one-time compile cost.
 
+## Downloaded models
+
+Checkpoints and the base models they load are downloaded into
+`~/.cache/strands-decider/hub`, apart from the default Hugging Face cache, so
+the models Strands Decider downloaded are never mixed with other tools'. Pass
+`--cache-dir DIR`, before the command, to use another directory:
+
+```bash
+strands-decider --cache-dir /data/models serve StrandsAgents/strands-decider-E2B-gemma4-v1-2610
+```
+
+`cached-model` lists and deletes the models in that directory, and nothing
+outside it:
+
+```bash
+strands-decider cached-model list
+strands-decider cached-model delete StrandsAgents/strands-decider-E2B-gemma4-v1-2610
+strands-decider cached-model delete --all
+```
+
+`list` shows each model's repo id, size, refs and when it was last accessed.
+`delete` removes every cached revision of the model, or of every model with
+`--all`, after asking for confirmation; `-y` deletes without asking, for
+scripts.
+
 ## HTTP API
 
 The server exposes three endpoints:
