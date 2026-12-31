@@ -7,6 +7,8 @@ import sys
 import pytest
 import torch
 from torch import nn
+from vllm.model_executor.models.gemma4_mm import Gemma4ProcessingInfo
+from vllm.model_executor.models.gemma4_unified import Gemma4UnifiedProcessingInfo
 
 from strands_decider.vllm.model import (
     StrandsDeciderForConditionalGeneration,
@@ -72,15 +74,17 @@ def test_missing_readout_is_refused(parent_loads):
         model.load_weights([("model.norm.weight", torch.zeros(1))])
 
 
-def test_unified_plugin_class_mixes_the_decider_over_the_unified_base():
-    """The 12B path subclasses `Gemma4UnifiedForConditionalGeneration` with `_Decider` first,
-    so attribute lookup resolves `compute_logits` / `load_weights` to the decider override."""
-    from vllm.model_executor.models.gemma4_unified import Gemma4UnifiedForConditionalGeneration
-
-    mro = StrandsDeciderForUnifiedConditionalGeneration.__mro__
-    assert mro[1].__name__ == "_Decider"
-    assert Gemma4UnifiedForConditionalGeneration in mro
-    assert StrandsDeciderForUnifiedConditionalGeneration.compute_logits is mro[1].compute_logits
+@pytest.mark.parametrize(
+    ("plugin", "info"),
+    [
+        (StrandsDeciderForConditionalGeneration, Gemma4ProcessingInfo),
+        (StrandsDeciderForUnifiedConditionalGeneration, Gemma4UnifiedProcessingInfo),
+    ],
+)
+def test_each_plugin_class_builds_its_layouts_processor(plugin, info):
+    """vLLM builds the processor from `_processor_factory`. Gemma4ProcessingInfo raises a
+    TypeError on the 12B's Gemma4UnifiedConfig, so the 12B needs the unified info class."""
+    assert plugin._processor_factory.info is info
 
 
 def test_without_sliding_windows_drops_the_per_layer_window(monkeypatch):

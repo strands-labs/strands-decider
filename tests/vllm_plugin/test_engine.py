@@ -86,9 +86,8 @@ def preprocess():
 
 
 @pytest.mark.parametrize("boundary", [1, 24, 39])
-@pytest.mark.parametrize("architecture", [PLUGIN_ARCHITECTURE, PLUGIN_ARCHITECTURE_UNIFIED])
-def test_valid_decision_passes(preprocess, architecture, boundary):
-    assert preprocess(boundary=boundary, architecture=architecture)
+def test_valid_decision_passes(preprocess, boundary):
+    assert preprocess(boundary=boundary)
 
 
 @pytest.mark.parametrize(
@@ -109,9 +108,10 @@ def test_valid_decision_passes(preprocess, architecture, boundary):
         (24, {"allowed_token_ids": None, "logprobs": 2}, "allowed_token_ids"),
     ],
 )
-def test_invalid_decision_is_refused(preprocess, boundary, sampling, parameter):
+@pytest.mark.parametrize("architecture", [PLUGIN_ARCHITECTURE, PLUGIN_ARCHITECTURE_UNIFIED])
+def test_invalid_decision_is_refused(preprocess, architecture, boundary, sampling, parameter):
     with pytest.raises(VLLMValidationError) as raised:
-        preprocess(boundary=boundary, **sampling)
+        preprocess(boundary=boundary, architecture=architecture, **sampling)
     assert raised.value.parameter == parameter
 
 
