@@ -481,6 +481,8 @@ class HttpDecider:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 payload = json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            raise SystemExit(f"{self.url} answered {exc.code}: {exc.read().decode()}") from exc
         except urllib.error.URLError as exc:
             raise SystemExit(
                 f"no server at {self.url} ({exc}). Start one with:\n"
