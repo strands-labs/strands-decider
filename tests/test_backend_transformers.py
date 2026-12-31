@@ -9,6 +9,7 @@ import json
 import math
 import os
 import shutil
+import sys
 import warnings
 
 import numpy as np
@@ -204,6 +205,37 @@ def test_a_checkpoint_the_backend_cannot_run_is_refused(tmp_path):
     save_file(tensors, short / "model.safetensors", metadata={"format": "pt"})
     with pytest.raises(ValueError, match="the checkpoint lacks 1 tensors"):
         load_backend(str(short))
+
+
+@pytest.mark.parametrize(
+    ("amx", "avx512_bf16", "arm_bf16", "platform", "dtype", "want"),
+    [
+        (False, False, False, "linux", None, torch.float32),
+        (True, False, False, "linux", None, torch.bfloat16),
+        (False, True, False, "linux", None, torch.bfloat16),
+        (True, True, False, "linux", "float32", torch.float32),
+        (False, False, False, "linux", "bfloat16", torch.bfloat16),
+        (False, False, True, "linux", None, torch.bfloat16),
+        (False, False, True, "linux", "float32", torch.float32),
+        (False, False, True, "darwin", None, torch.float32),
+        (False, False, None, "linux", None, torch.float32),
+    ],
+)
+def test_the_cpu_default_follows_bf16_instructions(
+    e2b, monkeypatch, amx, avx512_bf16, arm_bf16, platform, dtype, want
+):
+    monkeypatch.setattr(torch.cpu, "_is_amx_tile_supported", lambda: amx)
+    monkeypatch.setattr(torch.cpu, "_is_avx512_bf16_supported", lambda: avx512_bf16)
+    if arm_bf16 is None:
+        monkeypatch.delattr(torch.cpu, "get_capabilities", raising=False)
+    else:
+        monkeypatch.setattr(
+            torch.cpu, "get_capabilities", lambda: {"bf16": arm_bf16}, raising=False
+        )
+    monkeypatch.setattr(sys, "platform", platform)
+    backend = load_backend(str(e2b), dtype=dtype)
+    assert backend.model.dtype == want
+    assert backend.describe()["dtype"] == str(want).removeprefix("torch.")
 
 
 def test_a_state_split_and_cache_keep_the_whole_state():

@@ -205,9 +205,10 @@ npx cdk deploy -c instance_type=ml.m5.2xlarge
 The DLC image is GPU-only, so a CPU instance type builds the image from `Dockerfile` ([Image](#image)).
 CPU endpoints run requests in parallel by default (no `max_concurrency` cap).
 
-On CPU the model runs in fp32, so pick an instance with more memory than the fp32 weights
-([Choosing a model](#choosing-a-model)). The default model on `ml.m5.2xlarge` answers a
-request with three questions in about 2.5 s.
+On CPU a v2 model defaults to bf16 on an x86 instance with AMX or AVX512-BF16, and to fp32 otherwise.
+`ml.m5` instances have neither, so pick one with more memory than the fp32 weights
+([Choosing a model](#choosing-a-model)). `--dtype float32` in `serve_args` keeps fp32. The
+default model on `ml.m5.2xlarge` answers a request with three questions in about 2.5 s.
 
 ## Image
 
