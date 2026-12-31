@@ -202,9 +202,10 @@ Other backends (xFormers, FlashInfer, …) are refused at startup.
 
 Tested combinations so far:
 
-- **H100:** E2B, E4B, 26B-A4B, 31B (with `--max-length 8192`, or at
+- **H100:** E2B, E4B, 12B, 26B-A4B, 31B (with `--max-length 8192`, or at
   full 32 k context with `--tensor-parallel-size 2` on a multi-GPU host).
-- **L40S (48 GB):** E2B, E4B.
+- **L40S (48 GB):** E2B, E4B, 12B. At the default `--max-length`, the
+  12B's KV cache holds about one full-length request.
 - **A10G (24 GB):** E2B. E4B does not fit at the default
   `--max-length`; lower it to serve E4B on 24 GB.
 
