@@ -89,33 +89,21 @@ def _check_config(config: VllmConfig) -> None:
         )
 
 
-_SLIDING_WINDOW_MODULES = ("gemma4", "gemma4_unified")
-
-
 @contextmanager
 def _without_sliding_windows() -> Iterator[None]:
-    import importlib
+    # The 12B's text layers are built by `gemma4.Gemma4ForCausalLM`, so this one patch covers it.
+    import vllm.model_executor.models.gemma4 as gemma4
 
-    patched: list[tuple[object, object]] = []
-    for name in _SLIDING_WINDOW_MODULES:
-        try:
-            module = importlib.import_module(f"vllm.model_executor.models.{name}")
-        except ImportError:
-            continue
-        attention = getattr(module, "Attention", None)
-        if attention is None:
-            continue
+    attention = gemma4.Attention
 
-        def full_attention(*args, _attention=attention, **kwargs):
-            return _attention(*args, **{**kwargs, "per_layer_sliding_window": None})
+    def full_attention(*args, **kwargs):
+        return attention(*args, **{**kwargs, "per_layer_sliding_window": None})
 
-        module.Attention = full_attention
-        patched.append((module, attention))
+    gemma4.Attention = full_attention
     try:
         yield
     finally:
-        for module, attention in patched:
-            module.Attention = attention
+        gemma4.Attention = attention
 
 
 class _Decider:
