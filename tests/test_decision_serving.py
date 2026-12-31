@@ -5,12 +5,15 @@ tests/test_cli_exit.py cover it."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import anyio.to_thread
 import click
+import httpx
 import pytest
 import torch
 from fastapi.testclient import TestClient
@@ -184,6 +187,31 @@ def test_a_full_engine_answers_503_and_refusals_do_not_wait(ckpt, monkeypatch):
         assert refused.status_code == 422 and time.perf_counter() - started < 0.3
         assert second.result().status_code == 503 and "busy" in second.result().json()["detail"]
         assert first.result().status_code == 200
+
+
+def test_the_queue_timeout_counts_the_wait_for_a_worker_thread(ckpt, monkeypatch):
+    """With every worker thread taken, a request waits for a thread before it waits for a slot;
+    the timeout counts both waits, so no 503 comes much later than `queue_timeout`."""
+    app = server.create_app(str(ckpt), device="cpu", warmup=False, queue_timeout=0.3)
+    forward = app.state.engine.backend.forward
+    monkeypatch.setattr(
+        app.state.engine.backend, "forward", lambda *a: time.sleep(1.0) or forward(*a)
+    )
+
+    async def post(client: httpx.AsyncClient) -> tuple[int, float]:
+        started = time.perf_counter()
+        response = await client.post("/v1/systemone", json=request())
+        return response.status_code, time.perf_counter() - started
+
+    async def burst() -> list[tuple[int, float]]:
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 2
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            return list(await asyncio.gather(*(post(client) for _ in range(6))))
+
+    got = asyncio.run(burst())
+    assert max(wall for code, wall in got if code == 503) < 0.6, got
+    assert sorted(code for code, _ in got) == [200] + [503] * 5, got
 
 
 def test_serve_command_options(ckpt, tmp_path, monkeypatch):

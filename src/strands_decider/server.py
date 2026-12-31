@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import collections
 import contextlib
+import functools
 import io
 import logging
 import os
@@ -479,7 +480,8 @@ def _warm_up_decision(engine: DecisionEngine) -> None:
 def _decision_app(engine: DecisionEngine, checkpoint: str) -> FastAPI:
     """A model checkpoint on v1's paths, with v1's responses. The engine bounds its own
     concurrency, after its refusals and with a timeout (503), and its backend takes turns on MPS,
-    so the app adds no limiter and no lock."""
+    so the app adds no limiter and no lock. The app passes each request's arrival time, so the
+    timeout also counts the wait for one of anyio's worker threads."""
     app = FastAPI(
         title="strands-decider System One",
         version=__version__,
@@ -502,8 +504,9 @@ def _decision_app(engine: DecisionEngine, checkpoint: str) -> FastAPI:
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         started = time.perf_counter()
+        evaluate = functools.partial(engine.evaluate, arrived=time.monotonic())
         try:
-            response = await anyio.to_thread.run_sync(engine.evaluate, request)
+            response = await anyio.to_thread.run_sync(evaluate, request)
         except RequestRefused as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except EngineBusy as exc:
