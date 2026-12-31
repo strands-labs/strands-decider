@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import types
+from pathlib import Path
 
 import huggingface_hub
 import pytest
@@ -18,6 +19,7 @@ if not hasattr(transformers, "Gemma4Config"):
     pytest.skip("this transformers has no Gemma 4", allow_module_level=True)
 
 from core_support import gemma4_file  # noqa: E402
+from hub_support import local_hub  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
 from typer.testing import CliRunner  # noqa: E402
 
@@ -654,6 +656,38 @@ def test_training_does_not_start_from_a_quantized_hub_revision(
     with pytest.raises(ValueError, match="org/m has a quant/ folder"):
         train.train(train.TrainConfig(**config))
     assert len(no_weights) == 1 and hub.asked == [revision] * 2
+
+
+def _load(path):
+    return StrandsDeciderModel.load(path).torso
+
+
+def _serve(path):
+    engine = load_decision_engine(path, device="cpu")
+    engine.evaluate(REQUEST)
+    return engine.backend.model
+
+
+@pytest.mark.parametrize("load", [_load, _serve])
+def test_a_partial_hub_snapshot_of_a_quantized_checkpoint_does_not_load(
+    load, checkpoint, shard, tmp_path, monkeypatch
+):
+    """Without quant/, the snapshot is the original weights and the quantized ones' temperature."""
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
+
+    def quantized_layers(path):
+        return [m for m in load(path).modules() if isinstance(m, runtime.CPTCLinear)]
+
+    with local_hub(Path(shard), tmp_path / "quantized") as hub:
+        hub.download("--exclude", "quant/*")
+        with monkeypatch.context() as m, pytest.raises(ValueError, match="incomplete download"):
+            m.setattr(transformers.Gemma4ForConditionalGeneration, "from_pretrained", None)
+            load(str(hub.snapshot))
+        hub.download()
+        assert quantized_layers(str(hub.snapshot))
+    with local_hub(Path(checkpoint), tmp_path / "ordinary") as hub:
+        hub.download()
+        assert not quantized_layers(str(hub.snapshot))
 
 
 def _with_other_readout(source, to):

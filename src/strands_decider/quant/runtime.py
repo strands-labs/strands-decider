@@ -29,7 +29,9 @@ import importlib.util
 import json
 import os
 import re
-from collections.abc import Callable, Mapping
+import shlex
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -49,8 +51,17 @@ TILE = 16
 
 def is_quantized(path: str) -> bool:
     """Whether checkpoint directory `path` has a `quant/` folder. One without its quant.json is a
-    broken copy, which `read_config` reports, not an unquantized checkpoint."""
-    return os.path.isdir(os.path.join(path, QUANT_DIR))
+    broken copy, which `read_config` reports, not an unquantized checkpoint. A download that left
+    the folder out is not one either: it raises ValueError, as `_left_out` does."""
+    if os.path.isdir(os.path.join(path, QUANT_DIR)):
+        return True
+    if _left_out(path):
+        raise ValueError(
+            f"{path} is an incomplete download: its repository has a {QUANT_DIR}/ folder "
+            "(training.quantize), and this copy does not. Its original weights would be used with "
+            "the temperature fitted for the quantized ones. Download the whole repository"
+        )
+    return False
 
 
 def unread(checkpoint: str, reader: str) -> str:
@@ -63,27 +74,55 @@ def unread(checkpoint: str, reader: str) -> str:
 
 
 def refuse_unread(checkpoint: str, reader: str, revision: str | None = None) -> None:
-    """Raise ValueError if `checkpoint`, a directory or a Hub repo at `revision`, is quantized.
-    `reader` loads only a checkpoint's own weights. A Hub cache snapshot holds the files that were
-    asked for, not all that the repo has, so one without `quant/` is judged by the repo's file
-    list. A repo whose files cannot be listed is refused too."""
-    if is_quantized(checkpoint):
-        raise ValueError(unread(checkpoint, reader))
-    repo, cache = checkpoint, None
+    """Raise ValueError if `checkpoint`, a directory or a Hub repo at `revision`, is quantized, or
+    is a download of a quantized one. `reader` loads only a checkpoint's own weights. A Hub repo
+    whose files cannot be listed is refused too."""
     if os.path.isdir(checkpoint):
-        snapshot = _SNAPSHOT.fullmatch(os.path.realpath(checkpoint))
-        if snapshot is None:
-            return
-        cache, repo, revision = snapshot["cache"], snapshot["repo"].replace("--", "/"), snapshot[3]
-    if any(name.startswith(f"{QUANT_DIR}/") for name in _repo_files(repo, revision, cache)):
+        quantized = os.path.isdir(os.path.join(checkpoint, QUANT_DIR)) or _left_out(checkpoint)
+    else:
+        quantized = _names_quant(_repo_files(checkpoint, revision))
+    if quantized:
         raise ValueError(unread(checkpoint, reader))
 
 
+def _names_quant(files: Iterable[str]) -> bool:
+    return any(name.startswith(f"{QUANT_DIR}/") for name in files)
+
+
+_COMMIT = re.compile("[0-9a-f]{40}")
 # A repo's directory in the Hub cache, at one commit.
-_SNAPSHOT = re.compile(r"(?P<cache>.+)/models--(?P<repo>[^/]+)/snapshots/([0-9a-f]{40})")
+_SNAPSHOT = re.compile(r"(?P<cache>.+)/models--(?P<repo>[^/]+)/snapshots/(?P<commit>[0-9a-f]{40})")
 
 
-def _repo_files(repo: str, revision: str | None, cache: str | None) -> list[str]:
+def _left_out(path: str) -> bool:
+    """Whether directory `path`, which has no `quant/` folder, was downloaded from a Hub revision
+    that has one. A download holds the files that were asked for, not all that the repo has.
+
+    A snapshot in the Hub cache names its repo and commit, so it raises ValueError if that
+    revision's files cannot be listed. A `--local-dir` download records only its commits: it is
+    judged by the file lists kept with it, and without one, as any other directory, by its folder
+    alone."""
+    from huggingface_hub import get_cached_repo_tree
+    from huggingface_hub.errors import CachedRepoTreeNotFoundError
+
+    real = os.path.realpath(path)
+    if snapshot := _SNAPSHOT.fullmatch(real):
+        repo = snapshot["repo"].replace("--", "/")
+        return _names_quant(_repo_files(repo, snapshot["commit"], snapshot["cache"]))
+    commits = set()
+    for record in Path(real, ".cache", "huggingface", "download").glob("*.metadata"):
+        commits.add(record.read_text("utf-8").partition("\n")[0])
+    for commit in filter(_COMMIT.fullmatch, commits):
+        try:  # with a commit and a local_dir, the repo's name is not used
+            tree = get_cached_repo_tree("local/dir", revision=commit, local_dir=real)
+        except CachedRepoTreeNotFoundError:
+            continue
+        if _names_quant(file.path for file in tree):
+            return True
+    return False
+
+
+def _repo_files(repo: str, revision: str | None, cache: str | None = None) -> list[str]:
     """The files of Hub repo `repo` at `revision`: the Hub's list, or the one that a download of
     the repo leaves in the cache. The cache comes first for a commit, whose files are fixed."""
     import huggingface_hub
@@ -99,17 +138,20 @@ def _repo_files(repo: str, revision: str | None, cache: str | None) -> list[str]
         return [file.path for file in tree]
 
     lookups = {"the Hub": hub, "the cache": cached}
-    commit = re.fullmatch("[0-9a-f]{40}", revision or "")
     failed = []
-    for where in reversed(lookups) if commit else lookups:
+    for where in reversed(lookups) if _COMMIT.fullmatch(revision or "") else lookups:
         try:
             return lookups[where]()
         except Exception as e:  # offline, private, no such repo, never downloaded, ...
             failed.append(f"{where}: {type(e).__name__}: {e}")
-    at = f" --revision {revision}" if revision else ""
+    command = ["hf", "download", repo]
+    if revision:
+        command += ["--revision", revision]
+    if cache and cache != os.path.realpath(huggingface_hub.constants.HF_HUB_CACHE):
+        command += ["--cache-dir", cache]
     raise ValueError(
         f"{repo}: cannot tell whether it has a {QUANT_DIR}/ folder, because its files could not be "
-        f"listed. With network access, `hf download {repo}{at}` keeps the list for offline use. "
+        f"listed. With network access, `{shlex.join(command)}` keeps the list for offline use. "
         + "; ".join(failed)
     )
 

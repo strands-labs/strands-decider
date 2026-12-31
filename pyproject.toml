@@ -15,7 +15,9 @@ dependencies = [
     "transformers>=5.15,<6",
     "peft>=0.21",
     "accelerate>=0.34",
-    "huggingface_hub>=1.5",
+    # The first release with get_cached_repo_tree, the file list that a download keeps: offline,
+    # quant.runtime tells an incomplete download of a quantized checkpoint from an ordinary one by it.
+    "huggingface_hub>=1.23",
     "pydantic>=2.7",
     "typer>=0.12",
     "rich>=13.7",

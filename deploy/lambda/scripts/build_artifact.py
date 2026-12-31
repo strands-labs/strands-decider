@@ -39,9 +39,10 @@ from gguf_files import check_mmproj, lazy_ranges, vision_only
 
 from strands_decider.core import DecisionConfig, check_image_processor, load_readout, load_tokenizer
 from strands_decider.core.config import IMAGE
-from strands_decider.quant import QUANT_DIR, is_quantized, unread
+from strands_decider.quant import QUANT_DIR, refuse_unread, unread
 
 _QUANT = "Q8_0"
+_READER = "this Lambda build"
 # The decoder and the vision tower must leave the function room for llama.cpp's buffers, Python and
 # a request's state within Lambda's 10,240 MB.
 _MAX_BYTES = 6_000_000_000
@@ -59,8 +60,10 @@ V1_REFUSED = (
 def fetch(checkpoint: str, revision: str | None, work: Path) -> tuple[Path, str | None]:
     """The checkpoint as a local directory, and the Hub commit it was read at (None off the Hub)."""
     if os.path.isdir(checkpoint):
-        if is_quantized(checkpoint):
-            _refuse_quantized(checkpoint)
+        try:
+            refuse_unread(checkpoint, _READER)
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
         return Path(checkpoint), None
     dest = work / "checkpoint"
     dest.mkdir(parents=True, exist_ok=True)
@@ -80,7 +83,7 @@ def fetch(checkpoint: str, revision: str | None, work: Path) -> tuple[Path, str 
 
 
 def _refuse_quantized(checkpoint: str) -> NoReturn:
-    raise SystemExit(unread(checkpoint, "this Lambda build"))
+    raise SystemExit(unread(checkpoint, _READER))
 
 
 def _in_quant_dir(name: str) -> bool:

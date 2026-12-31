@@ -7,12 +7,15 @@ import itertools
 import json
 import math
 import os
+import re
+import shlex
 from types import SimpleNamespace
 
 import huggingface_hub
 import pytest
 import torch
 import torch.nn.functional as F
+from hub_support import COMMIT, local_hub
 from safetensors.torch import save_file
 
 from strands_decider.quant import cptc, hadamard, rounding, runtime
@@ -391,7 +394,6 @@ def test_a_quant_folder_without_its_config_is_not_an_unquantized_checkpoint(tmp_
 PLAIN = ["config.json", "model.safetensors"]
 WHOLE = [*PLAIN, "quant/quant.json", "quant/weights.safetensors"]
 PARTIAL = [*PLAIN, "quant/weights.safetensors"]
-COMMIT = "c" * 40
 
 
 def _hub(monkeypatch, listed=None, cached=None):
@@ -411,7 +413,7 @@ def _hub(monkeypatch, listed=None, cached=None):
         return [SimpleNamespace(path=name) for name in cached]
 
     monkeypatch.setattr(huggingface_hub.HfApi, "list_repo_files", list_repo_files)
-    monkeypatch.setattr(huggingface_hub, "get_cached_repo_tree", cached_tree, raising=False)
+    monkeypatch.setattr(huggingface_hub, "get_cached_repo_tree", cached_tree)
     return asked
 
 
@@ -473,6 +475,67 @@ def test_a_local_directory_is_judged_by_its_folder_alone(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="has a quant/ folder"):
         runtime.refuse_unread(str(tmp_path), "vLLM")
     assert not asked
+
+
+@pytest.fixture
+def offline_hub(tmp_path, monkeypatch):
+    """`offline_hub(files)` is the Hub of tests/hub_support.py with these files. This process is
+    offline: only what `hf download`, the installed huggingface_hub's, leaves on disk is read."""
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
+    source = tmp_path / "source"
+    with local_hub(source, tmp_path / "cache") as hub:
+
+        def of(files):
+            for name in files:
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_text(name)
+            return hub
+
+        yield of
+
+
+WITHOUT_QUANT = ("--exclude", "quant/*")
+
+
+@pytest.mark.parametrize("where", ["cache", "local-dir"])
+def test_a_download_is_read_offline_for_what_its_repo_has(where, offline_hub, tmp_path):
+    hub = offline_hub(PLAIN)
+    local = str(tmp_path / "local")
+    into = ("--local-dir", local) if where == "local-dir" else ()
+    path = local if into else str(hub.snapshot)
+    hub.download(*into)
+    assert not runtime.is_quantized(path)
+    runtime.refuse_unread(path, "vLLM")
+
+
+@pytest.mark.parametrize("files", [WHOLE, PARTIAL])
+@pytest.mark.parametrize("where", ["cache", "local-dir"])
+def test_a_download_without_its_quant_folder_is_incomplete(where, files, offline_hub, tmp_path):
+    hub = offline_hub(files)
+    local = str(tmp_path / "local")
+    into = ("--local-dir", local) if where == "local-dir" else ()
+    path = local if into else str(hub.snapshot)
+    hub.download(*into, *WITHOUT_QUANT)
+    assert sorted(f for f in os.listdir(path) if not f.startswith(".")) == PLAIN
+    with pytest.raises(ValueError, match="is an incomplete download"):
+        runtime.is_quantized(path)
+    with pytest.raises(ValueError, match="has a quant/ folder"):
+        runtime.refuse_unread(path, "vLLM")
+    hub.download(*into)
+    assert runtime.is_quantized(path)
+
+
+@pytest.mark.parametrize("files", [PLAIN, WHOLE])
+def test_the_named_command_settles_a_snapshot_without_its_file_list(files, offline_hub):
+    """Such as one that an older huggingface_hub downloaded."""
+    hub = offline_hub(files)
+    hub.download(*WITHOUT_QUANT)
+    hub.forget_the_file_list()
+    with pytest.raises(ValueError, match="cannot tell") as refused:
+        runtime.is_quantized(str(hub.snapshot))
+    command = re.search("`(hf download .+?)`", str(refused.value))
+    hub.download(command=shlex.split(command[1]))
+    assert runtime.is_quantized(str(hub.snapshot)) == (files is WHOLE)
 
 
 def test_apply_refuses_layers_the_torso_lacks(tmp_path):

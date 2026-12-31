@@ -757,6 +757,7 @@ class StrandsDeciderModel(nn.Module):
 
         path = checkpoint_dir(path)
         if is_model_checkpoint(path):
+            quantized = quant.is_quantized(path)
             decision = DecisionConfig.load(path)
             config = StrandsDeciderConfig(
                 base_model=path,
@@ -774,7 +775,6 @@ class StrandsDeciderModel(nn.Module):
                 reads_quant=True,
             )
             model.set_readout(path)
-            quantized = quant.is_quantized(path)
             if bf16_readout or quantized:
                 model.head.to(torch.bfloat16)
             if quantized:

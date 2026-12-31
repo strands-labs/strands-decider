@@ -14,6 +14,12 @@ strands-decider serve StrandsAgents/strands-decider-E2B-gemma4-v1-2610 --port 80
 On first start the engine downloads the checkpoint and warms every request
 shape so later requests do not pay a one-time compile cost.
 
+To serve offline (`HF_HUB_OFFLINE=1`), download the whole repository first with
+`hf download <repo>`. That also keeps the repository's file list, which the
+server checks a v2 model in the Hub cache against before it loads it. A model
+cached by huggingface_hub 1.21 or earlier has no such list: run `hf download`
+once more with network access.
+
 ## HTTP API
 
 The server exposes three endpoints:

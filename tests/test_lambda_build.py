@@ -207,3 +207,16 @@ def test_a_quantized_checkpoint_is_refused_and_an_ordinary_one_converted(
         with pytest.raises(SystemExit, match="has a quant/ folder"):
             build_artifact.main()
         assert not ran and not downloaded and not out.exists()
+
+
+def test_a_partial_download_of_a_quantized_checkpoint_is_refused(build_artifact, tmp_path):
+    from hub_support import local_hub
+
+    source = tmp_path / "source"
+    (source / "quant").mkdir(parents=True)
+    (source / "config.json").write_text("{}")
+    (source / "quant" / "quant.json").write_text("{}")
+    with local_hub(source, tmp_path / "cache") as hub:
+        hub.download("--exclude", "quant/*")
+    with pytest.raises(SystemExit, match="has a quant/ folder"):
+        build_artifact.fetch(str(hub.snapshot), None, tmp_path)
