@@ -2,8 +2,6 @@
 
 Supports any strands-decider v2 checkpoint whose base is ``Gemma4ForConditionalGeneration``
 (E2B, E4B, 26B-A4B, 31B) or ``Gemma4UnifiedForConditionalGeneration`` (12B).
-``hidden_size``, ``vocab_size``, and layer count all come from the checkpoint's own
-``hf_text_config`` rather than being hard-coded to E2B.
 """
 
 from __future__ import annotations
@@ -25,7 +23,6 @@ from vllm.model_executor.models.gemma4_mm import (
 )
 from vllm.model_executor.models.gemma4_unified import (
     Gemma4UnifiedForConditionalGeneration,
-    Gemma4UnifiedProcessingInfo,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
@@ -180,15 +177,6 @@ _register = MULTIMODAL_REGISTRY.register_processor(
     dummy_inputs=Gemma4DummyInputsBuilder,
 )
 
-# The 12B's unified layout has its own ProcessingInfo in vLLM 0.36; reusing Gemma4ProcessingInfo
-# wires the wrong `hf_text_config` into the multimodal preprocessor and keeps the model from
-# serving.
-_register_unified = MULTIMODAL_REGISTRY.register_processor(
-    Gemma4MultiModalProcessor,
-    info=Gemma4UnifiedProcessingInfo,
-    dummy_inputs=Gemma4DummyInputsBuilder,
-)
-
 
 @_register
 class StrandsDeciderForConditionalGeneration(_Decider, Gemma4ForConditionalGeneration):
@@ -199,7 +187,8 @@ class StrandsDeciderForConditionalGeneration(_Decider, Gemma4ForConditionalGener
     """
 
 
-@_register_unified
+# No decorator: the class inherits vLLM's registration of the unified base, whose
+# Gemma4UnifiedProcessingInfo reads the 12B's Gemma4UnifiedConfig.
 class StrandsDeciderForUnifiedConditionalGeneration(
     _Decider, Gemma4UnifiedForConditionalGeneration
 ):
