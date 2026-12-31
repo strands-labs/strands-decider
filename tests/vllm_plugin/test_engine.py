@@ -15,7 +15,7 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.engine import EngineCoreRequest, PrefixHashConfig
 from vllm.v1.engine.core import EngineCore
 
-from strands_decider.vllm import PLUGIN_ARCHITECTURE, register
+from strands_decider.vllm import PLUGIN_ARCHITECTURE, PLUGIN_ARCHITECTURE_UNIFIED, register
 
 BLOCK = 16
 PROMPT = list(range(100, 140))
@@ -108,9 +108,10 @@ def test_valid_decision_passes(preprocess, boundary):
         (24, {"allowed_token_ids": None, "logprobs": 2}, "allowed_token_ids"),
     ],
 )
-def test_invalid_decision_is_refused(preprocess, boundary, sampling, parameter):
+@pytest.mark.parametrize("architecture", [PLUGIN_ARCHITECTURE, PLUGIN_ARCHITECTURE_UNIFIED])
+def test_invalid_decision_is_refused(preprocess, architecture, boundary, sampling, parameter):
     with pytest.raises(VLLMValidationError) as raised:
-        preprocess(boundary=boundary, **sampling)
+        preprocess(boundary=boundary, architecture=architecture, **sampling)
     assert raised.value.parameter == parameter
 
 

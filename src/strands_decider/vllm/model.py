@@ -1,4 +1,8 @@
-"""Gemma 4 with the V2 readout and prefix-bidirectional attention."""
+"""Gemma 4 with the V2 readout and prefix-bidirectional attention.
+
+Supports any strands-decider v2 checkpoint whose base is ``Gemma4ForConditionalGeneration``
+(E2B, E4B, 26B-A4B, 31B) or ``Gemma4UnifiedForConditionalGeneration`` (12B).
+"""
 
 from __future__ import annotations
 
@@ -16,6 +20,9 @@ from vllm.model_executor.models.gemma4_mm import (
     Gemma4ForConditionalGeneration,
     Gemma4MultiModalProcessor,
     Gemma4ProcessingInfo,
+)
+from vllm.model_executor.models.gemma4_unified import (
+    Gemma4UnifiedForConditionalGeneration,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
@@ -81,6 +88,7 @@ def _check_config(config: VllmConfig) -> None:
 
 @contextmanager
 def _without_sliding_windows() -> Iterator[None]:
+    # The 12B's text layers are built by `gemma4.Gemma4ForCausalLM`, so this one patch covers it.
     import vllm.model_executor.models.gemma4 as gemma4
 
     attention = gemma4.Attention
@@ -172,5 +180,20 @@ _register = MULTIMODAL_REGISTRY.register_processor(
 
 @_register
 class StrandsDeciderForConditionalGeneration(_Decider, Gemma4ForConditionalGeneration):
-    """The E2B layout with the V2 readout and prefix-bidirectional attention. Images are accepted
-    when the checkpoint's decision_config lists them as an input and `--max-images` is positive."""
+    """Any Gemma4ForConditionalGeneration layout (E2B / E4B / 26B-A4B / 31B).
+
+    Images are accepted when the checkpoint's decision_config lists them as an input and
+    ``--max-images`` is positive.
+    """
+
+
+# No decorator: the class inherits vLLM's registration of the unified base, whose
+# Gemma4UnifiedProcessingInfo reads the 12B's Gemma4UnifiedConfig.
+class StrandsDeciderForUnifiedConditionalGeneration(
+    _Decider, Gemma4UnifiedForConditionalGeneration
+):
+    """The unified Gemma 4 layout used by the 12B checkpoint.
+
+    Images are accepted when the checkpoint's decision_config lists them as an input and
+    ``--max-images`` is positive.
+    """
