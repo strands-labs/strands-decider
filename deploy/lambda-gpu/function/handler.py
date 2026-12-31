@@ -70,24 +70,30 @@ def _forward(body: bytes, timeout: float) -> dict[str, Any]:
         raise RuntimeError(f"strands-decider serve unreachable at {BASE_URL}: {e.reason}") from e
 
 
-def handler(event: Any, context: Any) -> dict[str, Any]:
-    # Give the server until just before the invocation deadline to answer; no point waiting
-    # past the point where Lambda will terminate the invocation anyway.
-    remaining = getattr(context, "get_remaining_time_in_millis", lambda: 900_000)() / 1000
-    timeout = max(1.0, remaining - 1.0)
+def _seconds_left(context: Any) -> float:
+    """Seconds until just before the invocation deadline; no point waiting past the point where
+    Lambda will terminate the invocation anyway."""
+    remaining: float = getattr(context, "get_remaining_time_in_millis", lambda: 900_000)() / 1000
+    return remaining - 1.0
 
+
+def handler(event: Any, context: Any) -> dict[str, Any]:
     records = event.get("Records") if isinstance(event, dict) else None
     if not records:
-        return _forward(_request_body(event), timeout=timeout)
+        return _forward(_request_body(event), timeout=max(1.0, _seconds_left(context)))
 
     # SQS/SNS batch: process every record and report per-record failures so successful
     # records are deleted and only the failed ones are retried. Requires ReportBatchItemFailures
-    # on the event-source mapping.
+    # on the event-source mapping. Each record gets the time that is left, and a record with none
+    # left fails here: past the deadline the report is lost and the whole batch is retried.
     failures: list[dict[str, str]] = []
     results: list[dict[str, Any]] = []
     for record in records:
         item_id = record.get("messageId") or record.get("messageID")
         try:
+            timeout = _seconds_left(context)
+            if timeout <= 0:
+                raise TimeoutError("no time left before the invocation deadline")
             results.append(_forward(_record_body(record), timeout=timeout))
         except Exception:
             log.exception("record %s failed", item_id)
