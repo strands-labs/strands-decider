@@ -1,36 +1,16 @@
 // A flat C API over libllama and mtmd for strands_decider.backends.llama_cpp, which calls it
-// through ctypes. It runs the Gemma 4 decoder of a model checkpoint under the prefix_bidir mask
-// and copies out the final-norm hidden state at each question's last token, which the core's
-// readout reads. With a vision tower loaded (sd_load_vision), the state may hold images, whose
-// rows take the place of their placeholders. A call that can fail returns NULL on success, or what
-// failed.
+// through ctypes. It runs a model checkpoint's Gemma 4 decoder under the prefix_bidir mask
+// (designs/architecture.md) and copies out the final-norm hidden state at each question's last
+// token for the core's readout. A call that can fail returns NULL on success, or what failed.
 //
-// prefix_bidir, with S state tokens: a state token sees every state token, in both directions,
-// and no question token; a question token sees the whole prompt, in both directions; no layer
-// limits attention by distance. llama.cpp gives it as two non-causal decodes on one context:
-//   1. The state, all S positions in one non-causal ubatch on an empty cache. With images, text
-//      positions go in by token id and image positions by their rows, in one mixed batch
-//      (llama_batch_ext), so every state position sees every other. mtmd's own helper decodes
-//      each text run and each image separately, so earlier positions would never see later ones.
-//   2. Each question, one non-causal ubatch at positions S.. on top of the cached state. Its
-//      tokens see the state's cells and each other; the state's cells were computed before the
-//      question existed, so they never see it. Its cells are then removed, so the next question
-//      computes exactly what a fresh pass would.
-//
-// Two load-time metadata overrides make every layer of the stock GGUF follow the mask:
-//   gemma4.attention.non_causal_type = 0 (LLAMA_NON_CAUSAL_TYPE_ALL). Gemma 4's default,
-//     SWA_ONLY, keeps the full-attention layers causal in a non-causal context.
-//     The key comes from patches/0001 (stock llama.cpp has no way to change it).
-//   gemma4.attention.sliding_window = 1 << 20, so no sliding-window layer cuts a key.
-//
-// Only the last token of each question is an output. llama.cpp then runs Gemma 4's KV-shared
-// layers (the last 20 of E2B's 35) on that one row, and sizes its buffers for one row of the
-// 262,144-token LM head (n_outputs_max = 1), not one per batch token. The hidden state is read
-// from the graph's "result_norm" tensor through the eval callback: asking for embeddings would make
-// every token an output.
-//
-// An image row is what llama.cpp's Gemma 4 graph expects of an embedding row: it is not scaled by
-// sqrt(n_embd), and its per-layer embedding is the pad token's, as in transformers.
+// llama.cpp gives prefix_bidir as two non-causal decodes on one context:
+//   1. The state, all of it in one ubatch on an empty cache: text by token id and images by their
+//      rows in one mixed batch (llama_batch_ext), so every state position sees every other.
+//   2. Each question in one ubatch on top of the cached state, whose cells never see it; its cells
+//      are then removed, so the next question computes what a fresh pass would.
+// Two load-time overrides make every layer follow the mask (sd_load): non_causal_type = ALL,
+// a key from patches/0001, since Gemma 4's default keeps its full-attention layers causal; and a
+// sliding window of 1 << 20, so no window cuts a key.
 
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -68,7 +48,8 @@ static void sd_log(enum ggml_log_level level, const char * text, void * user_dat
     if (shown >= GGML_LOG_LEVEL_WARN) fputs(text, stderr);
 }
 
-// Observe only "result_norm", the final-norm hidden state of the output rows.
+// Observe only "result_norm", the final-norm hidden state of the output rows. Reading it here,
+// rather than asking for embeddings, keeps the question's last token the only output.
 static bool sd_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     if (strcmp(t->name, "result_norm") != 0) return !ask;
     if (ask) return true;
@@ -164,6 +145,8 @@ const char * sd_load_vision(void * handle, const char * mmproj_path, int image_m
 // Run one image, width x height RGB bytes already at the size the image processor gives it,
 // through the vision tower and its projection, and copy its soft-token rows to out: n_rows rows
 // of n_embd_inp floats, n_rows being the image's placeholders in the prompt.
+// The rows are what llama.cpp's Gemma 4 graph expects of an embedding row: not scaled by
+// sqrt(n_embd), with the pad token's per-layer embedding, as in transformers.
 const char * sd_encode_image(void * handle, const unsigned char * rgb, int width, int height, int n_rows,
                              float * out) {
     sd_handle *         h      = (sd_handle *) handle;
@@ -205,6 +188,8 @@ static void sd_fill(struct llama_batch * b, const int * ids, int n, int pos0) {
 
 // The state as one mixed batch: each position whose id is image_token takes the next of embd's
 // n_rows rows, in order, and every other position its token.
+// mtmd's own helper would decode each text run and each image separately, so earlier positions
+// would never see later ones.
 static const char * sd_decode_mixed_state(sd_handle * h, struct llama_context * ctx, const int * state_ids,
                                           int n_state, int image_token, const float * embd, int n_rows) {
     int n_placeholders = 0;
@@ -258,8 +243,10 @@ const char * sd_forward(void * handle, const int * state_ids, int n_state, int i
     cp.n_ctx             = n_state + longest;  // the state and one question
     cp.n_batch           = n_batch;
     cp.n_ubatch          = n_batch;
-    cp.n_seq_max         = 1;  // lets Gemma 4 run its KV-shared layers on the output row only
-    cp.n_outputs_max     = 1;  // buffers for one output row, not n_batch rows of LM-head logits
+    // One output, the last token: llama.cpp then runs Gemma 4's KV-shared layers (the last 20 of
+    // E2B's 35) on that row only, and sizes its buffers for one row of the 262,144-token LM head.
+    cp.n_seq_max         = 1;
+    cp.n_outputs_max     = 1;
     cp.n_threads         = h->n_threads;
     cp.n_threads_batch   = h->n_threads;
     cp.embeddings        = false;

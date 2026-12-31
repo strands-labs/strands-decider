@@ -1,5 +1,5 @@
 """llama.cpp as a decision backend (strands_decider.decision.DecisionBackend), through the C shim
-in deploy/lambda/function/shim.c.
+in native/llama_cpp/shim.c.
 
 The decoder is a GGUF and, for images, the vision tower an mmproj GGUF. The shim decodes the
 state once, its text and image rows as one non-causal batch, then each question on top of it

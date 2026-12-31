@@ -5,8 +5,8 @@
 !README.md
 !LICENSE
 !src/
-!deploy/lambda/LLAMA_CPP_REV
-!deploy/lambda/patches/
+!native/llama_cpp/
+!tests/llama_cpp_shim/
 !deploy/lambda/requirements/
 !deploy/lambda/function/
 !deploy/lambda/scripts/

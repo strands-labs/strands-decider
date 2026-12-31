@@ -174,12 +174,14 @@ there, set `model_revision` to their commit or `model_digest` to their digest.
 
 ## What the build does
 
-`scripts/build_native.sh` fetches llama.cpp at the commit in `LLAMA_CPP_REV` (release b12383) and
-applies the patch in `patches/`, which lets the shim make Gemma 4's full-attention layers
+The llama.cpp backend's native code is in `native/llama_cpp/` at the repository root.
+`native/llama_cpp/build.sh` fetches llama.cpp at the commit in `LLAMA_CPP_REV` (release b12383)
+and applies the patch in `patches/`, which lets the shim make Gemma 4's full-attention layers
 non-causal. It checks the patch first and stops if it does not apply. It then builds llama.cpp and
-`function/shim.c` into one library for Graviton2 and later, and fails if the library is not arm64
-or holds an instruction Graviton2 lacks (i8mm, bf16, SVE). `scripts/shim_check.py` then converts a
-tiny random Gemma 4 checkpoint with the build's converter and vision-only mmproj step, in f32, and
+`shim.c` into one library for Graviton2 and later, and fails if the library is not arm64 or holds
+an instruction Graviton2 lacks (i8mm, bf16, SVE). `tests/llama_cpp_shim/shim_check.py` then
+converts a tiny random Gemma 4 checkpoint with `native/llama_cpp/convert.py`, which the image's
+own conversion also uses, in f32, and
 runs it in that library against transformers (tests/test_llama_cpp_shim.py runs the same check).
 The build fails unless the conversion, the `prefix_bidir` mask, state reuse, the image rows and the
 answers are the reference's.
