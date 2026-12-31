@@ -123,7 +123,8 @@ On Linux + NVIDIA, the `[vllm]` extra installs a second entry point,
 `strands-decider serve-vllm`, that runs the same checkpoint on stock
 vLLM 0.36 instead of the default `DecisionEngine` / transformers backend.
 The HTTP API is identical — same `POST /v1/systemone`, same response
-shape — so clients do not change.
+shape — so clients do not change, except for the image cap under
+`--max-images`.
 
 ```bash
 pip install "strands-decider[vllm]"
@@ -141,6 +142,9 @@ What this path gives you over the default server:
   head and prefix-bidirectional attention mask are installed in vLLM by
   a plugin (gated by `STRANDS_DECIDER_VLLM_PLUGIN=1`, which the CLI sets
   for you).
+
+Images are only supported through `serve-vllm`, not through `vllm serve`
+with the plugin loaded.
 
 ### Flags worth knowing
 
@@ -177,11 +181,16 @@ The vLLM path has its own flag surface; it does not share `--device`,
   a p5.48xlarge, pass `--tensor-parallel-size 2`.
 - `--limit-concurrency N` caps in-flight HTTP requests at the FastAPI
   layer (default 128). Returns 503 once the ceiling is hit.
+- `--max-images N` caps images per request (default 4). `serve` has no
+  cap, so a request that `serve` answers gets a 422 here when it has more
+  than N images; raise `--max-images` to match. The cap also sets the
+  request-body limit (about 22 MiB per image). Ignored when the
+  checkpoint's `decision_config.inputs` does not list `image`; those
+  checkpoints refuse image requests with HTTP 422.
 
 What is not a flag yet:
 
-- No `--vision` or `--device` — vLLM picks the one CUDA device it sees,
-  and images are refused (see #203).
+- No `--device` — vLLM picks the one CUDA device it sees.
 
 ### GPUs
 
@@ -201,8 +210,8 @@ Tested combinations so far:
 
 See [designs/vllm-inference-flow](../designs/vllm-inference-flow.md) for
 how a request moves through the plugin, how the EngineCore patch makes
-prefix-bidirectional attention safe for prefix caching, and what
-`_check_config` refuses.
+prefix-bidirectional attention safe for prefix caching, and
+[what the plugin refuses](../designs/vllm-inference-flow.md#what-the-plugin-refuses).
 
 ## Deeper reading
 
