@@ -696,6 +696,14 @@ def test_a_partial_hub_snapshot_of_a_quantized_checkpoint_does_not_load(
     with local_hub(Path(checkpoint), tmp_path / "ordinary") as hub:
         hub.download()
         assert not quantized_layers(str(hub.snapshot))
+    new = "d" * 40  # an ordinary revision over the quantized one: `hf download` keeps its quant/
+    with local_hub(Path(checkpoint), tmp_path / "ordinary", new) as hub:
+        hub.download("--local-dir", local)
+        with monkeypatch.context() as m, pytest.raises(ValueError, match="mixes the files"):
+            m.setattr(transformers.Gemma4ForConditionalGeneration, "from_pretrained", None)
+            load(local)
+        hub.download("--local-dir", str(tmp_path / "fresh"))
+        assert not quantized_layers(str(tmp_path / "fresh"))
 
 
 def _with_other_readout(source, to):

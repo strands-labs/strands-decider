@@ -25,6 +25,7 @@ Two runtimes (`mode`):
 from __future__ import annotations
 
 import functools
+import hashlib
 import importlib.util
 import json
 import os
@@ -38,6 +39,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..core.config import FILENAME as SETTINGS_FILE
 from . import cptc
 from .hadamard import hadamard, products
 
@@ -52,14 +54,16 @@ TILE = 16
 def is_quantized(path: str) -> bool:
     """Whether checkpoint directory `path` has a `quant/` folder. One without its quant.json is a
     broken copy, which `read_config` reports, not an unquantized checkpoint. A download that left
-    the folder out is not one either: it raises ValueError, and so does one that may have."""
-    if os.path.isdir(os.path.join(path, QUANT_DIR)):
+    the folder out is not one either: it raises ValueError, and so does one that may have, or one
+    whose folder is not from the same revision as its other files."""
+    if _has_quant(path):
         return True
     if _left_out(path):
         raise ValueError(
             f"{path} is an incomplete download: its repository has a {QUANT_DIR}/ folder "
             "(training.quantize), and this copy does not. Its original weights would be used with "
-            "the temperature fitted for the quantized ones. Download the whole repository"
+            "the temperature fitted for the quantized ones. Download the whole repository, into an "
+            "empty directory if this one has held another revision"
         )
     return False
 
@@ -75,10 +79,10 @@ def unread(checkpoint: str, reader: str) -> str:
 
 def refuse_unread(checkpoint: str, reader: str, revision: str | None = None) -> None:
     """Raise ValueError if `checkpoint`, a directory or a Hub repo at `revision`, is quantized, or
-    is a download of a quantized one. `reader` loads only a checkpoint's own weights. A Hub repo
-    whose files cannot be listed, or a download of one, is refused too."""
+    is a download of a quantized one or of mixed revisions. `reader` loads only a checkpoint's own
+    weights. A Hub repo whose files cannot be listed, or a download of one, is refused too."""
     if os.path.isdir(checkpoint):
-        quantized = os.path.isdir(os.path.join(checkpoint, QUANT_DIR)) or _left_out(checkpoint)
+        quantized = _has_quant(checkpoint) or _left_out(checkpoint)
     else:
         quantized = _names_quant(_repo_files(checkpoint, revision))
     if quantized:
@@ -119,6 +123,76 @@ def _left_out(path: str) -> bool:
 _RECORDS = Path(".cache", "huggingface", "download")
 
 
+def _has_quant(path: str) -> bool:
+    """Whether directory `path` has a `quant/` folder. Raises ValueError if the folder and the
+    checkpoint's other files are known to be from different places."""
+    if not os.path.isdir(os.path.join(path, QUANT_DIR)):
+        return False
+    _refuse_mixed(path)
+    return True
+
+
+def _refuse_mixed(path: str) -> None:
+    """Raise ValueError if `path`, which has a `quant/` folder, is a `--local-dir` download whose
+    quantized layers, weights and settings are not all of one revision. `hf download` into a
+    directory that holds another revision keeps the files that the new one does not have.
+
+    A temperature refitted in place leaves the records as they are. Layers quantized in place have
+    none, and are admitted once the downloaded temperature has been replaced."""
+    real = Path(os.path.realpath(path))
+    layers = [f"{QUANT_DIR}/{name}" for name in (CONFIG_FILE, WEIGHTS_FILE)]
+    others = [SETTINGS_FILE, "config.json", *sorted(f.name for f in real.glob("*.safetensors"))]
+    for root in (real, *real.parents):
+        records = root / _RECORDS / real.relative_to(root)
+        commits = {
+            name: _record(records / f"{name}.metadata")[0]
+            for name in (*layers, *others)
+            if (real / name).is_file()
+        }
+        if any(commit is not None for commit in commits.values()):
+            break
+    else:
+        return
+    of_layers = {commits[name] for name in layers if name in commits}
+    of_others = {commits[name] for name in others if name in commits}
+    if len(of_others) == 1 and _COMMIT.fullmatch(next(iter(of_others)) or ""):
+        if of_layers <= of_others:
+            return
+        settings = real / SETTINGS_FILE
+        if of_layers == {None} and settings.is_file():
+            etag = _record(records / f"{SETTINGS_FILE}.metadata")[1]
+            if etag not in _etags(settings.read_bytes()):
+                return
+    selected = commits.get(SETTINGS_FILE) or ""
+    command = ["hf", "download", "REPO"]
+    command += ["--revision", selected] if _COMMIT.fullmatch(selected) else []
+    sources = "; ".join(
+        f"{name}: {'not downloaded' if commit is None else commit or 'unreadable record'}"
+        for name, commit in commits.items()
+    )
+    raise ValueError(
+        f"{path} mixes the files of different revisions, so its {QUANT_DIR}/ folder may not belong "
+        "with its weights and its temperature: `hf download` keeps the files that a directory "
+        "already has and the new revision does not. Download into an empty directory instead: "
+        f"`{shlex.join(command)} --local-dir EMPTY_DIR`, with the repository's name for REPO and "
+        f"the revision that you want. The commit of each file here: {sources}"
+    )
+
+
+def _record(path: Path) -> tuple[str | None, str]:
+    """The commit and the etag in a download's record of one file; (None, "") without a record."""
+    if not path.is_file():
+        return None, ""
+    commit, etag, *_ = [*path.read_text("utf-8").split("\n"), "", ""]
+    return commit.strip(), etag.strip()
+
+
+def _etags(content: bytes) -> tuple[str, str]:
+    """The Hub's etags for a file with this content: its git blob's id, or in LFS its SHA-256."""
+    blob = hashlib.sha1(b"blob %d\0" % len(content) + content, usedforsecurity=False)
+    return blob.hexdigest(), hashlib.sha256(content).hexdigest()
+
+
 def _local_dir_files(root: Path, records: list[Path]) -> list[str]:
     """The files of each revision that `records`, of files in the `--local-dir` download `root`,
     name. Only a download of the whole repo, or of a pattern, keeps the list of them."""
@@ -128,7 +202,7 @@ def _local_dir_files(root: Path, records: list[Path]) -> list[str]:
     # Oldest first: the commands for two unlisted revisions then end with the newest one's files.
     records = sorted(records, key=lambda record: record.stat().st_mtime)
     files = []
-    for commit in dict.fromkeys(r.read_text("utf-8").partition("\n")[0] for r in records):
+    for commit in dict.fromkeys(_record(r)[0] or "" for r in records):
         known = _COMMIT.fullmatch(commit)
         try:
             if not known:
@@ -184,6 +258,9 @@ def _repo_files(repo: str, revision: str | None, cache: str | None = None) -> li
 
 
 def read_config(path: str) -> dict[str, Any]:
+    """The quant.json of checkpoint `path`. Raises ValueError as `is_quantized` does if the
+    folder is not from the same revision as the checkpoint's other files."""
+    _has_quant(path)
     with open(os.path.join(path, QUANT_DIR, CONFIG_FILE), encoding="utf-8") as fh:
         config: dict[str, Any] = json.load(fh)
     return config

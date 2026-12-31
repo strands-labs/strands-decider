@@ -204,11 +204,11 @@ find -L . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | xargs -d '\n' sha
 
 `scripts/build_artifact.py` checks the checkpoint as the function will, so a checkpoint without a
 `decision_config.json` fails the build before anything is converted. So does a quantized checkpoint
-from `training.quantize`, one with a `quant/` folder or a download that left it out: the converter
-would read its original weights, not the quantized ones that its temperature was fitted for. Deploy
-the checkpoint it was made from. A local download that cannot tell, such as one fetched file by
-file, fails with the `hf download` command that settles it. The script then converts the
-checkpoint with llama.cpp's own `convert_hf_to_gguf.py`, in two parts:
+from `training.quantize`: a directory with a `quant/` folder, or a download that left it out or kept
+it from another revision. The converter would read its original weights, not the quantized ones that
+its temperature was fitted for. Deploy the checkpoint it was made from. A local download that cannot
+tell, such as one fetched file by file, fails with the `hf download` command that settles it. The
+script then converts the checkpoint with llama.cpp's own `convert_hf_to_gguf.py`, in two parts:
 
 - the decoder to BF16, then to Q8_0 with `llama-quantize`, the lowest-precision type that keeps
   the reference's answers (4.95 GB for E2B);

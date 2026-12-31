@@ -21,6 +21,11 @@ cache and in a `--local-dir` directory. A model downloaded one file at a time, o
 by huggingface_hub 1.21 or earlier, has no such list, and the server refuses it:
 run the `hf download` command in the error once, with network access.
 
+Download each revision into its own directory. `hf download --local-dir` keeps
+the files that the directory already has and the new revision does not, so a
+quantized checkpoint's `quant/` folder can stay beside another revision's weights
+and temperature. The server refuses such a directory.
+
 ## HTTP API
 
 The server exposes three endpoints:

@@ -1,5 +1,5 @@
-"""A Hugging Face Hub on this machine with one model repo, `org/m` at COMMIT, for tests that need
-what the real `hf download` leaves on disk. `download` runs it against this Hub."""
+"""A Hugging Face Hub on this machine with one model repo, `org/m` at one commit, for tests that
+need what the real `hf download` leaves on disk. `download` runs it against this Hub."""
 
 from __future__ import annotations
 
@@ -20,10 +20,10 @@ COMMIT = "c" * 40
 
 
 class LocalHub:
-    def __init__(self, url: str, cache: Path):
+    def __init__(self, url: str, cache: Path, commit: str):
         self.url, self.cache = url, cache
         self.repo = cache / "models--org--m"
-        self.snapshot = self.repo / "snapshots" / COMMIT
+        self.snapshot = self.repo / "snapshots" / commit
 
     def download(self, *args: str, command: list[str] | None = None) -> None:
         """Run `hf download org/m *args`, or `command`, an `hf` command line."""
@@ -43,8 +43,8 @@ class LocalHub:
 
 
 @contextmanager
-def local_hub(source: Path, cache: Path) -> Iterator[LocalHub]:
-    """The Hub whose repo has the files of directory `source`, read at each request."""
+def local_hub(source: Path, cache: Path, commit: str = COMMIT) -> Iterator[LocalHub]:
+    """The Hub whose repo has the files of directory `source`, read at each request, at `commit`."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -58,7 +58,7 @@ def local_hub(source: Path, cache: Path) -> Iterator[LocalHub]:
                 ]  # fmt: skip
                 self._send(json.dumps(tree).encode(), "application/json")
             elif path.startswith(f"/api/models/{REPO}"):
-                self._send(json.dumps({"id": REPO, "sha": COMMIT}).encode(), "application/json")
+                self._send(json.dumps({"id": REPO, "sha": commit}).encode(), "application/json")
             elif path.startswith(f"/{REPO}/resolve/"):
                 file = source / path.split("/", 5)[5]
                 self._send(file.read_bytes(), "application/octet-stream", _oid(file))
@@ -71,7 +71,7 @@ def local_hub(source: Path, cache: Path) -> Iterator[LocalHub]:
             self.send_response(200)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("X-Repo-Commit", COMMIT)
+            self.send_header("X-Repo-Commit", commit)
             if etag:
                 self.send_header("ETag", f'"{etag}"')
             self.end_headers()
@@ -84,11 +84,13 @@ def local_hub(source: Path, cache: Path) -> Iterator[LocalHub]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        yield LocalHub(f"http://127.0.0.1:{server.server_port}", cache)
+        yield LocalHub(f"http://127.0.0.1:{server.server_port}", cache, commit)
     finally:
         server.shutdown()
         server.server_close()
 
 
 def _oid(path: Path) -> str:
-    return hashlib.sha1(path.read_bytes()).hexdigest()
+    """The file's git blob id, the Hub's etag for a file outside LFS."""
+    content = path.read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest()

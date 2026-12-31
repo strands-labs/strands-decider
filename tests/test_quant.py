@@ -602,6 +602,145 @@ def test_only_the_downloaded_folders_of_a_local_dir_need_its_file_list(offline_h
     assert not runtime.is_quantized(str(local / "made"))
 
 
+OLD, NEW = "a" * 40, "b" * 40
+SETTINGS = "decision_config.json"
+CPTC_REPO = [*WHOLE, SETTINGS]
+PLAIN_REPO = [*PLAIN, SETTINGS]
+
+
+@pytest.fixture
+def revisions(tmp_path, monkeypatch):
+    """`revisions(commit, files, *args)` runs `hf download *args` for a repo with these files at
+    `commit`; their content names it, but for config.json, which no revision changes."""
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
+
+    def download(commit, files, *args, command=None):
+        source = tmp_path / "revisions" / commit
+        for name in files:
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_text(name if name == "config.json" else f"{name} {commit}")
+        with local_hub(source, tmp_path / "cache", commit) as hub:
+            hub.download(*args, command=command)
+
+    return download
+
+
+def _refused_as_mixed(path):
+    for read in (
+        runtime.is_quantized,
+        runtime.read_config,
+        lambda path: runtime.refuse_unread(path, "vLLM"),
+    ):
+        with pytest.raises(ValueError, match="mixes the files of different revisions") as refused:
+            read(path)
+    return str(refused.value)
+
+
+def test_layers_that_a_full_refresh_left_behind_are_refused(revisions, tmp_path):
+    """The new revision is an ordinary checkpoint; `hf download` does not delete the old quant/."""
+    local = str(tmp_path / "local")
+    revisions(OLD, CPTC_REPO, "--local-dir", local)
+    assert runtime.is_quantized(local)
+    revisions(NEW, PLAIN_REPO, "--local-dir", local)
+    assert os.path.isdir(os.path.join(local, "quant"))
+    command = shlex.split(re.search("`(hf download REPO.+?)`", _refused_as_mixed(local))[1])
+    assert command[command.index("--revision") + 1] == NEW
+    fresh = str(tmp_path / "fresh")
+    named = {"REPO": "org/m", "EMPTY_DIR": fresh}
+    revisions(NEW, PLAIN_REPO, command=[named.get(word, word) for word in command])
+    assert not runtime.is_quantized(fresh)
+    runtime.refuse_unread(fresh, "vLLM")
+    # The old revision again: every file in the directory is one that it has.
+    revisions(OLD, CPTC_REPO, "--local-dir", local)
+    assert runtime.is_quantized(local)
+
+
+@pytest.mark.parametrize("first", [CPTC_REPO, PLAIN_REPO])
+def test_a_full_refresh_to_a_quantized_revision_is_admitted(first, revisions, tmp_path):
+    local = str(tmp_path / "local")
+    revisions(OLD, first, "--local-dir", local)
+    revisions(NEW, CPTC_REPO, "--local-dir", local)
+    assert runtime.is_quantized(local)
+
+
+@pytest.mark.parametrize(
+    "refresh",
+    [
+        [SETTINGS],
+        ["model.safetensors"],
+        ["quant/quant.json"],
+        ["--include", "quant/*"],
+        ["--exclude", "quant/*"],
+        ["--exclude", SETTINGS],
+    ],
+    ids=" ".join,
+)
+def test_a_partial_refresh_of_a_quantized_checkpoint_is_refused(refresh, revisions, tmp_path):
+    local = str(tmp_path / "local")
+    revisions(OLD, CPTC_REPO, "--local-dir", local)
+    revisions(NEW, CPTC_REPO, *refresh, "--local-dir", local)
+    _refused_as_mixed(local)
+
+
+def test_a_file_that_no_answer_depends_on_may_be_of_another_revision(revisions, tmp_path):
+    local = str(tmp_path / "local")
+    revisions(OLD, [*CPTC_REPO, "README.md"], "--local-dir", local)
+    revisions(NEW, [*CPTC_REPO, "README.md"], "README.md", "--local-dir", local)
+    assert runtime.is_quantized(local)
+
+
+def test_a_quantized_download_file_by_file_is_one_revision(revisions, tmp_path):
+    local = tmp_path / "local"
+    for name in CPTC_REPO:
+        revisions(OLD, CPTC_REPO, name, "--local-dir", str(local))
+    assert runtime.is_quantized(str(local))
+    record = local / ".cache" / "huggingface" / "download" / f"{SETTINGS}.metadata"
+    record.write_text("")
+    assert "unreadable record" in _refused_as_mixed(str(local))
+
+
+def test_a_temperature_refitted_in_a_download_is_admitted(revisions, tmp_path):
+    local = tmp_path / "local"
+    revisions(OLD, CPTC_REPO, "--local-dir", str(local))
+    (local / SETTINGS).write_text("refitted")
+    assert runtime.is_quantized(str(local))
+    revisions(NEW, PLAIN_REPO, "--exclude", SETTINGS, "--local-dir", str(local))
+    _refused_as_mixed(str(local))
+
+
+def _made_here(local, files=CPTC_REPO):
+    for name in files:
+        (local / name).parent.mkdir(parents=True, exist_ok=True)
+        (local / name).write_text("made here")
+
+
+def test_a_checkpoint_made_here_is_refused_once_a_download_replaces_its_files(revisions, tmp_path):
+    local = tmp_path / "local"
+    _made_here(local)
+    assert runtime.is_quantized(str(local))
+    revisions(NEW, ["tokenizer.json"], "tokenizer.json", "--local-dir", str(local))
+    assert runtime.is_quantized(str(local))
+    revisions(NEW, PLAIN_REPO, "--local-dir", str(local))
+    assert "quant/quant.json: not downloaded" in _refused_as_mixed(str(local))
+
+
+def test_layers_added_to_a_download_need_their_own_temperature(revisions, tmp_path):
+    local = tmp_path / "local"
+    revisions(OLD, PLAIN_REPO, "--local-dir", str(local))
+    _made_here(local, WHOLE[2:])
+    _refused_as_mixed(str(local))
+    (local / SETTINGS).write_text("refitted")
+    assert runtime.is_quantized(str(local))
+
+
+def test_a_refreshed_checkpoint_in_a_folder_of_its_repo_is_refused(revisions, tmp_path):
+    local = tmp_path / "local"
+    revisions(OLD, [f"a/{name}" for name in CPTC_REPO], "--local-dir", str(local))
+    assert runtime.is_quantized(str(local / "a"))
+    revisions(NEW, [f"a/{name}" for name in PLAIN_REPO], "--local-dir", str(local))
+    _refused_as_mixed(str(local / "a"))
+
+
 def test_apply_refuses_layers_the_torso_lacks(tmp_path):
     os.makedirs(tmp_path / "quant")
     (tmp_path / "quant" / "quant.json").write_text(

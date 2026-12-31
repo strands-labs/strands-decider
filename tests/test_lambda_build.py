@@ -223,3 +223,21 @@ def test_a_partial_download_of_a_quantized_checkpoint_is_refused(build_artifact,
         build_artifact.fetch(str(hub.snapshot), None, tmp_path)
     with pytest.raises(SystemExit, match=r"cannot tell .*`hf download"):
         build_artifact.fetch(str(tmp_path / "local"), None, tmp_path)
+
+
+def test_a_refresh_that_left_a_quant_folder_behind_is_refused(build_artifact, tmp_path):
+    from hub_support import local_hub
+
+    local = str(tmp_path / "local")
+    for commit, files in (
+        ("a" * 40, ["config.json", "quant/quant.json"]),
+        ("b" * 40, ["config.json"]),
+    ):
+        source = tmp_path / commit
+        for name in files:
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_text("{}")
+        with local_hub(source, tmp_path / "cache", commit) as hub:
+            hub.download("--local-dir", local)
+    with pytest.raises(SystemExit, match=r"mixes the files .*`hf download"):
+        build_artifact.fetch(local, None, tmp_path)
