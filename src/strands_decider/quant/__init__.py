@@ -13,6 +13,6 @@ Only `nn.Linear` layers inside the decoder blocks are quantized; the readout, th
 embeddings stay as they are. `training.quantize` writes quantized checkpoints.
 """
 
-from .runtime import MODES, QUANT_DIR, apply, is_quantized, unread
+from .runtime import MODES, QUANT_DIR, apply, is_quantized, refuse_unread, unread
 
-__all__ = ["MODES", "QUANT_DIR", "apply", "is_quantized", "unread"]
+__all__ = ["MODES", "QUANT_DIR", "apply", "is_quantized", "refuse_unread", "unread"]

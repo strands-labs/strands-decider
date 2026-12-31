@@ -28,6 +28,7 @@ import functools
 import importlib.util
 import json
 import os
+import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -58,6 +59,58 @@ def unread(checkpoint: str, reader: str) -> str:
         f"{checkpoint} has a {QUANT_DIR}/ folder (training.quantize), which {reader} does not read: "
         "it would use the original weights with the temperature fitted for the quantized ones. Use "
         "the checkpoint that this one was made from; `strands-decider serve` reads this one"
+    )
+
+
+def refuse_unread(checkpoint: str, reader: str, revision: str | None = None) -> None:
+    """Raise ValueError if `checkpoint`, a directory or a Hub repo at `revision`, is quantized.
+    `reader` loads only a checkpoint's own weights. A Hub cache snapshot holds the files that were
+    asked for, not all that the repo has, so one without `quant/` is judged by the repo's file
+    list. A repo whose files cannot be listed is refused too."""
+    if is_quantized(checkpoint):
+        raise ValueError(unread(checkpoint, reader))
+    repo, cache = checkpoint, None
+    if os.path.isdir(checkpoint):
+        snapshot = _SNAPSHOT.fullmatch(os.path.realpath(checkpoint))
+        if snapshot is None:
+            return
+        cache, repo, revision = snapshot["cache"], snapshot["repo"].replace("--", "/"), snapshot[3]
+    if any(name.startswith(f"{QUANT_DIR}/") for name in _repo_files(repo, revision, cache)):
+        raise ValueError(unread(checkpoint, reader))
+
+
+# A repo's directory in the Hub cache, at one commit.
+_SNAPSHOT = re.compile(r"(?P<cache>.+)/models--(?P<repo>[^/]+)/snapshots/([0-9a-f]{40})")
+
+
+def _repo_files(repo: str, revision: str | None, cache: str | None) -> list[str]:
+    """The files of Hub repo `repo` at `revision`: the Hub's list, or the one that a download of
+    the repo leaves in the cache. The cache comes first for a commit, whose files are fixed."""
+    import huggingface_hub
+
+    # vLLM passes a `str` that reads as the branch and carries the commit it resolved to.
+    revision = getattr(revision, "resolved", revision)
+
+    def hub() -> list[str]:
+        return list(huggingface_hub.HfApi().list_repo_files(repo, revision=revision))
+
+    def cached() -> list[str]:
+        tree = huggingface_hub.get_cached_repo_tree(repo, revision=revision, cache_dir=cache)
+        return [file.path for file in tree]
+
+    lookups = {"the Hub": hub, "the cache": cached}
+    commit = re.fullmatch("[0-9a-f]{40}", revision or "")
+    failed = []
+    for where in reversed(lookups) if commit else lookups:
+        try:
+            return lookups[where]()
+        except Exception as e:  # offline, private, no such repo, never downloaded, ...
+            failed.append(f"{where}: {type(e).__name__}: {e}")
+    at = f" --revision {revision}" if revision else ""
+    raise ValueError(
+        f"{repo}: cannot tell whether it has a {QUANT_DIR}/ folder, because its files could not be "
+        f"listed. With network access, `hf download {repo}{at}` keeps the list for offline use. "
+        + "; ".join(failed)
     )
 
 

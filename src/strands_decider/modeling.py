@@ -29,7 +29,7 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
-from . import expert_lora, prefix_split_attention
+from . import expert_lora, prefix_split_attention, quant
 from .core import CODE_TOKEN_IDS, MAX_CODES, DecisionConfig, load_readout
 
 # Large negative rather than -inf: keeps softmax finite under autocast/bf16, where
@@ -497,8 +497,12 @@ class StrandsDeciderModel(nn.Module):
         *,
         device_map: str | None = None,
         attn_implementation: str | None = None,
+        reads_quant: bool = False,
     ) -> StrandsDeciderModel:
-        """Load the base model's torso (AutoModel, so no LM head) and attach LoRA."""
+        """Load the base model's torso (AutoModel, so no LM head) and attach LoRA. A base with a
+        `quant/` folder is refused, unless the caller installs those layers (`reads_quant`)."""
+        if not reads_quant:
+            quant.refuse_unread(config.base_model, "training", config.base_revision)
         tok = AutoTokenizer.from_pretrained(config.base_model, revision=config.base_revision)
         if tok.pad_token is None:
             tok.pad_token = tok.eos_token
@@ -764,11 +768,12 @@ class StrandsDeciderModel(nn.Module):
                 host_embeddings=bool(host_embeddings),
             )
             model = cls.from_pretrained_base(
-                config, device_map=device_map, attn_implementation=attn_implementation
+                config,
+                device_map=device_map,
+                attn_implementation=attn_implementation,
+                reads_quant=True,
             )
             model.set_readout(path)
-            from . import quant
-
             quantized = quant.is_quantized(path)
             if bf16_readout or quantized:
                 model.head.to(torch.bfloat16)
@@ -795,6 +800,8 @@ class StrandsDeciderModel(nn.Module):
         if config.force_bos:  # saved with the tokenizer; this only guards a lossy save
             ensure_bos(tok)
 
+        if trainable:
+            quant.refuse_unread(config.base_model, "training", config.base_revision)
         torso = cls._load_torso(config, device_map, attn_implementation)
         impl = serving_attn_override(config, torso.config, trainable, attn_implementation)
         if impl:

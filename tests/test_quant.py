@@ -7,7 +7,9 @@ import itertools
 import json
 import math
 import os
+from types import SimpleNamespace
 
+import huggingface_hub
 import pytest
 import torch
 import torch.nn.functional as F
@@ -384,6 +386,93 @@ def test_a_quant_folder_without_its_config_is_not_an_unquantized_checkpoint(tmp_
     assert runtime.is_quantized(str(tmp_path))
     with pytest.raises(FileNotFoundError, match=r"quant\.json"):
         runtime.apply(torch.nn.Module(), str(tmp_path))
+
+
+PLAIN = ["config.json", "model.safetensors"]
+WHOLE = [*PLAIN, "quant/quant.json", "quant/weights.safetensors"]
+PARTIAL = [*PLAIN, "quant/weights.safetensors"]
+COMMIT = "c" * 40
+
+
+def _hub(monkeypatch, listed=None, cached=None):
+    """A Hub, and a cache, that list these files (None: they cannot); returns what they are asked."""
+    asked = []
+
+    def list_repo_files(self, repo, *, revision=None):
+        asked.append(("hub", repo, revision))
+        if listed is None:
+            raise ConnectionError("no network")
+        return listed
+
+    def cached_tree(repo, *, revision=None, cache_dir=None):
+        asked.append(("cache", repo, revision))
+        if cached is None:
+            raise LookupError("never downloaded")
+        return [SimpleNamespace(path=name) for name in cached]
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "list_repo_files", list_repo_files)
+    monkeypatch.setattr(huggingface_hub, "get_cached_repo_tree", cached_tree, raising=False)
+    return asked
+
+
+@pytest.mark.parametrize("files", [WHOLE, PARTIAL])
+def test_an_unread_quant_folder_is_refused_on_the_hub(files, monkeypatch):
+    asked = _hub(monkeypatch, listed=files)
+    with pytest.raises(ValueError, match="org/m has a quant/ folder"):
+        runtime.refuse_unread("org/m", "vLLM", "v2")
+    assert asked == [("hub", "org/m", "v2")]
+    _hub(monkeypatch, cached=files)  # offline
+    with pytest.raises(ValueError, match="org/m has a quant/ folder"):
+        runtime.refuse_unread("org/m", "vLLM", "v2")
+
+
+def test_an_ordinary_hub_repo_is_admitted_by_its_file_list(monkeypatch):
+    asked = _hub(monkeypatch, listed=PLAIN)
+    runtime.refuse_unread("org/m", "vLLM")
+    assert asked == [("hub", "org/m", None)]
+    asked = _hub(monkeypatch, cached=PLAIN)
+    runtime.refuse_unread("org/m", "vLLM")
+    assert asked == [("hub", "org/m", None), ("cache", "org/m", None)]
+
+    class Resolved(str):  # as huggingface_hub.ResolvedRevision, which vLLM passes
+        resolved = COMMIT
+
+    asked = _hub(monkeypatch, listed=PLAIN)
+    runtime.refuse_unread("org/m", "vLLM", Resolved("main"))
+    assert asked == [("cache", "org/m", COMMIT), ("hub", "org/m", COMMIT)]
+
+
+def test_a_hub_repo_that_cannot_be_listed_is_refused(monkeypatch):
+    _hub(monkeypatch)
+    with pytest.raises(
+        ValueError, match=r"cannot tell whether .*`hf download org/m --revision v2`"
+    ):
+        runtime.refuse_unread("org/m", "vLLM", "v2")
+
+
+def test_a_cache_snapshot_without_the_folder_is_judged_by_the_repos_files(tmp_path, monkeypatch):
+    """vLLM offline passes the snapshot's path, and the snapshot may be a partial download."""
+    snapshot = tmp_path / "models--org--m" / "snapshots" / COMMIT
+    snapshot.mkdir(parents=True)
+    for files in (WHOLE, PARTIAL):
+        asked = _hub(monkeypatch, cached=files)
+        with pytest.raises(ValueError, match="has a quant/ folder"):
+            runtime.refuse_unread(str(snapshot), "vLLM")
+        assert asked == [("cache", "org/m", COMMIT)]
+    _hub(monkeypatch, cached=PLAIN)
+    runtime.refuse_unread(str(snapshot), "vLLM")
+    _hub(monkeypatch)
+    with pytest.raises(ValueError, match="cannot tell"):
+        runtime.refuse_unread(str(snapshot), "vLLM")
+
+
+def test_a_local_directory_is_judged_by_its_folder_alone(tmp_path, monkeypatch):
+    asked = _hub(monkeypatch)
+    runtime.refuse_unread(str(tmp_path), "vLLM")
+    (tmp_path / "quant").mkdir()
+    with pytest.raises(ValueError, match="has a quant/ folder"):
+        runtime.refuse_unread(str(tmp_path), "vLLM")
+    assert not asked
 
 
 def test_apply_refuses_layers_the_torso_lacks(tmp_path):

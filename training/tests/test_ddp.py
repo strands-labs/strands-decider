@@ -218,6 +218,7 @@ def worker(cfg_path: str) -> None:
     """One rank: train with the tiny model, recording gradients and trained rows."""
     torch.set_num_threads(1)
     import training.train as T
+    from strands_decider import quant
     from strands_decider.modeling import StrandsDeciderModel
     from training.data.collate import SystemOneCollator
 
@@ -229,6 +230,7 @@ def worker(cfg_path: str) -> None:
     torso_dir = spec.pop("torso", None)
     if torso_dir:  # init_from: the base model of the checkpoint
         StrandsDeciderModel._load_torso = staticmethod(_load_saved_torso(torso_dir))
+        quant.refuse_unread = lambda *args: None  # "tiny" is not a Hub repo
     rank = int(os.environ.get("RANK", "0"))
 
     grads, init = [], []

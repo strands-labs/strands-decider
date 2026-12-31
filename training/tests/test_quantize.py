@@ -7,7 +7,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import types
 
+import huggingface_hub
 import pytest
 import torch
 
@@ -19,13 +21,13 @@ from core_support import gemma4_file  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
 from typer.testing import CliRunner  # noqa: E402
 
-from strands_decider import core, quant  # noqa: E402
+from strands_decider import core, modeling, quant  # noqa: E402
 from strands_decider.backends.transformers import load_backend  # noqa: E402
 from strands_decider.core import Request  # noqa: E402
 from strands_decider.decision import load_decision_engine  # noqa: E402
 from strands_decider.modeling import HostEmbedding, StrandsDeciderModel  # noqa: E402
 from strands_decider.quant import runtime  # noqa: E402
-from training import quantize  # noqa: E402
+from training import quantize, train  # noqa: E402
 from training.data.format import Example  # noqa: E402
 
 LAYERS = ["sliding_attention", "full_attention"] * 2
@@ -570,18 +572,88 @@ def test_a_shard_that_lacks_a_tensor_is_not_joined(shard, tmp_path):
     _refused(f"{name}.scale is not stored", out, "merge", out, str(cut))
 
 
+class _WeightsLoading(Exception):
+    pass
+
+
+@pytest.fixture
+def no_weights(monkeypatch):
+    """Stops where the base's weights would load; returns the (base, revision) that got there."""
+    reached = []
+
+    def stop(base, **kwargs):
+        reached.append((base, kwargs["revision"]))
+        raise _WeightsLoading
+
+    monkeypatch.setattr(transformers.Gemma4ForConditionalGeneration, "from_pretrained", stop)
+    return reached
+
+
 @pytest.mark.parametrize("key", ["init_from", "base_model"])
-def test_training_does_not_start_from_a_quantized_checkpoint(key, shard, tmp_path, monkeypatch):
+def test_training_does_not_start_from_a_quantized_checkpoint(
+    key, checkpoint, shard, tmp_path, no_weights
+):
     """It would train on the original weights that the quantized checkpoint links to."""
-    import training.train as T
-
-    def no_load(*args, **kwargs):
-        raise AssertionError("the base loaded before the checkpoint was admitted")
-
-    monkeypatch.setattr(StrandsDeciderModel, "from_pretrained_base", no_load)
-    config = T.TrainConfig(**{key: shard}, output_dir=str(tmp_path / "run"))
+    run = {"output_dir": str(tmp_path / "run")}
     with pytest.raises(ValueError, match="has a quant/ folder"):
-        T.train(config)
+        train.train(train.TrainConfig(**{key: shard}, **run))
+    assert not no_weights
+    with pytest.raises(_WeightsLoading):
+        train.train(train.TrainConfig(**{key: checkpoint}, **run))
+    assert no_weights == [(checkpoint, None)]
+
+
+@pytest.fixture
+def hub(checkpoint, monkeypatch):
+    """Hub repo org/m, whose files are `checkpoint`'s and `hub.extra`; `hub.asked` is the
+    revisions whose files were listed."""
+    state = types.SimpleNamespace(extra=[], asked=[])
+
+    def list_repo_files(self, repo, *, revision=None):
+        assert repo == "org/m"
+        state.asked.append(revision)
+        return [*os.listdir(checkpoint), *state.extra]
+
+    def local(cls):
+        load = cls.from_pretrained
+        monkeypatch.setattr(cls, "from_pretrained", lambda name, **kwargs: load(checkpoint))
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "list_repo_files", list_repo_files)
+    monkeypatch.setattr(modeling, "snapshot_download", lambda repo, revision=None: checkpoint)
+    local(transformers.AutoConfig)
+    local(transformers.AutoTokenizer)
+    return state
+
+
+def _adapter_on(base, revision, path):
+    """The files of an adapter checkpoint that load before its base does."""
+    config = modeling.StrandsDeciderConfig(base_model=base, base_revision=revision)
+    (path / "lora").mkdir(parents=True)
+    (path / modeling.CONFIG_NAME).write_text(config.to_json())
+    save_file({"x": torch.zeros(1)}, path / "head.safetensors")
+    return str(path)
+
+
+@pytest.mark.parametrize("start", ["base_model", "init_from", "adapter"])
+@pytest.mark.parametrize("files", [["quant/quant.json", "quant/weights.safetensors"],
+                                   ["quant/weights.safetensors"]])  # fmt: skip
+def test_training_does_not_start_from_a_quantized_hub_revision(
+    start, files, tmp_path, hub, no_weights
+):
+    revision = None if start == "init_from" else "b" * 40
+    config = {
+        "base_model": {"base_model": "org/m", "base_revision": revision},
+        "init_from": {"init_from": "org/m"},
+        "adapter": {"init_from": _adapter_on("org/m", revision, tmp_path / "adapter")},
+    }[start]
+    config["output_dir"] = str(tmp_path / "run")
+    with pytest.raises(_WeightsLoading):
+        train.train(train.TrainConfig(**config))
+    assert no_weights == [("org/m", revision)] and hub.asked == [revision]
+    hub.extra = files
+    with pytest.raises(ValueError, match="org/m has a quant/ folder"):
+        train.train(train.TrainConfig(**config))
+    assert len(no_weights) == 1 and hub.asked == [revision] * 2
 
 
 def _with_other_readout(source, to):

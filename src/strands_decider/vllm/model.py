@@ -98,15 +98,13 @@ def _without_sliding_windows() -> Iterator[None]:
 class _Decider:
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         _check_config(vllm_config)
+        model = vllm_config.model_config
+        quant.refuse_unread(model.model, "vLLM", model.revision)
         with _without_sliding_windows():
             super().__init__(vllm_config=vllm_config, prefix=prefix)
-        model = vllm_config.model_config
         raw = get_hf_file_to_dict("decision_config.json", model.model, model.revision)
         if raw is None:
             raise ValueError(f"strands-decider: {model.model!r} has no decision_config.json")
-        quant_config = f"{quant.QUANT_DIR}/{quant.runtime.CONFIG_FILE}"
-        if get_hf_file_to_dict(quant_config, model.model, model.revision) is not None:
-            raise ValueError(quant.unread(model.model, "vLLM"))
         decision = core.DecisionConfig.model_validate(raw)
         text = model.hf_text_config
         self.softcap = decision.final_logit_softcapping

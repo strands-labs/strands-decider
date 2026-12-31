@@ -30,8 +30,7 @@ class Settings:
 def settings(args: argparse.Namespace) -> Settings:
     try:
         path = Path(checkpoint_dir(args.model, args.revision))
-        if quant.is_quantized(str(path)):
-            raise ValueError(quant.unread(args.model, "vLLM"))
+        quant.refuse_unread(str(path), "vLLM")
         config = core.DecisionConfig.load(path)
         tokenizer = core.load_tokenizer(path)
         architecture = json.loads((path / "config.json").read_text("utf-8"))["architectures"][0]
