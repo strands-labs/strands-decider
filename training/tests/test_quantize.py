@@ -685,6 +685,14 @@ def test_a_partial_hub_snapshot_of_a_quantized_checkpoint_does_not_load(
             load(str(hub.snapshot))
         hub.download()
         assert quantized_layers(str(hub.snapshot))
+        local = str(tmp_path / "local")  # file by file: it keeps no list of what it left out
+        for file in filter(Path.is_file, Path(shard).iterdir()):
+            hub.download(file.name, "--local-dir", local)
+        with monkeypatch.context() as m, pytest.raises(ValueError, match="cannot tell"):
+            m.setattr(transformers.Gemma4ForConditionalGeneration, "from_pretrained", None)
+            load(local)
+        hub.download("--local-dir", local)
+        assert quantized_layers(local)
     with local_hub(Path(checkpoint), tmp_path / "ordinary") as hub:
         hub.download()
         assert not quantized_layers(str(hub.snapshot))

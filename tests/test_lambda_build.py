@@ -218,5 +218,8 @@ def test_a_partial_download_of_a_quantized_checkpoint_is_refused(build_artifact,
     (source / "quant" / "quant.json").write_text("{}")
     with local_hub(source, tmp_path / "cache") as hub:
         hub.download("--exclude", "quant/*")
+        hub.download("config.json", "--local-dir", str(tmp_path / "local"))
     with pytest.raises(SystemExit, match="has a quant/ folder"):
         build_artifact.fetch(str(hub.snapshot), None, tmp_path)
+    with pytest.raises(SystemExit, match=r"cannot tell .*`hf download"):
+        build_artifact.fetch(str(tmp_path / "local"), None, tmp_path)

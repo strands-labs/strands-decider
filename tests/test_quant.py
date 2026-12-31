@@ -538,6 +538,70 @@ def test_the_named_command_settles_a_snapshot_without_its_file_list(files, offli
     assert runtime.is_quantized(str(hub.snapshot)) == (files is WHOLE)
 
 
+def _one_by_one(hub, local):
+    for name in PLAIN:
+        hub.download(name, "--local-dir", local)
+
+
+def _by_an_older_release(hub, local):
+    hub.download("--local-dir", local, *WITHOUT_QUANT)
+    hub.forget_the_file_list(local)
+
+
+@pytest.mark.parametrize("files", [PLAIN, WHOLE, PARTIAL])
+@pytest.mark.parametrize("download", [_one_by_one, _by_an_older_release])
+def test_a_local_dir_without_the_file_list_is_refused_until_the_named_command_runs(
+    download, files, offline_hub, tmp_path
+):
+    hub, local = offline_hub(files), str(tmp_path / "a local dir")
+    download(hub, local)
+    assert sorted(f for f in os.listdir(local) if not f.startswith(".")) == PLAIN
+    with pytest.raises(ValueError, match="cannot tell"):
+        runtime.refuse_unread(local, "vLLM")
+    with pytest.raises(ValueError, match="cannot tell") as refused:
+        runtime.is_quantized(local)
+    command = shlex.split(re.search("`(hf download .+?)`", str(refused.value))[1])
+    assert command[command.index("--revision") + 1] == COMMIT
+    hub.download(command=["org/m" if word == "REPO" else word for word in command])
+    assert runtime.is_quantized(local) == (files is not PLAIN)
+    if files is PLAIN:
+        runtime.refuse_unread(local, "vLLM")
+
+
+@pytest.mark.parametrize("line", ["d" * 40, ""])
+def test_one_file_of_an_unlisted_revision_is_enough_to_refuse(line, offline_hub, tmp_path):
+    local = tmp_path / "local"
+    offline_hub(PLAIN).download("--local-dir", str(local))
+    assert not runtime.is_quantized(str(local))
+    record = local / ".cache" / "huggingface" / "download" / "config.json.metadata"
+    record.write_text("\n".join([line, *record.read_text().split("\n")[1:]]))
+    with pytest.raises(ValueError, match=f"--revision {line}" if line else "download REPO --local"):
+        runtime.is_quantized(str(local))
+
+
+@pytest.mark.parametrize("where", ["cache", "local-dir"])
+def test_a_checkpoint_in_a_folder_of_its_repo_is_judged_by_that_folder(
+    where, offline_hub, tmp_path
+):
+    hub = offline_hub([*(f"a/{name}" for name in WHOLE), *(f"b/{name}" for name in PLAIN)])
+    local = tmp_path / "local"
+    into = ("--local-dir", str(local)) if where == "local-dir" else ()
+    root = local if into else hub.snapshot
+    hub.download(*into, "--exclude", "a/quant/*")
+    with pytest.raises(ValueError, match="is an incomplete download"):
+        runtime.is_quantized(str(root / "a"))
+    assert not runtime.is_quantized(str(root / "b"))
+
+
+def test_only_the_downloaded_folders_of_a_local_dir_need_its_file_list(offline_hub, tmp_path):
+    local = tmp_path / "local"
+    offline_hub(["a/config.json"]).download("a/config.json", "--local-dir", str(local))
+    with pytest.raises(ValueError, match="cannot tell"):
+        runtime.is_quantized(str(local / "a"))
+    (local / "made").mkdir()
+    assert not runtime.is_quantized(str(local / "made"))
+
+
 def test_apply_refuses_layers_the_torso_lacks(tmp_path):
     os.makedirs(tmp_path / "quant")
     (tmp_path / "quant" / "quant.json").write_text(

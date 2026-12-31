@@ -31,7 +31,7 @@ import os
 import re
 import shlex
 from collections.abc import Callable, Iterable, Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import torch
@@ -52,7 +52,7 @@ TILE = 16
 def is_quantized(path: str) -> bool:
     """Whether checkpoint directory `path` has a `quant/` folder. One without its quant.json is a
     broken copy, which `read_config` reports, not an unquantized checkpoint. A download that left
-    the folder out is not one either: it raises ValueError, as `_left_out` does."""
+    the folder out is not one either: it raises ValueError, and so does one that may have."""
     if os.path.isdir(os.path.join(path, QUANT_DIR)):
         return True
     if _left_out(path):
@@ -76,7 +76,7 @@ def unread(checkpoint: str, reader: str) -> str:
 def refuse_unread(checkpoint: str, reader: str, revision: str | None = None) -> None:
     """Raise ValueError if `checkpoint`, a directory or a Hub repo at `revision`, is quantized, or
     is a download of a quantized one. `reader` loads only a checkpoint's own weights. A Hub repo
-    whose files cannot be listed is refused too."""
+    whose files cannot be listed, or a download of one, is refused too."""
     if os.path.isdir(checkpoint):
         quantized = os.path.isdir(os.path.join(checkpoint, QUANT_DIR)) or _left_out(checkpoint)
     else:
@@ -85,8 +85,10 @@ def refuse_unread(checkpoint: str, reader: str, revision: str | None = None) -> 
         raise ValueError(unread(checkpoint, reader))
 
 
-def _names_quant(files: Iterable[str]) -> bool:
-    return any(name.startswith(f"{QUANT_DIR}/") for name in files)
+def _names_quant(files: Iterable[str], checkpoint: str = ".") -> bool:
+    """Whether a repo with these files has a `quant/` folder in its directory `checkpoint`."""
+    folder = (PurePosixPath(checkpoint) / QUANT_DIR).as_posix()
+    return any(name.startswith(f"{folder}/") for name in files)
 
 
 _COMMIT = re.compile("[0-9a-f]{40}")
@@ -96,30 +98,55 @@ _SNAPSHOT = re.compile(r"(?P<cache>.+)/models--(?P<repo>[^/]+)/snapshots/(?P<com
 
 def _left_out(path: str) -> bool:
     """Whether directory `path`, which has no `quant/` folder, was downloaded from a Hub revision
-    that has one. A download holds the files that were asked for, not all that the repo has.
+    that has one there. A download holds the files that were asked for, not all that the repo has.
+    Raises ValueError if `path` is a download whose revision's files cannot be listed.
 
-    A snapshot in the Hub cache names its repo and commit, so it raises ValueError if that
-    revision's files cannot be listed. A `--local-dir` download records only its commits: it is
-    judged by the file lists kept with it, and without one, as any other directory, by its folder
-    alone."""
+    Two directories are known to be downloads: a snapshot in the Hub cache, by its name, and a
+    `--local-dir` download, by the record that it keeps of each file. `path` may be a folder inside
+    one. Any other directory is not a download."""
+    real = Path(os.path.realpath(path))
+    for root in (real, *real.parents):
+        inside = real.relative_to(root).as_posix()
+        if snapshot := _SNAPSHOT.fullmatch(str(root)):
+            repo = snapshot["repo"].replace("--", "/")
+            files = _repo_files(repo, snapshot["commit"], snapshot["cache"])
+            return _names_quant(files, inside)
+        if records := list((root / _RECORDS / inside).glob("*.metadata")):
+            return _names_quant(_local_dir_files(root, records), inside)
+    return False
+
+
+_RECORDS = Path(".cache", "huggingface", "download")
+
+
+def _local_dir_files(root: Path, records: list[Path]) -> list[str]:
+    """The files of each revision that `records`, of files in the `--local-dir` download `root`,
+    name. Only a download of the whole repo, or of a pattern, keeps the list of them."""
     from huggingface_hub import get_cached_repo_tree
     from huggingface_hub.errors import CachedRepoTreeNotFoundError
 
-    real = os.path.realpath(path)
-    if snapshot := _SNAPSHOT.fullmatch(real):
-        repo = snapshot["repo"].replace("--", "/")
-        return _names_quant(_repo_files(repo, snapshot["commit"], snapshot["cache"]))
-    commits = set()
-    for record in Path(real, ".cache", "huggingface", "download").glob("*.metadata"):
-        commits.add(record.read_text("utf-8").partition("\n")[0])
-    for commit in filter(_COMMIT.fullmatch, commits):
-        try:  # with a commit and a local_dir, the repo's name is not used
-            tree = get_cached_repo_tree("local/dir", revision=commit, local_dir=real)
-        except CachedRepoTreeNotFoundError:
-            continue
-        if _names_quant(file.path for file in tree):
-            return True
-    return False
+    # Oldest first: the commands for two unlisted revisions then end with the newest one's files.
+    records = sorted(records, key=lambda record: record.stat().st_mtime)
+    files = []
+    for commit in dict.fromkeys(r.read_text("utf-8").partition("\n")[0] for r in records):
+        known = _COMMIT.fullmatch(commit)
+        try:
+            if not known:
+                raise CachedRepoTreeNotFoundError(f"{commit!r} is not a commit")
+            # with a commit and a local_dir, the repo's name is not used
+            tree = get_cached_repo_tree("local/dir", revision=commit, local_dir=root)
+        except CachedRepoTreeNotFoundError as e:
+            command = ["hf", "download", "REPO", *(["--revision", commit] if known else [])]
+            command += ["--local-dir", str(root)]
+            raise ValueError(
+                f"{root}: cannot tell whether the repository that it was downloaded from has a "
+                f"{QUANT_DIR}/ folder, because the download kept no list of the repository's "
+                "files: one of single files does not, nor one by huggingface_hub 1.21 or earlier. "
+                f"With network access, `{shlex.join(command)}`, with that repository's name for "
+                "REPO, fetches what is missing and keeps the list"
+            ) from e
+        files += [file.path for file in tree]
+    return files
 
 
 def _repo_files(repo: str, revision: str | None, cache: str | None = None) -> list[str]:

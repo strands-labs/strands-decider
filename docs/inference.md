@@ -16,9 +16,10 @@ shape so later requests do not pay a one-time compile cost.
 
 To serve offline (`HF_HUB_OFFLINE=1`), download the whole repository first with
 `hf download <repo>`. That also keeps the repository's file list, which the
-server checks a v2 model in the Hub cache against before it loads it. A model
-cached by huggingface_hub 1.21 or earlier has no such list: run `hf download`
-once more with network access.
+server checks a downloaded v2 model against before it loads it, both in the Hub
+cache and in a `--local-dir` directory. A model downloaded one file at a time, or
+by huggingface_hub 1.21 or earlier, has no such list, and the server refuses it:
+run the `hf download` command in the error once, with network access.
 
 ## HTTP API
 

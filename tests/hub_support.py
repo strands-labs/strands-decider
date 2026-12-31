@@ -35,9 +35,11 @@ class LocalHub:
         ran = subprocess.run([hf, *argv[1:]], env=env, capture_output=True, text=True, timeout=120)
         assert ran.returncode == 0, ran.stdout + ran.stderr
 
-    def forget_the_file_list(self) -> None:
-        """Leave the cache as a download by huggingface_hub before 1.22 does."""
-        shutil.rmtree(self.repo / "trees")
+    def forget_the_file_list(self, local_dir: str | None = None) -> None:
+        """Leave the cache, or `local_dir`, as a download by huggingface_hub before 1.22 does."""
+        shutil.rmtree(
+            (Path(local_dir, ".cache", "huggingface") if local_dir else self.repo) / "trees"
+        )
 
 
 @contextmanager
