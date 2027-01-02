@@ -237,6 +237,7 @@ def create_app(
     max_concurrency: int | None = None,
     dtype: str | None = None,
     quantization: str | None = None,
+    host_embeddings: bool = False,
     queue_timeout: float = 60.0,
     revision: str | None = None,
     max_length: int | None = None,
@@ -279,6 +280,7 @@ def create_app(
             queue_timeout=queue_timeout,
             revision=revision,
             device_map=device_map,
+            host_embeddings=host_embeddings,
         )
         if warmup:  # before uvicorn binds the listener
             _warm_up_decision(engine)
@@ -288,6 +290,7 @@ def create_app(
         ("--quantization", quantization),
         ("--revision", revision),
         ("--max-length", max_length),
+        ("--host-embeddings", host_embeddings or None),
     ):
         if value is not None:
             raise ValueError(f"{flag} is not supported for v1 model checkpoints")

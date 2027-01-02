@@ -14,6 +14,18 @@ strands-decider serve StrandsAgents/strands-decider-E2B-gemma4-v1-2610 --port 80
 On first start the engine downloads the checkpoint and warms every request
 shape so later requests do not pay a one-time compile cost.
 
+To serve offline (`HF_HUB_OFFLINE=1`), download the whole repository first with
+`hf download <repo>`. That also keeps the repository's file list, which the
+server checks a downloaded v2 model against before it loads it, both in the Hub
+cache and in a `--local-dir` directory. A model downloaded one file at a time, or
+by huggingface_hub 1.21 or earlier, has no such list, and the server refuses it:
+run the `hf download` command in the error once, with network access.
+
+Download each revision into its own directory. `hf download --local-dir` keeps
+the files that the directory already has and the new revision does not, so a
+quantized checkpoint's `quant/` folder can stay beside another revision's weights
+and temperature. The server refuses such a directory.
+
 ## HTTP API
 
 The server exposes three endpoints:
@@ -82,6 +94,12 @@ Metal through mlx-lm.
   little. It saves memory, not time: a request takes about 1.2 times as long
   as in bfloat16 in 4 bits, and about 2.2 times in 8 bits. Measurements are in
   [issue 172](https://github.com/strands-agents/strands-decider/issues/172).
+- `--host-embeddings` keeps the per-layer embedding table of a v2 E2B or E4B
+  model in host memory, on `--device cuda`. The table is only looked up by
+  token, so the answers are the same, and E4B needs 5.25 GiB less GPU memory.
+  It does not combine with `--device-map` or `--quantization`; it does with a
+  checkpoint from `training.quantize`
+  ([measurements](../evaluation/quantization.md#memory-below-8-gib)).
 
 ## Shared-prefix cache
 
@@ -191,6 +209,8 @@ The vLLM path has its own flag surface; it does not share `--device`,
 What is not a flag yet:
 
 - No `--device` — vLLM picks the one CUDA device it sees.
+- No checkpoint from `training.quantize` (one with a `quant/` folder): it is
+  refused at startup. Serve it with `strands-decider serve`.
 
 ### GPUs
 

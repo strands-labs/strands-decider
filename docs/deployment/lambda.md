@@ -5,7 +5,8 @@ The SDK's [`deploy/lambda/`](https://github.com/strands-agents/strands-decider/t
 Decider (`StrandsAgents/strands-decider-E2B-gemma4-v2-2611`) baked in, its decoder and vision
 tower quantized to Q8_0 for [llama.cpp](https://github.com/ggml-org/llama.cpp), and creates one
 Lambda function behind an IAM-authenticated Function URL. Requests take seconds. The stack serves
-model checkpoints with a `decision_config.json`; v1 model checkpoints are not supported. To
+model checkpoints with a `decision_config.json`; v1 model checkpoints are not supported, nor
+are quantized ones from `training.quantize`. To
 serve a v1 model on Lambda, check out release `v0.5.0` (`git checkout v0.5.0`) and follow
 `deploy/lambda/README.md` there.
 

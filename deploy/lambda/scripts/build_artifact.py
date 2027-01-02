@@ -8,7 +8,8 @@ environment's AWS credentials), or a local directory. A Hub revision is resolved
 each LFS file is checked against the sha256 the Hub records. The checkpoint's manifest digest is the
 sha256 of the lines `<sha256>  <file>`, one per file at its top level, dotfiles included, in
 code-point order of the names (README.md gives the command that computes it); with --expect-digest,
-any other is refused.
+any other is refused. So is a quantized checkpoint (training.quantize): the converter would read its
+original weights.
 The checkpoint is then loaded as the function loads it, before anything is converted. OUT_DIR gets:
 
     model.gguf      the decoder: llama.cpp's convert_hf_to_gguf.py to BF16 (lossless from the
@@ -32,13 +33,16 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NoReturn
 
 from gguf_files import check_mmproj, lazy_ranges, vision_only
 
 from strands_decider.core import DecisionConfig, check_image_processor, load_readout, load_tokenizer
 from strands_decider.core.config import IMAGE
+from strands_decider.quant import QUANT_DIR, refuse_unread, unread
 
 _QUANT = "Q8_0"
+_READER = "this Lambda build"
 # The decoder and the vision tower must leave the function room for llama.cpp's buffers, Python and
 # a request's state within Lambda's 10,240 MB.
 _MAX_BYTES = 6_000_000_000
@@ -56,6 +60,10 @@ V1_REFUSED = (
 def fetch(checkpoint: str, revision: str | None, work: Path) -> tuple[Path, str | None]:
     """The checkpoint as a local directory, and the Hub commit it was read at (None off the Hub)."""
     if os.path.isdir(checkpoint):
+        try:
+            refuse_unread(checkpoint, _READER)
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
         return Path(checkpoint), None
     dest = work / "checkpoint"
     dest.mkdir(parents=True, exist_ok=True)
@@ -74,8 +82,17 @@ def fetch(checkpoint: str, revision: str | None, work: Path) -> tuple[Path, str 
     return dest, commit
 
 
+def _refuse_quantized(checkpoint: str) -> NoReturn:
+    raise SystemExit(unread(checkpoint, _READER))
+
+
+def _in_quant_dir(name: str) -> bool:
+    return name.startswith(f"{QUANT_DIR}/")
+
+
 def _fetch_s3(uri: str, dest: Path) -> None:
-    """The files directly under an s3:// prefix, not its subdirectories."""
+    """The files directly under an s3:// prefix, not its subdirectories. The whole prefix is listed
+    before the first download, so that a quantized checkpoint is refused by its quant/ folder."""
     import boto3
     from boto3.s3.transfer import TransferConfig
 
@@ -85,15 +102,15 @@ def _fetch_s3(uri: str, dest: Path) -> None:
     config = TransferConfig(
         max_concurrency=32, multipart_chunksize=64 << 20, multipart_threshold=64 << 20
     )
-    fetched = 0
-    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-        for obj in page.get("Contents", []):
-            name = obj["Key"][len(prefix) :]
-            if name and "/" not in name:
-                s3.download_file(bucket, obj["Key"], str(dest / name), Config=config)
-                fetched += 1
-    if not fetched:
+    pages = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+    names = [obj["Key"][len(prefix) :] for page in pages for obj in page.get("Contents", [])]
+    if any(map(_in_quant_dir, names)):
+        _refuse_quantized(uri)
+    top = [name for name in names if name and "/" not in name]
+    if not top:
         raise SystemExit(f"nothing under {uri}")
+    for name in top:
+        s3.download_file(bucket, prefix + name, str(dest / name), Config=config)
 
 
 def _fetch_hub(repo: str, revision: str | None, dest: Path) -> str:
@@ -102,6 +119,8 @@ def _fetch_hub(repo: str, revision: str | None, dest: Path) -> str:
     from huggingface_hub import HfApi, snapshot_download
 
     info = HfApi().model_info(repo, revision=revision, files_metadata=True)
+    if any(_in_quant_dir(f.rfilename) for f in info.siblings or []):
+        _refuse_quantized(repo)
     snapshot_download(repo, revision=info.sha, local_dir=dest)
     for f in info.siblings or []:
         if f.lfs and _sha256(dest / f.rfilename) != f.lfs.sha256:

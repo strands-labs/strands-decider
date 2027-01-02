@@ -29,7 +29,7 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
-from . import expert_lora, prefix_split_attention
+from . import expert_lora, prefix_split_attention, quant
 from .core import CODE_TOKEN_IDS, MAX_CODES, DecisionConfig, load_readout
 
 # Large negative rather than -inf: keeps softmax finite under autocast/bf16, where
@@ -301,7 +301,7 @@ class TokenReadoutHead(nn.Module):
         """decide [B, d] -> logits [B, n_options]; masked_log_softmax masks each row's rest."""
         # float32 from here on: under bf16 autocast the product comes back in bf16, and the
         # runtimes cap, scale and normalise in float32 (core/readout.py).
-        logits: torch.Tensor = self.proj(self.dropout(decide)).float()
+        logits: torch.Tensor = self.proj(self.dropout(decide.to(self.proj.weight.dtype))).float()
         if self.softcap:
             logits = self.softcap * torch.tanh(logits / self.softcap)
         return logits[:, :n_options]
@@ -497,8 +497,12 @@ class StrandsDeciderModel(nn.Module):
         *,
         device_map: str | None = None,
         attn_implementation: str | None = None,
+        reads_quant: bool = False,
     ) -> StrandsDeciderModel:
-        """Load the base model's torso (AutoModel, so no LM head) and attach LoRA."""
+        """Load the base model's torso (AutoModel, so no LM head) and attach LoRA. A base with a
+        `quant/` folder is refused, unless the caller installs those layers (`reads_quant`)."""
+        if not reads_quant:
+            quant.refuse_unread(config.base_model, "training", config.base_revision)
         tok = AutoTokenizer.from_pretrained(config.base_model, revision=config.base_revision)
         if tok.pad_token is None:
             tok.pad_token = tok.eos_token
@@ -738,16 +742,22 @@ class StrandsDeciderModel(nn.Module):
         attn_implementation: str | None = None,
         trainable: bool = False,
         host_embeddings: bool | None = None,
+        quant_mode: str = "per-forward",
+        bf16_readout: bool = False,
     ) -> StrandsDeciderModel:
         """Load checkpoint `path` (a local directory or a Hub id) to serve it, or with
         `trainable` to train it on: the adapter trains, and the attention is the one training
         uses. `host_embeddings`, when given, replaces the checkpoint's setting. A model
         checkpoint (training.export_v2, a released v2 model) loads as its merged weights and
-        its readout, to evaluate."""
+        its readout, to evaluate. A model checkpoint with a `quant/` folder (training.quantize)
+        then has its quantized decoder layers installed, decoded in each forward
+        (`quant_mode` "per-forward") or once at load ("dequantized"). Quantized checkpoints
+        use a bf16 readout. Set `bf16_readout=True` for a matching unquantized v2 control."""
         from .decision import is_model_checkpoint  # here: decision imports this module
 
         path = checkpoint_dir(path)
         if is_model_checkpoint(path):
+            quantized = quant.is_quantized(path)
             decision = DecisionConfig.load(path)
             config = StrandsDeciderConfig(
                 base_model=path,
@@ -756,12 +766,22 @@ class StrandsDeciderModel(nn.Module):
                 max_length=decision.max_length_validated,
                 temperature=decision.temperature,
                 use_lora=False,
+                host_embeddings=bool(host_embeddings),
             )
             model = cls.from_pretrained_base(
-                config, device_map=device_map, attn_implementation=attn_implementation
+                config,
+                device_map=device_map,
+                attn_implementation=attn_implementation,
+                reads_quant=True,
             )
             model.set_readout(path)
+            if bf16_readout or quantized:
+                model.head.to(torch.bfloat16)
+            if quantized:
+                quant.apply(model.torso, path, mode=quant_mode)
             return model
+        if bf16_readout:
+            raise ValueError("bf16_readout requires an exported, merged v2 checkpoint")
         config = StrandsDeciderConfig.from_json(config_path(path))
         config.base_revision = base_revision(path, config)
         if host_embeddings is not None:
@@ -780,6 +800,8 @@ class StrandsDeciderModel(nn.Module):
         if config.force_bos:  # saved with the tokenizer; this only guards a lossy save
             ensure_bos(tok)
 
+        if trainable:
+            quant.refuse_unread(config.base_model, "training", config.base_revision)
         torso = cls._load_torso(config, device_map, attn_implementation)
         impl = serving_attn_override(config, torso.config, trainable, attn_implementation)
         if impl:

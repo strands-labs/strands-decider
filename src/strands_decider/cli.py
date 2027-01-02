@@ -140,6 +140,12 @@ def serve_cmd(
         "memory and a small change of the probabilities. CUDA only, with the quantization extra. "
         "Not supported for v1 model checkpoints.",
     ),
+    host_embeddings: bool = typer.Option(
+        False,
+        "--host-embeddings",
+        help="Keep the per-layer embedding table of E2B and E4B in host memory: 5.25 GiB less GPU "
+        "memory for E4B, with the same answers. CUDA only. Not supported for v1 model checkpoints.",
+    ),
     queue_timeout: float = typer.Option(
         60.0,
         "--queue-timeout",
@@ -187,6 +193,7 @@ def serve_cmd(
             warmup=warmup,
             dtype=dtype,
             quantization=quantization,
+            host_embeddings=host_embeddings,
             max_concurrency=max_concurrency,
             queue_timeout=queue_timeout,
             revision=revision,
@@ -315,6 +322,12 @@ def ask_cmd(
         "memory and a small change of the probabilities. CUDA only, with the quantization extra. "
         "Not supported for v1 model checkpoints.",
     ),
+    host_embeddings: bool = typer.Option(
+        False,
+        "--host-embeddings",
+        help="Keep the per-layer embedding table of E2B and E4B in host memory: 5.25 GiB less GPU "
+        "memory for E4B, with the same answers. CUDA only. Not supported for v1 model checkpoints.",
+    ),
 ) -> None:
     """Ask one state a set of typed questions from the command line."""
     from .infer import EngineConfig, load_engine
@@ -358,19 +371,23 @@ def ask_cmd(
                 device=selected_device,
                 dtype=dtype,
                 quantization=quantization,
+                host_embeddings=host_embeddings,
                 revision=revision,
             )
             response = engine.evaluate(Request.model_validate(request))
         except ValueError as e:  # a device, dtype or quantization, an image or a prompt it refuses
             raise typer.BadParameter(str(e)) from e
-    elif dtype is not None or quantization is not None or revision is not None:
-        flag = (
-            "--dtype"
-            if dtype is not None
-            else "--quantization"
-            if quantization is not None
-            else "--revision"
+    elif refused := [
+        flag
+        for flag, value in (
+            ("--dtype", dtype),
+            ("--quantization", quantization),
+            ("--revision", revision),
+            ("--host-embeddings", host_embeddings or None),
         )
+        if value is not None
+    ]:
+        flag = refused[0]
         raise typer.BadParameter(
             f"{flag} is not supported for v1 model checkpoints", param_hint=flag
         )

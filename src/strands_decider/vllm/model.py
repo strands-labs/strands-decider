@@ -20,7 +20,7 @@ from vllm.model_executor.models.gemma4_mm import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
-from strands_decider import core
+from strands_decider import core, quant
 
 from . import logger
 from .attention import PrefixBidirModelState
@@ -98,9 +98,10 @@ def _without_sliding_windows() -> Iterator[None]:
 class _Decider:
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         _check_config(vllm_config)
+        model = vllm_config.model_config
+        quant.refuse_unread(model.model, "vLLM", model.revision)
         with _without_sliding_windows():
             super().__init__(vllm_config=vllm_config, prefix=prefix)
-        model = vllm_config.model_config
         raw = get_hf_file_to_dict("decision_config.json", model.model, model.revision)
         if raw is None:
             raise ValueError(f"strands-decider: {model.model!r} has no decision_config.json")

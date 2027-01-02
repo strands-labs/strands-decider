@@ -10,7 +10,7 @@ from typing import Any
 
 from vllm.engine.arg_utils import AsyncEngineArgs
 
-from strands_decider import core
+from strands_decider import core, quant
 from strands_decider.core.config import IMAGE
 from strands_decider.modeling import checkpoint_dir
 
@@ -30,6 +30,7 @@ class Settings:
 def settings(args: argparse.Namespace) -> Settings:
     try:
         path = Path(checkpoint_dir(args.model, args.revision))
+        quant.refuse_unread(str(path), "vLLM")
         config = core.DecisionConfig.load(path)
         tokenizer = core.load_tokenizer(path)
         architecture = json.loads((path / "config.json").read_text("utf-8"))["architectures"][0]

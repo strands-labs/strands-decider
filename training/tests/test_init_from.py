@@ -20,6 +20,7 @@ from test_ddp import (
 )
 
 import training.train as T
+from strands_decider import quant
 from strands_decider.modeling import StrandsDeciderConfig, StrandsDeciderModel
 from training.data.collate import CollatorConfig, SystemOneCollator
 from training.data.format import load_examples, write_jsonl
@@ -42,6 +43,7 @@ def corpus(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def saved_torso(corpus, monkeypatch):
+    monkeypatch.setattr(quant, "refuse_unread", lambda *args: None)  # "tiny" is not a Hub repo
     monkeypatch.setattr(
         StrandsDeciderModel, "_load_torso", staticmethod(_load_saved_torso(str(corpus / "torso")))
     )

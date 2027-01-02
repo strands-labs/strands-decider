@@ -160,11 +160,14 @@ def load_decision_engine(
     queue_timeout: float = 60.0,
     revision: str | None = None,
     device_map: str | dict[str, int | str] | None = None,
+    quant_mode: str = "per-forward",
+    host_embeddings: bool = False,
 ) -> DecisionEngine:
     """The model checkpoint `checkpoint`, a directory or a Hub repo, on `device`. Its interface
     files are read and checked before the backend loads the weights. `reuse_state=False` runs each
     question as one full prompt; on CUDA in bfloat16 that is the reference. `device_map` splits the
-    model across CUDA GPUs (`load_backend`)."""
+    model across CUDA GPUs, and `host_embeddings` keeps E2B's and E4B's per-layer embedding table in
+    host memory (`load_backend`)."""
     if device.split(":", 1)[0] not in _DEVICES:
         raise ValueError(f"model checkpoints run on {', '.join(_DEVICES)}, not {device!r}")
     if dtype is not None and dtype not in _DTYPES:
@@ -200,6 +203,8 @@ def load_decision_engine(
         max_batch=max_batch,
         max_batch_tokens=max_batch_tokens,
         device_map=device_map,
+        quant_mode=quant_mode,
+        host_embeddings=host_embeddings,
     )
     engine = DecisionEngine(
         backend,

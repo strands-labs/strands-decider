@@ -38,7 +38,7 @@ jobs:
           # are pydantic's and its image headers Pillow's, so both are at their floors.
           - python: "3.11"
             torch: torch==2.7.1 torchvision==0.22.1
-            pins: transformers==5.15.0 peft==0.21.0 huggingface_hub==1.5.0 pydantic==2.7.0 pillow==13.0.0
+            pins: transformers==5.15.0 peft==0.21.0 huggingface_hub==1.23.0 pydantic==2.7.0 pillow==13.0.0
           # The newest versions that pyproject.toml admits.
           - python: "3.12"
             torch: torch torchvision

@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import huggingface_hub
 import pytest
 import torch
 from torch import nn
 
+from strands_decider.vllm import model as plugin
 from strands_decider.vllm.model import StrandsDeciderForConditionalGeneration
 
 IDS = list(range(1000, 1255))
@@ -64,3 +70,62 @@ def test_missing_readout_is_refused(parent_loads):
     model = readout_only(torch.zeros(255, 4, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match=r"readout\.safetensors was not loaded"):
         model.load_weights([("model.norm.weight", torch.zeros(1))])
+
+
+@pytest.fixture
+def construct(checkpoint, monkeypatch):
+    """Builds the model as `vllm serve` with the plugin does, without `settings`; returns it and
+    whether vLLM's own model was built. `files` is what the Hub lists."""
+    parent = StrandsDeciderForConditionalGeneration.__mro__[2]
+    monkeypatch.setattr(plugin, "_check_config", lambda config: None)
+
+    def build(model=checkpoint, revision=None, files=None):
+        built, asked = [], []
+
+        def parent_init(self, **kwargs):
+            built.append(model)
+            nn.Module.__init__(self)
+
+        def list_repo_files(self, repo, *, revision=None):
+            asked.append((repo, revision))
+            return files
+
+        def read(name, repo, revision):
+            return json.loads((Path(checkpoint) / name).read_text())
+
+        monkeypatch.setattr(parent, "__init__", parent_init)
+        monkeypatch.setattr(huggingface_hub.HfApi, "list_repo_files", list_repo_files)
+        monkeypatch.setattr(plugin, "get_hf_file_to_dict", read)
+        text = SimpleNamespace(vocab_size=1300, hidden_size=8)
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(model=model, revision=revision, hf_text_config=text)
+        )
+        try:
+            StrandsDeciderForConditionalGeneration(vllm_config=config)
+        except ValueError as error:
+            return str(error), built, asked
+        return None, built, asked
+
+    return build
+
+
+QUANT_FILES = [["quant.json", "weights.safetensors"], ["weights.safetensors"], ["quant.json"]]
+
+
+@pytest.mark.parametrize("names", QUANT_FILES)
+def test_a_quantized_directory_is_refused_without_the_cli(names, checkpoint, construct):
+    assert construct() == (None, [checkpoint], [])
+    (Path(checkpoint) / "quant").mkdir()
+    for name in names:
+        (Path(checkpoint) / "quant" / name).write_text("{}")
+    error, built, _ = construct()
+    assert "has a quant/ folder" in error and not built
+
+
+@pytest.mark.parametrize("names", QUANT_FILES)
+def test_a_quantized_hub_revision_is_refused_without_the_cli(names, construct):
+    ordinary = ["config.json", "decision_config.json", "model.safetensors"]
+    asked = [("org/m", "v2")]
+    assert construct("org/m", "v2", ordinary) == (None, ["org/m"], asked)
+    error, *rest = construct("org/m", "v2", [*ordinary, *(f"quant/{name}" for name in names)])
+    assert "org/m has a quant/ folder" in error and rest == [[], asked]
