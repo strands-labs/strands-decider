@@ -241,9 +241,10 @@ def test_no_layer_gets_a_dense_mask(backends, ckpt, sdpa_calls):
     n = s + len(questions[0])
     assert [call[1:] for call in sdpa_calls] == [(s, s, None), (n - s, n, None)] * layers
     sdpa_calls.clear()
+    questions = [*questions, questions[0][:100]]
     reuse.forward(state, questions)
     assert [call[1:] for call in sdpa_calls[:layers]] == [(s, s, None)] * layers
-    for b, batch in enumerate([questions[:2], questions[2:]]):
+    for b, batch in enumerate([[questions[1], questions[3]], [questions[0], questions[2]]]):
         width = max(map(len, batch))
         for rows, q, k, mask in sdpa_calls[layers * (b + 1) : layers * (b + 2)]:
             assert (rows, q, k) == (len(batch), width, s + width)
@@ -276,9 +277,38 @@ def test_question_batches_keep_to_their_limits(backends, ckpt, sdpa_calls):
         _reusing(full, **limits).forward(state, questions * 2)
         return [rows for rows, q, k, _ in sdpa_calls if k > q][::layers]
 
-    assert batches(max_batch=4) == [4, 2]
-    assert batches(max_batch_tokens=3 * (s + width)) == [3, 3]
+    assert batches(max_batch=3) == [2, 3, 1]
+    assert batches(max_batch_tokens=3 * (s + width)) == [2, 3, 1]
     assert batches(max_batch_tokens=1) == [1] * 6
+
+
+def test_question_batches_group_questions_of_similar_length(backends, ckpt, sdpa_calls):
+    full, _ = backends
+    state, _, _ = _prompt(ckpt, request())
+    questions = _random_ids(ckpt, 40, 10, 41, 11)
+    layers = len(full.model.config.get_text_config().layer_types)
+    got = _reusing(full).forward(state, questions)
+    assert [(rows, q) for rows, q, k, _ in sdpa_calls if k > q][::layers] == [(2, 11), (2, 41)]
+    assert _rel(full.forward(state, questions), got) < 2e-5
+
+
+def test_question_batches_cut_mixed_lengths_at_the_ratio_and_the_token_cap(
+    backends, ckpt, sdpa_calls
+):
+    full, _ = backends
+    state, _, _ = _prompt(ckpt, request())
+    s = len(state)
+    layers = len(full.model.config.get_text_config().layer_types)
+
+    def passes(lengths, **limits):
+        sdpa_calls.clear()
+        _reusing(full, **limits).forward(state, _random_ids(ckpt, *lengths))
+        return [(rows, q) for rows, q, k, _ in sdpa_calls if k > q][::layers]
+
+    assert passes([8, 10]) == [(2, 10)]
+    assert passes([8, 11]) == [(1, 8), (1, 11)]
+    assert passes([88, 100], max_batch_tokens=2 * (s + 100)) == [(2, 100)]
+    assert passes([88, 100], max_batch_tokens=2 * (s + 100) - 1) == [(1, 88), (1, 100)]
 
 
 def test_no_pass_over_the_state_is_64k_plus_1_queries_wide(backends, ckpt, sdpa_calls):
@@ -287,7 +317,7 @@ def test_no_pass_over_the_state_is_64k_plus_1_queries_wide(backends, ckpt, sdpa_
     This is its guard: with it removed, the CUDA tests pass on torch 2.7.1+cu126 on an H100."""
     full, reuse = backends
     state, _, _ = _prompt(ckpt, request())
-    long, short, other = _random_ids(ckpt, 65, 40, 65)
+    long, short, other = _random_ids(ckpt, 65, 60, 65)
     reuse.forward(state, [long, short])
     full.forward(state, [long])
     reuse.forward(state, [long, other])  # no shorter question: the extra column is still masked
@@ -345,7 +375,7 @@ def test_a_quantized_load(ckpt, quantization, tmp_path):
 
 def _question_batches(path, widths, state_len: int):
     """A `state_len`-token state, and for each width three questions that pad to it in a pass."""
-    lengths = [n for w in widths for n in (w, w - 7, w - 30)]
+    lengths = [n for w in widths for n in (w, w - 7, w - 12)]
     state, *questions = _random_ids(path, state_len, *lengths, seed=0)
     return state, [questions[i : i + 3] for i in range(0, len(questions), 3)]
 

@@ -35,6 +35,7 @@ _DEVICE_DTYPES = {"cpu": torch.float32, "cuda": torch.bfloat16, "mps": torch.bfl
 # The most tokens one question batch may hold, rows x (S + the longest question): each row
 # carries its own copy of the state's keys and values through every layer.
 _MAX_BATCH_TOKENS = 65536
+_BUCKET_RATIO = 1.25
 # Metal aborts the process when two threads use the device at once, so calls on MPS take turns.
 _MPS_TURNS = threading.Lock()
 
@@ -302,22 +303,27 @@ class TransformersBackend:
         ids = torch.tensor([state], device=self.device)
         self._decode(ids, None, torch.arange(s, device=self.device).view(1, -1), cache, pixels)
         cache.freeze(s)
-        return [row for qs in self._batches(s, questions) for row in self._question_pass(cache, qs)]
+        rows: dict[int, torch.Tensor] = {}
+        for batch in self._batches(s, questions):
+            passed = self._question_pass(cache, [questions[i] for i in batch])
+            rows.update(zip(batch, passed, strict=True))
+        return [rows[i] for i in range(len(questions))]
 
-    def _batches(self, s: int, questions: list[list[int]]) -> Iterator[list[list[int]]]:
-        """Runs of consecutive questions: at most `max_batch`, and rows x (S + the longest
-        question) at most `max_batch_tokens`, one question at least."""
-        batch: list[list[int]] = []
-        for q in questions:
-            width = max(len(x) for x in [*batch, q])
-            full = (
+    def _batches(self, s: int, questions: list[list[int]]) -> Iterator[list[int]]:
+        """The questions' indices, shortest first, in runs: at most `max_batch`, the longest at
+        most `_BUCKET_RATIO` times the shortest, and rows x (S + the longest question) at most
+        `max_batch_tokens`, one question at least."""
+        batch: list[int] = []
+        for i in sorted(range(len(questions)), key=lambda j: len(questions[j])):
+            width = len(questions[i])
+            if batch and (
                 len(batch) >= self.max_batch
+                or width > _BUCKET_RATIO * len(questions[batch[0]])
                 or (len(batch) + 1) * (s + width) > self.max_batch_tokens
-            )
-            if batch and full:
+            ):
                 yield batch
                 batch = []
-            batch.append(q)
+            batch.append(i)
         yield batch
 
     def _question_pass(self, cache: StateCache, questions: list[list[int]]) -> list[torch.Tensor]:
